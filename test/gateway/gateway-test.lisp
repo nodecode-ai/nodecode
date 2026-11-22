@@ -7144,3 +7144,20 @@ scratch runtime directory."
         (is (eq :observed (catch 'observed
                             (nle:serve-organism-candidate :wait t :store-path path))))
         (is (= attempts 2))))))
+
+(deftest gateway-taskmaster-raises-connection-ceiling (with-temp-gateway (port))
+  ;; Read the taskmaster on a request to this listener: neither the Clack
+  ;; handler thread nor a registry of other listeners is the acceptor.
+  (let ((taskmaster nil))
+    (nlk:with-cleanup ((nle:route "/t-taskmaster" nil))
+      (nle:route "/t-taskmaster" (lambda (env) (declare (ignore env))
+                                   (setf taskmaster (hunchentoot::acceptor-taskmaster hunchentoot:*acceptor*))
+                                   (nlk:json-object "ok" t)))
+      (is-route (port :get "/t-taskmaster" :token "test-token") 200))
+    (is (typep taskmaster 'hunchentoot:one-thread-per-connection-taskmaster) "gateway uses Hunchentoot's threaded taskmaster")
+    (is (= 512 (hunchentoot:taskmaster-max-thread-count taskmaster)) "gateway allows up to 512 concurrent connection threads")
+    (is (= 576 (hunchentoot:taskmaster-max-accept-count taskmaster)) "gateway reserves 64 accept headroom above its thread ceiling")
+    (let ((nle::*gateway-max-thread-count* 0)
+          (nle::*gateway-max-accept-headroom* 0))
+      (multiple-value-bind (threads accept) (nle::gateway-taskmaster-limits)
+        (is (and (>= threads 1) (> accept threads)) "taskmaster limits enforce accept > threads >= 1")))))
