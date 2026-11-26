@@ -2123,7 +2123,6 @@ what the walk sends off the loop, newest first, and only a first job runs."
   (let ((entry (nle::find-builtin-slash-command "import")))
     (is (eq 'nle::headless-import (nle::slash-command-headless entry)))
     (is (= 1 (count "import" (nle::slash-catalog) :key (lambda (row) (getf row :name)) :test #'equal)) "one /import in the catalog")))
-
 (deftest setup-import-kind-counts-keep-plan-order ()
   (flet ((item (kind status) (nlk:json-object "kind" kind "status" status)))
     (let ((plan (nlk:json-object "items"
@@ -2135,3 +2134,39 @@ what the walk sends off the loop, newest first, and only a first job runs."
       (is (equal '(("memory" . 1) ("skills" . 2))
                  (nle::import-plan-kind-counts plan)))
       (is (equal '("memory" "skills") (nle::import-plan-kinds plan))))))
+
+(deftest setup-automatic-waits-for-the-gateways-model-facts ()
+  ;; A shell attached to a gateway holds no credentials of its own, so its
+  ;; first frame cannot tell whether the pinned provider is connected: the
+  ;; decision waits for the /models answer and never covers what the operator
+  ;; has open.
+  (with-saved-globals ((nle::*shared-config-path* nil))
+    (is (eq :skip (nle::automatic-setup-action nil)) "the hermetic posture never asks"))
+  (with-setup-box ()
+    (nle::persist-shared-model-pin "default_model" "acme-labs" "fixture")
+    (with-frame-model (model 100 30 :session-id "setup-automatic")
+      (with-saved-globals ((nle::*gateway-models* nil))
+        (let ((opened 0))
+          (with-stubbed-fdefinitions ((nle::default-model-configured-p () t)
+                                      (nle::open-requested-setup (shell) (declare (ignore shell)) (incf opened)))
+            (flet ((action () (nle::automatic-setup-action model))
+                   (pending () (gethash model nle::*automatic-setup-pending*))
+                   (finish (&rest facts)
+                     (setf nle::*gateway-models* facts
+                           (gethash model nle::*automatic-setup-pending*) t)
+                     (nle::finish-automatic-setup model)))
+              (is (eq :wait (action)) "no /models answer yet")
+              (finish :unreported t)
+              (is (eq :wait (action)) "an answer without providers decides nothing")
+              (is (and (zerop opened) (pending)) "the decision stays owed")
+              (finish :connected '("acme-labs"))
+              (is (eq :skip (action)) "the gateway holds the pinned provider")
+              (is (and (zerop opened) (not (pending))) "settled without a wizard")
+              (finish :connected '("acme-labs") :refusals '(("acme-labs" . "no key")))
+              (is (eq :open (action)) "a refused provider runs no turn")
+              (is (= 1 opened) "the wizard opens once the gateway has said so")
+              (setf model.dialog t)
+              (finish :connected '("another"))
+              (is (eq :open (action)) "the pinned provider is not connected")
+              (is (and (= 1 opened) (not (pending))) "an open dialog is never replaced")
+              (setf model.dialog nil))))))))
