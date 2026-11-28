@@ -198,7 +198,7 @@ A command runs where the cell runs, which may not be where the person sits. EFFE
 | `(:draft TEXT :how :append)` | Adds TEXT at the end of the draft. |
 | `(:open SESSION-ID :prompt TEXT)` | Opens the session in a new tab of the terminal the shell runs in, as `nodecode resume SESSION-ID -- TEXT`: tmux, zellij, GNU screen, WezTerm, kitty with remote control, Windows Terminal or Ghostty. `:prompt` is optional. |
 
-The shell does them in order, then shows TEXT as usual. A row's `:run` line can answer effects too, so Space on a row can copy it. After a row's line, the list opens again, unless the answer set the draft: then it stays closed, because the composer is where the person goes next. A shell passes over an effect it does not know. A malformed effect, one that is not a plist with keyword keys, signals and names it.
+The shell does them in order, then shows TEXT as usual. A draft comes in as a paste does: each control as its Control Picture, its blanks kept. A row's `:run` line can answer effects too, so Space on a row can copy it. After a row's line, the list opens again, unless the answer set the draft: then it stays closed, because the composer is where the person goes next. A shell passes over an effect it does not know. A malformed effect, one that is not a plist with keyword keys, signals and names it.
 
 `nle:*slash-effects*` holds the effects the caller performs while RUN runs: `(:clipboard :draft)` from a shell, with `:open` when it runs in a terminal it can open a tab in, `nil` from the web page, rooms, `nodecode rpc` and `(nle:slash LINE)` from eval, which show TEXT alone. `(nle:slash LINE :effects '(:clipboard))` names them from eval. Word TEXT by it, so it never claims a copy that did not happen:
 
@@ -432,7 +432,7 @@ The row is one line: line breaks become spaces, and a row wider than the window 
 | Keyword | The row |
 | --- | --- |
 | `:session-id ID` | Stands only in the shells showing session ID. A shell that moves to that session draws it from then on. |
-| `:draft TEXT` | Offers TEXT: Tab on an empty composer puts it there, for the person to send or change. |
+| `:draft TEXT` | Offers TEXT: Tab on an empty composer puts it there, as a paste comes in, for the person to send or change. |
 | `:run LINE` | Offers a slash line instead: Tab on an empty composer runs it as if typed, the way a chord in `keybinds.json` runs one. Its answer's effects work, so `(:draft TEXT)` can come back from the gateway. |
 | `:verb WORD` | The word beside the key, `tab accept` by default for a draft and `tab run` for a line. |
 
