@@ -167,6 +167,17 @@ A request with cache breakpoints, as every Anthropic call has, writes its prompt
 
 A refresh goes out only when it is expected to save at least $0.05: the write the next call avoids, counted in full while the turn is open and at 15% once it ended, less the refresh's own price. It stops when the session moves to another model, when a refresh fails, and for a request that thinks on a token budget. What a refresh cost is counted in the session's usage as a side call, `cache_warming`.
 
+{/* source: src/engine/providers/anthropic.lisp */}
+## anthropic_cache
+
+Every Anthropic request marks its prompt for the provider's cache. An entry lives 5 minutes, which every Anthropic-compatible route accepts, or 1 hour, which writes at 2x the input price instead of 1.25x and survives a longer pause.
+
+| Key | Type | Default |
+| --- | --- | --- |
+| `anthropic_cache.static_ttl` | `5m` or `1h` | `5m` |
+| `anthropic_cache.conversation_ttl` | `5m` or `1h` (1h needs `static_ttl` 1h) | `5m` |
+| `anthropic_cache.room_ttl` | `5m` or `1h`: both, in a channel's sessions | unset |
+
 {/* source: src/gateway/notify.lisp */}
 ## notify
 

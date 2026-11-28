@@ -5577,6 +5577,233 @@ next boot resume."
     (is (member "extended-cache-ttl-2025-04-11" betas :test #'equal))
     (is (equal "1h" (gethash "ttl" (gethash "cache_control" system-block))))))
 
+;;; --- breakpoints across a turn boundary ------------------------------------
+
+(defun anthropic-turns-context (turns &key images &aux (nle::*provider* "anthropic")
+                                                     (nle::*endpoint* nil))
+  "A Messages-lane context over TURNS, message lists oldest first, the last
+the live turn, with IMAGES, (ANCHOR . IMAGES) groups, attached to it."
+  (nle::compile-turn-context
+   (nle::record-with #'nle::make-context-request
+                     (nle::snapshot-context-request
+                      nil
+                      :messages (reduce #'append turns)
+                      :history-turns (loop for (messages . more) on turns
+                                           collect (nle::make-history-turn
+                                                    :messages messages :terminal-p (and more t))))
+                     :visible-images images)))
+
+(defun cache-marks (body &aux (marks '()))
+  "Every block of BODY carrying a cache_control marker, in prompt order, as
+(WHERE INDEX): WHERE :TOOLS, :SYSTEM or a message index."
+  (flet ((scan (where blocks)
+           (when (vectorp blocks)
+             (loop for block across blocks
+                   for index from 0
+                   when (and (hash-table-p block) (gethash "cache_control" block))
+                     do (push (list where index) marks)))))
+    (scan :tools (gethash "tools" body))
+    (scan :system (gethash "system" body))
+    (loop for message across (or (gethash "messages" body) #())
+          for index from 0
+          do (scan index (gethash "content" message)))
+    (nreverse marks)))
+
+(defun cache-prefix-text (body through &key markers)
+  "BODY's tools, system and messages up to THROUGH, a message index, as the
+JSON text the prompt cache keys that prefix by; the cache_control markers
+left out unless MARKERS."
+  (labels ((strip (value)
+             (typecase value
+               (hash-table (unless markers (remhash "cache_control" value))
+                (loop for item being the hash-values of value do (strip item)))
+               ((and vector (not string)) (map nil #'strip value)))
+             value))
+    (let ((copy (strip (nle::copy-json-value body))))
+      (nlk:encode-json-object
+       (json-obj "tools" (or (gethash "tools" copy) #())
+                 "system" (gethash "system" copy)
+                 "messages" (subseq (gethash "messages" copy) 0 (1+ through)))))))
+
+(defun cache-turn-one ()
+  "A finished turn: a question, one tool round, the answer."
+  (list (nle::message "user" "turn one")
+        (wire-message "assistant" :content "checking"
+                                  :tool-calls (vector (wire-tool-call "call-1" "eval" "{}")))
+        (nle::message "tool" "3" :name "eval" :tool-call-id "call-1")
+        (wire-message "assistant" :content "turn one done")))
+
+(defun cache-turn-two (&key live)
+  "Turn two as its own second round sends it (LIVE), its thinking signed, or
+as the turn after it folds it: answered, the thinking gone."
+  (let ((call (wire-message "assistant" :content "looking"
+                                        :tool-calls (vector (wire-tool-call "call-2" "eval" "{}")))))
+    (when live
+      (setf (gethash "reasoning_blocks" call)
+            (vector (json-obj "thinking" "hmm" "signature" "sig-2"))))
+    (append (list (nle::message "user" "turn two") call
+                  (nle::message "tool" "4" :name "eval" :tool-call-id "call-2"))
+            (unless live (list (wire-message "assistant" :content "turn two done"))))))
+
+(deftest anthropic-cache-breakpoint-keeps-the-turns-ahead-across-a-turn-that-changed ()
+  ;; Turn two carries an image and signed thinking; once it ends, turn three
+  ;; folds it without either. Every tail entry turn two wrote sits behind
+  ;; that change, so turn three reads only what turn two marked at turn
+  ;; one's end -- and marks that end itself, however long turn two ran.
+  (let* ((image '((nil ("image/png" . "QUJD"))))
+         (round-one (nle::anthropic-request-body
+                     (anthropic-turns-context (list (cache-turn-one) (list (nle::message "user" "turn two")))
+                                              :images image)))
+         (round-two (nle::anthropic-request-body
+                     (anthropic-turns-context (list (cache-turn-one) (cache-turn-two :live t))
+                                              :images image)))
+         (turn-three (nle::anthropic-request-body
+                      (anthropic-turns-context (list (cache-turn-one) (cache-turn-two)
+                                                     (list (nle::message "user" "turn three"))))))
+         (two (gethash "messages" round-two))
+         (three (gethash "messages" turn-three)))
+    ;; the premise: turn two sends its image and its thinking, turn three neither
+    (is (equal '("text" "image") (map 'list (lambda (block) (gethash "type" block))
+                                      (gethash "content" (aref two 4)))))
+    (is (equal "thinking" (gethash "type" (aref (gethash "content" (aref two 5)) 0))))
+    (is (equal '("text") (map 'list (lambda (block) (gethash "type" block))
+                              (gethash "content" (aref three 4)))))
+    (is (notany (lambda (block) (equal "thinking" (gethash "type" block)))
+                (gethash "content" (aref three 5))))
+    ;; turn two's own prefix changed: no entry it wrote from there on is read again
+    (is (not (equal (cache-prefix-text round-two 4) (cache-prefix-text turn-three 4))))
+    ;; turn one ends at message 3; turn two's first round marks it beside the
+    ;; tail and the round before it, which lies in turn one
+    (is (equal '((:system 0) (2 0) (3 0) (4 1)) (cache-marks round-one)))
+    ;; its second round marks it beside the tail and turn two's own round boundary
+    (is (equal '((:system 0) (3 0) (4 1) (6 0)) (cache-marks round-two)))
+    ;; turn three marks turn two's end for the next turn, and turn one's end, to read
+    (is (equal '((:system 0) (3 0) (7 0) (8 0)) (cache-marks turn-three)))
+    (dolist (body (list round-one round-two turn-three))
+      (is (<= (length (cache-marks body)) 4) "never more than the four breakpoints"))
+    ;; what turn two wrote at turn one's end is turn three's prefix there, byte
+    ;; for byte: tools, system and turn one, the markers included, and the
+    ;; first round's with the markers aside
+    (is (equal (cache-prefix-text round-two 3 :markers t) (cache-prefix-text turn-three 3 :markers t)))
+    (is (equal (cache-prefix-text round-one 3) (cache-prefix-text turn-three 3)))))
+
+(deftest anthropic-cache-breakpoint-at-a-turn-end-merged-into-the-next-turn ()
+  ;; A turn stopped behind its tool result: the next turn's question merges
+  ;; into the same user message, and the turn's end is that message's
+  ;; tool_result block, not the question behind it.
+  (let* ((stopped (butlast (cache-turn-one)))
+         (body (nle::anthropic-request-body
+                (anthropic-turns-context (list stopped (list (nle::message "user" "turn two"))))))
+         (blocks (gethash "content" (aref (gethash "messages" body) 2))))
+    (is (equal '("tool_result" "text") (map 'list (lambda (block) (gethash "type" block)) blocks)))
+    (is (equal '((:system 0) (0 0) (2 0) (2 1)) (cache-marks body)))))
+
+(deftest anthropic-cache-breakpoints-in-a-turn-with-none-ahead ()
+  ;; One live turn, compiled with its history turn or without, images or not:
+  ;; the tail, the previous round's boundary, system and tools, as before.
+  (let* ((turn (list (nle::message "user" "add")
+                     (wire-message "assistant" :content "checking"
+                                               :tool-calls (vector (wire-tool-call "call-1" "eval" "{}")))
+                     (nle::message "tool" "3" :name "eval" :tool-call-id "call-1")))
+         (flat (nle::anthropic-request-body (anthropic-context turn)))
+         (one (nle::anthropic-request-body (anthropic-turns-context (list turn))))
+         (pictured (nle::anthropic-request-body
+                    (anthropic-turns-context (list turn) :images '((nil ("image/png" . "QUJD")))))))
+    (is (equal '((:tools 0) (:system 0) (0 0) (2 0)) (cache-marks flat)))
+    (is (equal (cache-marks flat) (cache-marks one)) "a live turn alone is the flat compile")
+    (is (equal '((:tools 0) (:system 0) (0 1) (2 0)) (cache-marks pictured))))
+  ;; a lone question: the tail, system and tools
+  (is (equal '((:tools 0) (:system 0) (0 0))
+             (cache-marks (nle::anthropic-request-body (anthropic-user-context "add")))))
+  ;; no messages, or no message member at all: the static markers alone
+  (dolist (body (list (json-obj "system" (vector (json-obj "type" "text" "text" "s")) "messages" (vector))
+                      (json-obj "system" (vector (json-obj "type" "text" "text" "s")))))
+    (is (null (nle::apply-anthropic-cache-breakpoints body :turn-ends '((0 . 0) (0 . 0)))))
+    (is (equal '((:system 0)) (cache-marks body)))))
+
+(deftest anthropic-cache-breakpoints-ahead-of-a-turn-spend-only-what-explicit-markers-leave ()
+  ;; Two explicit markers on the system blocks leave two: the tail and the
+  ;; end of the turn ahead, in that order.
+  (let* ((context (anthropic-turns-context (list (cache-turn-one) (cache-turn-two :live t))))
+         (body (nle::anthropic-request-body context)))
+    (is (equal '((:system 0) (3 0) (4 0) (6 0)) (cache-marks body)))
+    (loop for message across (gethash "messages" body)
+          do (loop for block across (gethash "content" message)
+                   do (remhash "cache_control" block)))
+    (setf (gethash "system" body)
+          (vector (json-obj "type" "text" "text" "a" "cache_control" (json-obj "type" "ephemeral"))
+                  (json-obj "type" "text" "text" "b" "cache_control" (json-obj "type" "ephemeral"))))
+    (nle::apply-anthropic-cache-breakpoints body :turn-ends '((3 . 0) nil))
+    (is (equal '((:system 0) (:system 1) (3 0) (6 0)) (cache-marks body)))))
+
+(deftest anthropic-cache-ttl-reads-the-anthropic-cache-section ()
+  (let ((context (anthropic-turns-context (list (cache-turn-one) (cache-turn-two :live t)))))
+    (flet ((send (config)
+             (with-temp-file (path :contents config)
+               (let ((nle::*shared-config-path* path))
+                 (multiple-value-bind (body betas) (nle::anthropic-request-body context)
+                   (list (nle::cache-control-ttls
+                          (sb-ext:string-to-octets (nlk:encode-json-object body) :external-format :utf-8))
+                         betas))))))
+      ;; unconfigured: five minutes, no ttl member, no beta
+      (let ((body (nle::anthropic-request-body context)))
+        (is (= 4 (length (cache-marks body))))
+        (is (notany (lambda (mark)
+                      (destructuring-bind (where index) mark
+                        (gethash "ttl" (gethash "cache_control"
+                                                (aref (if (eq where :system)
+                                                          (gethash "system" body)
+                                                          (gethash "content" (aref (gethash "messages" body) where)))
+                                                      index)))))
+                    (cache-marks body))))
+      (is (equal '((300 300 300 300) nil) (send "{}")))
+      ;; the hour stamps every marker and asks for its beta, which cache warming reads as 3600 s
+      (is (equal '((3600 3600 3600 3600) ("extended-cache-ttl-2025-04-11"))
+                 (send "{\"anthropic_cache\": {\"static_ttl\": \"1h\", \"conversation_ttl\": \"1h\"}}")))
+      ;; the system's hour ahead of the conversation's five minutes
+      (is (equal '((3600 300 300 300) ("extended-cache-ttl-2025-04-11"))
+                 (send "{\"anthropic_cache\": {\"static_ttl\": \"1h\"}}")))
+      ;; the conversation's hour behind the system's five minutes is a request the API refuses
+      (signals-error nlk:config-refusal
+        (nlk:section-settings (nlk:find-section '("anthropic_cache"))
+                              (json-obj "conversation_ttl" "1h")))
+      ;; a refused section sends what every route accepts
+      (is (equal '((300 300 300 300) nil)
+                 (send "{\"anthropic_cache\": {\"conversation_ttl\": \"1h\"}}")))
+      ;; a bound policy stands instead of the section
+      (let ((nle::*anthropic-cache-breakpoints* '(:static "5m" :conversation "5m")))
+        (is (equal '((300 300 300 300) nil)
+                   (send "{\"anthropic_cache\": {\"static_ttl\": \"1h\", \"conversation_ttl\": \"1h\"}}"))))
+      (let ((nle::*anthropic-cache-breakpoints* '(:static "5m" :conversation "1h")))
+        ;; a bound conversation hour takes the static markers with it
+        (is (equal '((3600 3600 3600 3600) ("extended-cache-ttl-2025-04-11")) (send "{}"))))
+      (let ((nle::*anthropic-cache-breakpoints* nil))
+        (is (null (cache-marks (nle::anthropic-request-body context))) "NIL places none")))))
+
+(deftest anthropic-cache-room-ttl-covers-a-channel-session ()
+  (let ((asked '()))
+    (with-stubbed-fdefinition (nlk:session-source-kind (session-id)
+                                (push session-id asked)
+                                (if (equal session-id "discord-1") "channel" "gateway"))
+      (with-temp-file (path :contents "{\"anthropic_cache\": {\"static_ttl\": \"5m\"}}")
+        (let ((nle::*shared-config-path* path))
+          (is (equal '(:static "5m" :conversation "5m") (nle::anthropic-cache-policy "discord-1")))
+          (is (null asked) "no room_ttl asks no session its source")))
+      (with-temp-file (path :contents "{\"anthropic_cache\": {\"room_ttl\": \"1h\"}}")
+        (let ((nle::*shared-config-path* path))
+          (is (equal '(:static "1h" :conversation "1h") (nle::anthropic-cache-policy "discord-1")))
+          (is (equal '(:static "5m" :conversation "5m") (nle::anthropic-cache-policy "tui-1")))
+          (is (equal '(:static "5m" :conversation "5m") (nle::anthropic-cache-policy nil)))
+          (let ((body (json-obj "system" (vector (json-obj "type" "text" "text" "s"))
+                                "messages" (vector (json-obj "role" "user" "content"
+                                                             (vector (json-obj "type" "text" "text" "hi")))))))
+            (is (equal '("extended-cache-ttl-2025-04-11")
+                       (nle::apply-anthropic-cache-breakpoints
+                        body :policy (nle::anthropic-cache-policy "discord-1"))))
+            (is (equal '(3600 3600)
+                       (nle::cache-control-ttls
+                        (sb-ext:string-to-octets (nlk:encode-json-object body) :external-format :utf-8))))))))))
+
 ;;; --- the turn.provider_request durable fact --------------------------------
 
 (deftest provider-request-is-a-durable-fact (with-session-store ("request-fact"))

@@ -191,12 +191,14 @@ tools as a set, so their order is no change."
           :initial-value (anthropic-prefix (anthropic-prefix (anthropic-prefix "" provider) model)
                                            (or system-prompt ""))))
 
-(defun anthropic-messages (wire &optional prefix)
+(defun anthropic-messages (wire &optional prefix ends)
   "Convert the chat-shaped message vector to Anthropic messages, merging
 consecutive same-role entries into one message's content blocks. => (values
-MESSAGES PREFIX): PREFIX, an adaptive request's ANTHROPIC-FRAME-PREFIX,
-extended over every block the request carries -- what the reply's thinking
-is bound to -- or NIL under budget thinking."
+MESSAGES PREFIX POSITIONS): PREFIX, an adaptive request's
+ANTHROPIC-FRAME-PREFIX, extended over every block the request carries --
+what the reply's thinking is bound to -- or NIL under budget thinking;
+POSITIONS, for each index into WIRE that ENDS lists, the last block that far
+as (MESSAGE-INDEX . BLOCK-INDEX) into MESSAGES, or NIL when none is."
   ;; A message with no blocks is left out (the wire refuses empty content);
   ;; its neighbours then merge, so the roles still alternate. Under PREFIX an
   ;; assistant message's thinking replays only behind the prefix its round was
@@ -205,9 +207,13 @@ is bound to -- or NIL under budget thinking."
   ;; thinking block after its prompt, but another one now precedes it'), so a
   ;; block shed or replayed again changes the prefix of every round after it,
   ;; and their thinking sheds with it.
+  ;; A wire message merged into the one before it ends inside that message,
+  ;; so a position names its block, not only its message.
   (loop with messages = (make-array 0 :adjustable t :fill-pointer t)
         with role-before = nil
+        with positions = '()
         for msg across wire
+        for index from 0
         when (hash-table-p msg)
           do (multiple-value-bind (role blocks)
                  (anthropic-message-blocks msg (or (null prefix)
@@ -225,7 +231,12 @@ is bound to -- or NIL under budget thinking."
                              (concatenate 'vector (gethash "content" last) blocks)))
                      (vector-push-extend (json-object "role" role "content" (coerce blocks 'vector))
                                          messages))))
-        finally (return (values messages prefix))))
+        when (and (member index ends) (plusp (length messages)))
+          do (push (cons index (cons (1- (length messages))
+                                     (1- (length (gethash "content" (alexandria:last-elt messages))))))
+                   positions)
+        finally (return (values messages prefix
+                                (mapcar (lambda (end) (cdr (assoc end positions))) ends)))))
 
 (defun signed-thinking-blocks (entries)
   "ENTRIES, a reply's thinking blocks newest first as (INDEX TEXT SIGNATURE)
@@ -392,62 +403,159 @@ request that thinks."
 ;;; marker is the one that makes a multi-round turn cheap (round N+1 reads
 ;;; round N's whole prompt); the static markers are fallback match points for
 ;;; when the tail no longer matches (messages_request_body.zig
-;;; applyCacheBreakpoints, budget and spend order verbatim).
+;;; applyCacheBreakpoints, budget and spend order verbatim, for a turn with
+;;; no turn ahead of it in the window).
+;;;
+;;; A turn that ended changes when the next one starts: its images leave the
+;;; window and its thinking sheds behind them (context.lisp TURN-OPENINGS).
+;;; Every tail entry the turn wrote sits behind that change, and the API
+;;; finds an entry only at a breakpoint or within about twenty blocks ahead
+;;; of one, so with markers on the tail alone the next turn reads nothing
+;;; past the system prompt and writes the whole conversation again. A turn
+;;; with turns ahead of it in the window marks where the newest of them
+;;; ends -- ahead of every change the live turn's own end can make, so the
+;;; next turn reads it -- and, on its first round, where the one before that
+;;; ends: the entry the turn before wrote there, which this round reads
+;;; however long that turn ran.
 
 ;;; TTLs are "5m" or "1h". Both 5m is the turn_engine.zig default routing (the
-;;; five-minute lifetime is accepted on every Anthropic-compatible route). NIL
-;;; disables placement entirely. Mutable material.
-(defparameter *anthropic-cache-breakpoints* '(:static "5m" :conversation "5m")
-  "Cache breakpoint policy: :STATIC ttl covers tools+system, :CONVERSATION
-ttl covers the message tail.")
+;;; five-minute lifetime is accepted on every Anthropic-compatible route); the
+;;; anthropic_cache section opts into the hour. A one-hour entry must stand
+;;; ahead of every five-minute one, and tools and system lead the messages,
+;;; so the conversation takes the hour only with the static markers.
+(nlk:define-section ("anthropic_cache")
+  (:guide "How long Anthropic's prompt cache keeps what a request wrote: 5m on every Anthropic-compatible route, or 1h, which writes at twice the input price instead of 1.25 times and keeps the prompt across a pause longer than five minutes")
+  ("static_ttl" :choice :options '("5m" "1h") :default "5m"
+                :doc "the tools and the system prompt")
+  ("conversation_ttl" :choice :options '("5m" "1h") :default "5m"
+                      :doc "the conversation; 1h only with static_ttl 1h")
+  ("room_ttl" :choice :options '("5m" "1h")
+              :doc "both, in a channel's sessions, where the next message often comes after a pause; unset, they keep the two above")
+  (:reader (lambda (values table)
+             (declare (ignore table))
+             (destructuring-bind (&key static-ttl conversation-ttl &allow-other-keys) values
+               (when (and (equal conversation-ttl "1h") (not (equal static-ttl "1h")))
+                 (error 'nlk:config-refusal
+                        :detail "anthropic_cache.conversation_ttl 1h needs static_ttl 1h: a one-hour entry must stand ahead of every five-minute one")))
+             values)))
 
-(defun apply-anthropic-cache-breakpoints (body &aux (policy *anthropic-cache-breakpoints*)
-                                                    (betas '()))
-  "Place prompt-cache breakpoints on BODY per *ANTHROPIC-CACHE-BREAKPOINTS*."
+;;; :CONFIG reads the shared config's anthropic_cache section at every
+;;; request; a binding to a policy plist, or to NIL, which disables placement
+;;; entirely, stands instead of it. Mutable material.
+(defparameter *anthropic-cache-breakpoints* :config
+  "Cache breakpoint policy: :CONFIG for the anthropic_cache section, else a
+plist whose :STATIC ttl covers tools+system and :CONVERSATION ttl the
+messages, or NIL for none.")
+
+(defparameter *anthropic-cache-room-source* "channel"
+  "The invocation source kind whose sessions anthropic_cache.room_ttl covers:
+what a channel's room and lane turns are started by.")
+
+(defun anthropic-cache-policy (&optional session-id &aux (policy *anthropic-cache-breakpoints*))
+  "The breakpoint policy a request of SESSION-ID places: the plist
+*ANTHROPIC-CACHE-BREAKPOINTS* holds, or under :CONFIG the anthropic_cache
+section's."
+  ;; A section that refuses reads as its defaults, the lifetime every route
+  ;; accepts; the refusal itself is the settings surface's to show. The
+  ;; session's source is asked only when room_ttl is set.
+  (if (eq policy :config)
+      (destructuring-bind (&key (static-ttl "5m") (conversation-ttl "5m") room-ttl &allow-other-keys)
+          (ignore-errors
+           (nlk:section-settings (nlk:find-section '("anthropic_cache"))
+                                 (json-value (read-shared-config) :object "anthropic_cache")))
+        (if (and room-ttl (stringp session-id)
+                 (equal *anthropic-cache-room-source* (nlk:session-source-kind session-id)))
+            (list :static room-ttl :conversation room-ttl)
+            (list :static static-ttl :conversation conversation-ttl)))
+      policy))
+
+(defun apply-anthropic-cache-breakpoints (body &key turn-ends (policy (anthropic-cache-policy))
+                                          &aux (betas '()))
+  "Place prompt-cache breakpoints on BODY per POLICY (ANTHROPIC-CACHE-POLICY).
+TURN-ENDS, the third value of ANTHROPIC-MESSAGES, names the last block of
+the newest turn ahead of the live one and of the turn before that, NIL for
+one the window lacks."
   ;; Returns the list of anthropic-beta header values the placement requires.
-  ;; Spend order is the Zig order: conversation tail, previous round boundary,
-  ;; then system (covers tools + system) and tools last, because the tool
-  ;; marker only covers tools and only survives system-block churn.
-  (when (and policy (or (getf policy :static) (getf policy :conversation)))
-    ;; Anthropic honours four breakpoints; explicit markers always win the budget
-    (let ((remaining 4))
-      (flet ((count-blocks (blocks)
-               (when (vectorp blocks)
-                 (decf remaining (count-if (lambda (block) (json-value block :any "cache_control"))
-                                           blocks))))
-             (spend (ttl blocks)
-               ;; BLOCKS is the content vector whose last block takes the marker,
-               ;; unless one is already set there: only a marker placed spends one.
-               (when (plusp remaining)
-                 (let* ((one-hour-p (string-equal ttl "1h"))
-                        (marker (json-object "type" "ephemeral"
-                                             :when one-hour-p "ttl" "1h"))
-                        (last (and (vectorp blocks) (plusp (length blocks))
-                                   (aref blocks (1- (length blocks))))))
-                   (when one-hour-p
-                     (pushnew "extended-cache-ttl-2025-04-11" betas :test #'equal))
-                   (when (and (hash-table-p last) (null (gethash "cache_control" last)))
-                     (setf (gethash "cache_control" last) marker)
-                     (decf remaining))))))
+  ;; With no turn ahead, spend order is the Zig order: conversation tail,
+  ;; previous round boundary, then system (covers tools + system) and tools
+  ;; last, because the tool marker only covers tools and only survives
+  ;; system-block churn. With one, the end of the turn ahead comes second
+  ;; and system third, and the fourth goes where this round reads: the
+  ;; previous round's boundary once the live turn has one, and on its first
+  ;; round, where that boundary still lies in the turn that just changed, the
+  ;; end of the turn before -- what every round of the turn ahead marked.
+  (when-let (policy (if (eq policy :config) (anthropic-cache-policy) policy))
+    (let* ((remaining 4)
+           (conversation (getf policy :conversation))
+           ;; a one-hour entry stands ahead of every five-minute one
+           (static (and (getf policy :static)
+                        (if (and conversation (string-equal conversation "1h"))
+                            "1h"
+                            (getf policy :static))))
+           (messages (or (json-value body :array "messages") #()))
+           (pre-turn (first turn-ends))
+           (earlier (second turn-ends)))
+      (labels ((count-blocks (blocks)
+                 (when (vectorp blocks)
+                   (decf remaining (count-if (lambda (block) (json-value block :any "cache_control"))
+                                             blocks))))
+               (content (index)
+                 (and index (< -1 index (length messages))
+                      (json-value (aref messages index) :any "content")))
+               (spend (ttl blocks &optional (at (and (vectorp blocks) (1- (length blocks)))))
+                 ;; the block AT of BLOCKS takes the marker, unless one is already
+                 ;; set there: only a marker placed spends one
+                 (when (and ttl (plusp remaining) (vectorp blocks) at (< -1 at (length blocks)))
+                   (let ((block (aref blocks at))
+                         (one-hour-p (string-equal ttl "1h")))
+                     (when (and (hash-table-p block) (null (gethash "cache_control" block)))
+                       (when one-hour-p
+                         (pushnew "extended-cache-ttl-2025-04-11" betas :test #'equal))
+                       (setf (gethash "cache_control" block)
+                             (json-object "type" "ephemeral" :when one-hour-p "ttl" "1h"))
+                       (decf remaining)))))
+               (spend-end (end)
+                 (when end
+                   (spend conversation (content (car end)) (cdr end)))))
+        ;; Anthropic honours four breakpoints; explicit markers always win the budget
         (count-blocks (gethash "system" body))
         (count-blocks (gethash "tools" body))
-        (loop for message across (json-array body "messages")
+        (loop for message across messages
               do (count-blocks (json-value message :any "content")))
-        (let ((conversation (getf policy :conversation))
-              (messages (json-value body :array "messages")))
-          (when conversation
-            ;; the final block of the final message: this round's whole prompt, read next round
-            (spend conversation (and (plusp (length messages))
-                                     (json-value (alexandria:last-elt messages) :any "content")))
-            ;; the newest user-role message below it: the previous round's boundary
-            (spend conversation (loop for index from (- (length messages) 2) downto 0
-                                      for message = (aref messages index)
-                                      when (user-role-message-p message)
-                                        return (gethash "content" message)))))
-        (when-let (static (getf policy :static))
-          (spend static (gethash "system" body))
-          (spend static (gethash "tools" body))))))
+        (let ((previous-round (loop for index from (- (length messages) 2) downto 0
+                                    when (user-role-message-p (aref messages index))
+                                      return index)))
+          ;; the final block of the final message: this round's whole prompt, read next round
+          (spend conversation (content (1- (length messages))))
+          (cond (pre-turn
+                 (spend-end pre-turn)
+                 (spend static (gethash "system" body))
+                 ;; a previous round's boundary inside the live turn, behind PRE-TURN
+                 (when (and previous-round
+                            (or (> previous-round (car pre-turn))
+                                (and (= previous-round (car pre-turn))
+                                     (> (length (content previous-round)) (1+ (cdr pre-turn))))))
+                   (spend conversation (content previous-round)))
+                 (spend-end earlier)
+                 (spend conversation (content previous-round))
+                 (spend static (gethash "tools" body)))
+                (t
+                 ;; the newest user-role message below the tail: the previous round's boundary
+                 (spend conversation (content previous-round))
+                 (spend static (gethash "system" body))
+                 (spend static (gethash "tools" body))))))))
   betas)
+
+(defun anthropic-turn-ends (context wire)
+  "The ENDS ANTHROPIC-MESSAGES places: the indices into WIRE, CONTEXT's
+messages with the head joined, of the last message of the newest turn ahead
+of the live one and of the turn before that, NIL for one the window lacks."
+  ;; A head with no user message to join stands first, one message ahead of
+  ;; the indices CONTEXT's own messages count.
+  (multiple-value-bind (live before) (turn-openings context)
+    (let ((shift (- (length wire) (length context.messages))))
+      (list (and live (plusp live) (+ live shift -1))
+            (and before (plusp before) (+ before shift -1))))))
 
 (defun anthropic-request-body (context)
   "Build a Messages API request from compiled CONTEXT: system hoisted to the
@@ -496,13 +604,15 @@ breakpoints placed by policy."
                                        :test #'string-equal))))
        (sampling-p (not (or budget adaptive-effort)))
        ;; the head joins before the breakpoints: it is the prefix
+       (wire (messages-with-head context))
        (conversation (multiple-value-list
-                      (anthropic-messages (messages-with-head context)
+                      (anthropic-messages wire
                                           (and adaptive-p
                                                (anthropic-frame-prefix config.provider
                                                                        config.model
                                                                        context.system-prompt
-                                                                       tools)))))
+                                                                       tools))
+                                          (anthropic-turn-ends context wire))))
        (body (json-object
               "model" config.model
               "max_tokens" max-tokens
@@ -531,7 +641,9 @@ breakpoints placed by policy."
               :opt "temperature" (and sampling-p
                                       config.temperature)
               :opt "top_p" (and sampling-p config.top-p)))
-       (betas (apply-anthropic-cache-breakpoints body)))
+       (betas (apply-anthropic-cache-breakpoints body :turn-ends (third conversation)
+                                                      :policy (anthropic-cache-policy
+                                                               context.session-id))))
     (values body betas (second conversation))))
 
 (define-provider-lane call-anthropic-streaming
