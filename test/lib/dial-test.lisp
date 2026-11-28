@@ -239,3 +239,19 @@ LISTEN-HOST took, both closed on the way out."
       (is (= 200 (nth-value 1 (nlk:http :get "http://127.0.0.1/"))))
       (is (= 200 (nth-value 1 (nlk:http :get "http://127.0.0.1/" :max-redirects 0))))
       (is (equal '(0 5) limits) "existing callers follow five; the probe can require the original endpoint"))))
+
+(deftest dial-a-wss-handshake-leaves-cl+ssl-s-check-flag-as-it-found-it ()
+  ;; websocket-driver's client sets cl+ssl's process-wide check flag before
+  ;; each wss handshake. Left set, it is every later stream's :VERIFY default
+  ;; -- on Windows the release feed's, checked then against a context that
+  ;; trusts no root. The peer here takes the connection and hangs up: the
+  ;; handshake fails, after the flag was set.
+  (let ((cl+ssl::*ssl-check-verify-p* :unspecified)
+        (listener (usocket:socket-listen "127.0.0.1" 0 :reuse-address t :element-type '(unsigned-byte 8))))
+    (nlk:with-cleanup ((usocket:socket-close listener))
+      (let ((peer (bt2:make-thread (lambda () (ignore-errors (usocket:socket-close (usocket:socket-accept listener))))
+                                   :name "a wss peer that hangs up")))
+        (is (signals-error error
+              (wsd:start-connection (wsd:make-client (format nil "wss://127.0.0.1:~d/" (usocket:get-local-port listener))))))
+        (bt2:join-thread peer)
+        (is (eq :unspecified cl+ssl::*ssl-check-verify-p*) "and cl+ssl's check flag is as it was")))))
