@@ -3773,18 +3773,25 @@ it there."
   (receipt "calls" (json-object "verb" verb :opt "source" (receipt-source source))))
 
 ;;; --- the round's calls ---------------------------------------------------
-;;; A round's calls run one after another in model order, each body on the
-;;; turn thread: a call's fact, then its result fact, then the next call's —
-;;; the one shape the wire fold pairs and every provider accepts. One
-;;; workspace bracket per call: the diff document rides its result, the
-;;; checkpoint anchors that post-tree.
+;;; A round's calls answer in model order. Most rounds run them one after
+;;; another, each body on the turn thread: a call's fact, then its result
+;;; fact, then the next call's. One workspace bracket per call: the diff
+;;; document rides its result, the checkpoint anchors that post-tree.
+;;;
+;;; A round of two or more calls that may all overlap (CONCURRENT-ROUND-P)
+;;; runs them at once instead, each body on a worker thread of its own
+;;; (RUN-CONCURRENT-TOOL-CALLS): every call's fact first, one workspace
+;;; bracket around them all, then every result in model order. Both shapes
+;;; fold on the wire, which pairs a result with its call by id.
 
 (defstruct (tool-run (:conc-name run-))
   "One call of a round through its dispatch: what preflight decoded, what
-the body answered and whether it failed, and whether its result fact is
-durable yet. Live-only."
+the body answered and whether it failed, and whether its call and result
+facts are durable yet. A call that runs on a worker thread keeps the
+thread and how its body ended (OUTCOME). Live-only."
   call-id name raw-arguments entry arguments refusal
-  text settle metadata failed duration-ms closed started)
+  text settle metadata failed duration-ms opened closed started
+  worker outcome)
 
 (nlk:access (run tool-run))
 
@@ -3813,7 +3820,8 @@ call may run."
                                     (*tool-result-metadata* nil)
                                     (*tool-call-failed* nil)
                                     (*executing-tool-call-id* run.call-id))
-  "Run RUN's tool body on the current thread, the turn thread, and keep what
+  "Run RUN's tool body on the current thread - the turn thread, or the call's
+worker when its round runs at once (RUN-CONCURRENT-TOOL-CALLS) - and keep what
 it answered: the TEXT, the
 SETTLE thunk a body may return as its second value, the metadata the body
 attached, whether it failed, and the measured wall time. The body is a
@@ -3879,6 +3887,21 @@ aside; a cancel raised in it is the turn's unwind."
       (setf run.metadata (and (hash-table-p *tool-result-metadata*)
                                     *tool-result-metadata*)
             run.failed *tool-call-failed*))))
+
+(defun record-cut-call (run turn)
+  "Close RUN, a call of TURN whose fact is durable, as a call the turn's
+unwind cut before its reply recorded: `interrupted by user' as its result."
+  ;; The model reads the words; the card, who stopped the call and what it
+  ;; had written by then (CALL-STOP-DOCUMENT).
+  (nlk:record-tool-result turn run.call-id run.name
+                          ;; under what its shell had written by then, as a
+                          ;; terminal shows it above the stop
+                          (format nil "~@[~a~&~]interrupted by user"
+                                  (call-stop-shell-tail run.call-id))
+                          :metadata (when-let (stop (call-stop-document
+                                                     turn run.call-id run.started))
+                                      (json-object "stopped" stop)))
+  (setf run.closed t))
 
 (defun run-tool-call (run turn)
   "Run one call of the round and answer its tool message: its call fact, its
@@ -3985,17 +4008,303 @@ recovery closes those (RECOVER-INTERRUPTED-TURNS)."
     ;; an unanswered call. The turn is still open here; RUN's handler ends it
     ;; after this unwind.
     (when (and turn (not run.closed))
-      ;; The model reads the words; the card, who stopped the call and what
-      ;; it had written by then (CALL-STOP-DOCUMENT).
-      (ignore-errors
-       (nlk:record-tool-result turn run.call-id run.name
-                               ;; under what its shell had written by then,
-                               ;; as a terminal shows it above the stop
-                               (format nil "~@[~a~&~]interrupted by user"
-                                       (call-stop-shell-tail run.call-id))
-                               :metadata (when-let (stop (call-stop-document
-                                                          turn run.call-id run.started))
-                                           (json-object "stopped" stop))))
+      (ignore-errors (record-cut-call run turn))
+      (ignore-errors (notify-turn-facts-committed)))))
+
+;;; --- a round's calls at once -------------------------------------------
+;;; Providers are asked for parallel calls on every request, and a round
+;;; that carries two long calls would otherwise hold the second behind the
+;;; first. A round runs at once when it has two or more calls preflight let
+;;; through and every one of them is a call that may overlap its siblings:
+;;; a tool listed in *CONCURRENT-TOOLS* whose gate passes the call's
+;;; arguments. Anything else keeps the sequential shape, whole: a round is
+;;; never split, so a call that must run alone also runs after everything
+;;; the model put ahead of it and before everything it put behind.
+;;;
+;;; Facts stay on the turn thread. The workers run bodies only (RUN-TOOL-BODY)
+;;; and record nothing: every call fact lands in model order before the
+;;; first worker starts, every result fact in model order after the last
+;;; one ended. A cancel reaches every worker by itself, since each body is a
+;;; cancellable-wait region of its own thread, and whatever unwinds the
+;;; round closes every call whose fact landed.
+
+(defparameter *concurrent-tools*
+  (list (cons "eval" 'eval-call-may-overlap-p))
+  "(NAME . GATE) for each tool whose calls may run at once with the other
+calls of their round, each body on a worker thread of its own: GATE T for a
+tool every call of which may, else a function of a call's decoded arguments
+answering true when that call may. A tool runs only on the turn thread until
+it is listed here, so a tool a cell registers is never run beside its
+siblings unless it says it can be.")
+
+(defparameter *serial-eval-operators*
+  '("CONTEXT" "HOOK" "UNHOOK" "REVERT" "CONFIG-SET" "SELECT-MODEL" "SELECT-EFFORT"
+    "RESTART-CELLS" "NEW-CELL" "MOVE-TO-CELL" "FOLD-CELL"
+    "LOAD" "REQUIRE" "COMPILE-FILE" "LOAD-SYSTEM" "QUICKLOAD")
+  "Names of the operators an eval snippet runs alone for, beside every
+operator named DEF...: each rewrites state the snippets after it read -
+the session's context, the hook chains, the image's defaults, its cells,
+its code - so a snippet calling one keeps its round sequential.")
+
+(defparameter *snippet-history-names* '("*" "**" "***" "/" "//" "///")
+  "The REPL history variables a snippet reads its predecessors' values by.
+In a round that runs at once every snippet reads the history the round
+started with, so one that names any of them keeps its round sequential.")
+
+(defun serial-snippet-p (text &aux (pending (snippet-forms text))
+                                   (seen (make-hash-table :test #'eq)))
+  "True when the eval snippet TEXT must not overlap the other calls of its
+round: one of its forms calls a definer or an operator of
+*SERIAL-EVAL-OPERATORS*, or reads the snippet history in value position
+(*SNIPPET-HISTORY-NAMES*). TEXT is read as the eval tool reads it
+(SNIPPET-FORMS), so a text that does not read runs nothing and is not
+serial."
+  ;; A walk of the read forms, not of their expansion: an operator a macro
+  ;; hides is not seen. The walk is iterative and keeps every cons it
+  ;; visited, since the reader builds circular and arbitrarily deep
+  ;; structure as readily as forms. Quoted data is skipped, a #'NAME too; a
+  ;; backquote's unquoted forms are walked.
+  (flet ((serial-operator-p (symbol &aux (name (symbol-name symbol)))
+           (or (and (> (length name) 3) (string= "DEF" name :end2 3))
+               (member name *serial-eval-operators* :test #'string=))))
+    (loop
+      (when (null pending) (return nil))
+      (let ((form (pop pending)))
+        (typecase form
+          (symbol
+           (when (member (symbol-name form) *snippet-history-names* :test #'string=)
+             (return t)))
+          (sb-impl::comma (push (sb-impl::comma-expr form) pending))
+          (cons
+           (unless (gethash form seen)
+             (setf (gethash form seen) t)
+             (let ((head (car form)))
+               (if (symbolp head)
+                   (when (serial-operator-p head) (return t))
+                   (push head pending))
+               (unless (eq head 'quote)
+                 (loop for tail = (cdr form) then (cdr tail)
+                       while (consp tail)
+                       until (gethash tail seen)
+                       do (setf (gethash tail seen) t)
+                          (unless (and (eq head 'function) (symbolp (car tail)))
+                            (push (car tail) pending))
+                       finally (when (and tail (atom tail)) (push tail pending))))))))))))
+
+(defun eval-call-may-overlap-p (arguments &aux (form (and (hash-table-p arguments)
+                                                         (gethash "form" arguments))))
+  "The eval tool's gate in *CONCURRENT-TOOLS*: true when the call's form is
+text and not a snippet that must run alone (SERIAL-SNIPPET-P)."
+  ;; Every eval form already evaluates on a thread of its own (exec.lisp
+  ;; BACKGROUND-CAPABLE-EVAL), against a private copy of the snippet
+  ;; history, so two of them at once share what a backgrounded one shares
+  ;; with the calls after it today.
+  (and (stringp form) (not (serial-snippet-p form))))
+
+(defun concurrent-call-p (run &aux (gate (cdr (assoc run.name *concurrent-tools*
+                                                     :test #'string=))))
+  "True when RUN, a call preflight let through, may run at once with the
+other calls of its round (*CONCURRENT-TOOLS*). A gate that signals says no."
+  (and gate (or (eq gate t) (ignore-errors (funcall gate run.arguments))) t))
+
+(defun concurrent-round-p (runs &aux (runnable (remove-if #'run-refusal runs)))
+  "True when RUNS, a round's calls after preflight and metering, run at
+once: two or more of them may run, and every one that may run may overlap
+the others (CONCURRENT-CALL-P). A round of one runnable call, refused calls
+aside, keeps the turn thread and spawns nothing."
+  (and (rest runnable) (every #'concurrent-call-p runnable)))
+
+(defparameter *tool-worker-specials*
+  '(*current-durable-turn* *live-turn* *provider-round* nlk:*caller-frames*
+    *provider* *model* *reasoning-effort* *default-target-shadowed*
+    *previous-request-json* *request-bodies-cap* *turn-tools* *tool-choice*
+    *refusal-hold* *retry-base-delay*
+    *package* *readtable* *standard-output* *error-output* *trace-output*)
+  "The turn thread's bindings a round's worker thread runs its body under:
+the turn and its live meter, the round, the stack the round was dispatched
+from, the session's target and tool offer, and the reader, package and
+streams. A new thread starts with none of them (BT2:MAKE-THREAD). The
+bindings a body makes for itself (*EXECUTING-TOOL-CALL-ID*, the result
+metadata, the failure flag) it makes on the worker, as RUN-TOOL-BODY does
+on the turn thread.")
+
+(defvar *tool-worker-stop* nil
+  "On a round's worker thread, while its body runs, the catch tag the
+round's unwind throws it to (STOP-TOOL-WORKER); NIL everywhere else.")
+
+(defun stop-tool-worker ()
+  "Unwind the round's worker thread this runs on to the end of its body,
+when it is still inside one: the interruption a round's unwind sends the
+workers it did not wait for."
+  (when *tool-worker-stop* (throw *tool-worker-stop* :stopped)))
+
+(defun spawn-tool-worker (run turn symbols bound)
+  "Start RUN's body (RUN-TOOL-BODY) on a worker thread of its own, SYMBOLS
+bound to BOUND, their values, there, and keep the thread on RUN. How the body ended lands
+on RUN's OUTCOME: :DONE when it answered, an error it signalled answered
+as its failed text the way the turn thread would have; the cancel condition
+it unwound on; or :STOPPED when its round's unwind stopped it."
+  ;; The worker records no fact and flushes none: the turn's fact hook and
+  ;; part projector are the turn thread's (the gateway binds them there).
+  (setf run.worker
+        (spawn (format nil "tool ~a" (if (string= run.call-id "") run.name run.call-id))
+          (progv symbols bound
+            (let ((*turn-fact-committed-fn* nil)
+                  (*turn-part-fn* nil)
+                  (tag (list :stop)))
+              (setf run.outcome
+                    (catch tag
+                      (let ((*tool-worker-stop* tag))
+                        (handler-case (progn (run-tool-body run turn) :done)
+                          (nlk:turn-cancelled-condition (c) c)
+                          ;; RUN-TOOL-BODY answers an ERROR itself; what
+                          ;; is left would end the thread, and with it the
+                          ;; call's reply.
+                          (serious-condition (c)
+                            (setf run.text (format nil "ERROR: ~a: ~a" (type-of c) c)
+                                  run.settle nil
+                                  run.failed t)
+                            :done))))))))))
+
+(defun join-tool-worker (run &optional timeout
+                         &aux (thread (bt2:thread-native-thread run.worker)))
+  "Wait for RUN's worker thread to end, at most TIMEOUT seconds when given.
+=> true when it has ended."
+  (sb-thread:join-thread thread :default nil :timeout timeout)
+  (not (sb-thread:thread-alive-p thread)))
+
+(defun close-unanswered-call (run turn)
+  "Close RUN, a call of TURN's round run at once whose fact is durable and
+whose reply never recorded: a refused call by its refusal, a call whose
+body finished by its own answer, any other by RECORD-CUT-CALL."
+  (cond (run.refusal
+         (nlk:record-tool-result turn run.call-id run.name run.refusal :failed t)
+         (setf run.closed t))
+        ((eq run.outcome :done)
+         (ignore-errors (settle-tool-run run))
+         (nlk:record-tool-result turn run.call-id run.name run.text
+                                 :duration-ms run.duration-ms
+                                 :failed run.failed
+                                 :metadata (spend-metadata run.metadata))
+         (setf run.closed t))
+        (t (record-cut-call run turn))))
+
+(defun run-concurrent-tool-calls (runs turn &aux (runnable (remove-if #'run-refusal runs)))
+  "Run the round's RUNS at once and answer their tool messages in model
+order (CONCURRENT-ROUND-P says when): every call's fact in model order, one
+workspace bracket around the round, each runnable body on a worker thread of
+its own (SPAWN-TOOL-WORKER) and all of them waited for, then on the turn
+thread each settle thunk and each result fact in model order, the round's
+workspace diff riding its last runnable call's result and a checkpoint
+under every runnable call.
+
+Every exit closes every call whose fact landed, as RUN-TOOL-CALL's does: a
+cancel reaches each worker as its own body's unwind and becomes the turn's
+unwind here once every worker ended; any other unwind stops the workers it
+did not wait for. Then each call still open records its refusal, its own
+answer when its body finished, or `interrupted by user'."
+  ;; The checkpoints share the round's bracket: a call that ran beside
+  ;; others has no tree of its own to anchor, and each call keeps one
+  ;; capture so a call that went on in the background still finds it
+  ;; (the gateway's detached window looks a capture up by its call).
+  (unwind-protect
+       (progn
+         (when turn
+           (nlk:ensure-turn-not-cancelled turn)
+           (with-phase-note ("fact-call")
+             (dolist (run runs)
+               (nlk:record-tool-call turn run.call-id run.name run.raw-arguments)
+               (setf run.opened t))
+             (notify-turn-facts-committed))
+           ;; A cancel already flagged closes the calls here, before the
+           ;; baseline walk spends anything on them.
+           (nlk:ensure-turn-not-cancelled turn))
+         (multiple-value-bind (store baseline)
+             (if turn
+                 (with-phase-note ("baseline")
+                   (nlk:open-workspace-bracket
+                    turn :label (format nil "~{~a~^ ~}" (mapcar #'run-call-id runnable))))
+                 (values nil nil))
+           (when turn (nlk:ensure-turn-not-cancelled turn))
+           ;; The stack the round was dispatched from, read once here for
+           ;; every worker: what a body evaluates asks it, as it asks a
+           ;; sequential call's (RUN-TOOL-CALL).
+           (let* ((nlk:*caller-frames* (nlk:backtrace-names))
+                  (symbols (remove-if-not #'boundp *tool-worker-specials*))
+                  (bound (mapcar #'symbol-value symbols)))
+             (dolist (run runnable)
+               (spawn-tool-worker run turn symbols bound))
+             (dolist (run runnable)
+               (join-tool-worker run)))
+           ;; A body that unwound on a cancel left its text NIL; the cancel
+           ;; is the turn's unwind now that no worker runs.
+           (when-let (cancel (some (lambda (run)
+                                     (and (typep run.outcome 'nlk:turn-cancelled-condition)
+                                          run.outcome))
+                                   runnable))
+             (error cancel))
+           (when turn (nlk:ensure-turn-not-cancelled turn))
+           (dolist (run runnable) (settle-tool-run run))
+           (let ((post-tree nil))
+             (when (and store baseline)
+               (multiple-value-bind (tree document)
+                   (with-phase-note ("post-tree")
+                     (nlk:close-workspace-bracket store baseline))
+                 (setf post-tree tree)
+                 (when document
+                   (let ((final (car (last runnable))))
+                     (unless (hash-table-p (run-metadata final))
+                       (setf (run-metadata final) (make-json-object)))
+                     (setf (gethash "workspace_diff" (run-metadata final)) document)))))
+             (loop for run in runs
+                   collect
+                   (if run.refusal
+                       (progn
+                         (when turn
+                           (with-phase-note ("fact-result")
+                             (nlk:record-tool-result turn run.call-id run.name
+                                                     run.refusal :failed t)
+                             (setf run.closed t)
+                             (notify-turn-facts-committed)))
+                         (message "tool" run.refusal :name run.name :tool-call-id run.call-id))
+                       (let ((text run.text)
+                             (metadata (spend-metadata run.metadata))
+                             (anchor nil))
+                         (when turn
+                           (setf anchor
+                                 (with-phase-note ("fact-result")
+                                   (prog1 (nlk:record-tool-result
+                                           turn run.call-id run.name text
+                                           :duration-ms run.duration-ms
+                                           :failed run.failed
+                                           :metadata metadata)
+                                     (setf run.closed t)
+                                     (notify-turn-facts-committed)))))
+                         (when (and turn (not (string= run.call-id "")))
+                           (with-phase-note ("checkpoint")
+                             (nlk:checkpoint-capture-boundary
+                              turn
+                              :boundary-kind "tool_result"
+                              :tool-call-id run.call-id
+                              :pre-tree-sha baseline
+                              :tree-sha post-tree
+                              :store store
+                              :anchor-position anchor)))
+                         (message "tool" (tool-result-text text metadata :seq anchor)
+                                  :name run.name
+                                  :tool-call-id run.call-id)))))))
+    ;; The unwind arm. A worker still running is one this unwind did not
+    ;; wait for: it is stopped, and waited for a bounded while, so the
+    ;; round never returns with a body still writing to its call.
+    (dolist (run runnable)
+      (when (and run.worker (not (join-tool-worker run 0)))
+        (ignore-errors (interrupt-thread-safely run.worker #'stop-tool-worker))))
+    (dolist (run runnable)
+      (when run.worker (join-tool-worker run 10)))
+    (when turn
+      (dolist (run runs)
+        (when (and run.opened (not run.closed))
+          (ignore-errors (close-unanswered-call run turn))))
       (ignore-errors (notify-turn-facts-committed)))))
 
 (defun execute-tool-calls (calls context &aux (turn *current-durable-turn*)
@@ -4005,8 +4314,9 @@ recovery closes those (RECOVER-INTERRUPTED-TURNS)."
 messages in that order: preflight decodes every call (pure, no fact), the
 running turn's budget meters what preflight let through (METER-CALL: a call
 past the budget answers its refusal and runs nothing), and each call runs in
-turn (RUN-TOOL-CALL). A cancel already flagged refuses the round before
-anything spends on it.
+turn (RUN-TOOL-CALL), or every call at once when the round may
+(CONCURRENT-ROUND-P, RUN-CONCURRENT-TOOL-CALLS). A cancel already flagged
+refuses the round before anything spends on it.
 
 The budget's refusal gives the model one round to answer with what it has.
 A round that calls a tool anyway, after an earlier round's calls were
@@ -4015,8 +4325,10 @@ refused, records its own refusals and then ends the turn."
   (let ((runs (map 'list (lambda (call) (prepare-tool-call call context)) calls)))
     (dolist (run runs)
       (unless run.refusal (when-let (refusal (meter-call)) (setf run.refusal refusal refused t))))
-    (prog1 (loop for run in runs
-                 collect (run-tool-call run turn))
+    (prog1 (if (concurrent-round-p runs)
+               (run-concurrent-tool-calls runs turn)
+               (loop for run in runs
+                     collect (run-tool-call run turn)))
       ;; The turn's own unwind, as a flagged cancel would raise it at this
       ;; boundary: every call of the round has closed, and RUN records
       ;; the reason on the cancelled fact.

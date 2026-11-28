@@ -1327,7 +1327,9 @@ pushing them onto the RAN box, then answer ANSWER."
 ;;; --- a round's calls ------------------------------------------------------
 ;;; A round's calls run one after another in model order, each body on the
 ;;; turn thread: a call's fact, its result, then the next call's. Facts,
-;;; messages and the wire fold keep that order.
+;;; messages and the wire fold keep that order. The tools these tests
+;;; register are not listed in *CONCURRENT-TOOLS*, so their rounds keep this
+;;; shape; the rounds that run at once are the next section's.
 
 (defun tool-fact-order (session-id)
   "(:CALL . id) and (:RESULT . id) for every tool call and result fact of
@@ -1475,6 +1477,350 @@ SESSION-ID, in log order."
                   (is (equal '("a.txt") (paths "w1")) "the first call's diff is its own")
                   (is (equal '("b.txt") (paths "w2")) "and the second's")))
               (nlk:complete-turn turn nil)))))))
+
+;;; --- a round's calls at once ------------------------------------------------
+;;; A round whose every runnable call may overlap its siblings
+;;; (*CONCURRENT-TOOLS*) runs them at once: every call fact first, every
+;;; result after, both in model order whatever order the bodies ended in,
+;;; and every call whose fact landed closed however the round ends.
+
+(defmacro with-overlapping-tools ((&rest names) &body body)
+  "Run BODY with *TOOLS* rebound, so the tools it registers leave with it,
+and every call of each tool NAMES listed in *CONCURRENT-TOOLS* as one that may
+overlap its siblings."
+  `(let ((nle::*tools* nle::*tools*)
+         (nle::*concurrent-tools* (append (mapcar (lambda (name) (cons name t)) ',names)
+                                          nle::*concurrent-tools*)))
+     ,@body))
+
+(defun register-nap-tool (trace &aux (lock (bt2:make-lock :name "nap-trace")))
+  "Register the tool `nap': it sleeps its call's \"ms\" and answers `napped ID',
+pushing (:START ID THREAD) as it starts and (:END ID) as it ends onto the car
+of TRACE, newest first."
+  (nle:register-tool "nap" (probe-schema)
+                     (lambda (args &aux (id (gethash "id" args)))
+                       (bt2:with-lock-held (lock)
+                         (push (list :start id sb-thread:*current-thread*) (car trace)))
+                       (sleep (/ (gethash "ms" args 0) 1000))
+                       (bt2:with-lock-held (lock)
+                         (push (list :end id) (car trace)))
+                       (format nil "napped ~a" id))))
+
+(defun nap-call (id ms)
+  "A provider call of `nap' under ID that sleeps MS milliseconds."
+  (wire-tool-call id "nap" (format nil "{\"id\": \"~a\", \"ms\": ~d}" id ms)))
+
+(defun message-call-ids (messages)
+  "The tool_call_id of each of MESSAGES, in order."
+  (mapcar (lambda (message) (gethash "tool_call_id" message)) messages))
+
+(defun seconds-since (start)
+  "Seconds of wall time since START, an internal real time."
+  (/ (- (get-internal-real-time) start) internal-time-units-per-second))
+
+(deftest a-round-of-overlapping-calls-runs-them-at-once (with-session-store ("overlap"))
+  ;; Two 350 ms calls of one round end in about one call's time, each body on
+  ;; a worker thread of its own, and both call facts land before either
+  ;; result.
+  (with-overlapping-tools ("nap")
+    (let ((trace (list '()))
+          (driver sb-thread:*current-thread*))
+      (register-nap-tool trace)
+      (with-durable-turn (turn "overlap" :command-id "overlap-cmd" :input "go" :current t)
+        (let* ((context (compiled-context '()))
+               (start (get-internal-real-time))
+               (messages (nle::execute-tool-calls (vector (nap-call "n1" 350) (nap-call "n2" 350))
+                                                  context))
+               (elapsed (seconds-since start))
+               (events (reverse (car trace)))
+               (threads (mapcar #'third (remove :end events :key #'first))))
+          (is (<= 0.35 elapsed) "no call was cut short")
+          (is (< elapsed 0.6) "the round took about one call's time, not the 0.7 s of two")
+          (is (equal '(:start :start :end :end) (mapcar #'first events)) "both bodies started before either ended")
+          (is (and (= 2 (length (remove-duplicates threads)))
+                   (not (member driver threads))) "each body on a worker thread of its own")
+          (is (equal '((:call . "n1") (:call . "n2") (:result . "n1") (:result . "n2"))
+                     (tool-fact-order "overlap")))
+          (is (equal '("n1" "n2") (message-call-ids messages)))
+          (is (every (lambda (message id)
+                       (eql 0 (search (format nil "napped ~a~%[seq " id)
+                                      (gethash "content" message))))
+                     messages '("n1" "n2")) "each answer is its own, its seq after it"))))))
+
+(deftest a-call-that-ends-first-still-answers-in-model-order (with-session-store ("overtake"))
+  ;; The round's second body ends long before its first: facts, results,
+  ;; messages and the wire fold still read in the order the model called.
+  (with-overlapping-tools ("nap")
+    (let ((trace (list '()))
+          (rounds 0))
+      (register-nap-tool trace)
+      (with-provider-stub
+          (context
+           (incf rounds)
+           (if (= rounds 1)
+               (wire-message "assistant"
+                             :tool-calls (vector (nap-call "slow" 300) (nap-call "fast" 20)))
+               (wire-message "assistant" :content "done")))
+        (nle:run "go" :session (nle:intern-session "overtake") :command-id "overtake-cmd"))
+      (is (= 2 rounds))
+      (is (equal '((:end "fast") (:end "slow"))
+                 (remove :start (reverse (car trace)) :key #'first)) "the second body ended first")
+      (is (equal '((:call . "slow") (:call . "fast") (:result . "slow") (:result . "fast"))
+                 (tool-fact-order "overtake")))
+      (is (equal '("napped slow" "napped fast")
+                 (mapcar #'nlk:tool-result-event-result
+                         (session-events "overtake" :type 'nlk:tool-result-event))))
+      (multiple-value-bind (messages clean-p)
+          (nle::wire-messages-from-events (session-events "overtake" :created nil))
+        (is clean-p "every call paired on the wire")
+        (is (equal '("slow" "fast")
+                   (message-call-ids (remove "tool" messages
+                                             :key (lambda (message) (gethash "role" message))
+                                             :test-not #'equal))))))))
+
+(define-condition overlap-serious-condition (serious-condition) ()
+  (:report "a serious condition no ERROR handler sees"))
+
+(deftest a-failing-overlapping-call-strands-none-of-its-siblings (with-session-store ("overlap-fail"))
+  ;; One body signals an error, another a serious condition no ERROR handler
+  ;; catches; the third still runs to its end, and each call records its
+  ;; result in model order, the first two failed.
+  (with-overlapping-tools ("nap" "boom")
+    (let ((trace (list '())))
+      (register-nap-tool trace)
+      (nle:register-tool "boom" (probe-schema)
+                         (lambda (args)
+                           (sleep 0.05)
+                           (if (equal "serious" (gethash "how" args))
+                               (error 'overlap-serious-condition)
+                               (error "boom ~a" (gethash "how" args)))))
+      (with-durable-turn (turn "overlap-fail" :command-id "overlap-fail-cmd" :input "go"
+                                              :current t)
+        (let* ((messages (nle::execute-tool-calls
+                          (vector (wire-tool-call "b1" "boom" "{\"how\": \"loud\"}")
+                                  (wire-tool-call "b2" "boom" "{\"how\": \"serious\"}")
+                                  (nap-call "n3" 150))
+                          (compiled-context '())))
+               (results (session-events "overlap-fail" :type 'nlk:tool-result-event)))
+          (is (equal '("b1" "b2" "n3") (message-call-ids messages)))
+          (is (equal '("b1" "b2" "n3") (mapcar #'nlk:tool-result-event-call-id results)))
+          (is (equal '(t t nil) (mapcar (lambda (result)
+                                          (and (nlk:tool-result-event-failed result) t))
+                                        results)))
+          (let ((texts (mapcar #'nlk:tool-result-event-result results)))
+            (is (eql 0 (search "ERROR: SIMPLE-ERROR: boom loud" (first texts))) (first texts))
+            (is (eql 0 (search "ERROR: OVERLAP-SERIOUS-CONDITION" (second texts))) (second texts))
+            (is (equal "napped n3" (third texts))))
+          (is (member '(:end "n3") (car trace) :test #'equal) "the sibling ran to its end")
+          (is (equal '((:call . "b1") (:call . "b2") (:call . "n3")
+                       (:result . "b1") (:result . "b2") (:result . "n3"))
+                     (tool-fact-order "overlap-fail"))))))))
+
+(deftest a-cancel-mid-round-closes-every-overlapping-call (with-session-store ("overlap-cancel"))
+  ;; Esc while one call of the round parks and its sibling has already
+  ;; answered: the turn unwinds promptly, the parked call closes as
+  ;; `interrupted by user', the finished one keeps its own answer, and no
+  ;; call is left open in the log.
+  (with-overlapping-tools ("nap" "hang")
+    (let ((trace (list '()))
+          (entered (sb-thread:make-semaphore :name "hang-entered"))
+          (outcome nil))
+      (register-nap-tool trace)
+      (nle:register-tool "hang" (probe-schema)
+                         (lambda (args)
+                           (declare (ignore args))
+                           (sb-thread:signal-semaphore entered)
+                           (sleep 30)
+                           "woke"))
+      (with-durable-turn (turn "overlap-cancel" :command-id "overlap-cancel-cmd" :input "go")
+        ;; Read here for the driver: a bare MAKE-THREAD inherits no binding.
+        (let* ((context (compiled-context '()))
+               (concurrent nle::*concurrent-tools*)
+               (start (get-internal-real-time))
+               (driver
+                 (sb-thread:make-thread
+                  (lambda ()
+                    (setf outcome
+                          (nlk:with-handlers ((nlk:turn-cancelled-condition () :cancelled))
+                            (let ((nle::*current-durable-turn* turn)
+                                  (nle::*concurrent-tools* concurrent))
+                              (nle::execute-tool-calls
+                               (vector (wire-tool-call "h1" "hang" "{}") (nap-call "n2" 0))
+                               context)))))
+                  :name "overlap-cancel-driver")))
+          (is (sb-thread:wait-on-semaphore entered :timeout 10) "the parked call started")
+          (loop repeat 500
+                until (member '(:end "n2") (car trace) :test #'equal)
+                do (sleep 0.01))
+          (nlk:request-cancel-turn "overlap-cancel" turn.turn-id "esc")
+          (sb-thread:join-thread driver)
+          (is (eq :cancelled outcome))
+          (is (< (seconds-since start) 10) "the parked call was cut, not waited out")
+          (is (equal '((:call . "h1") (:call . "n2") (:result . "h1") (:result . "n2"))
+                     (tool-fact-order "overlap-cancel")) "every call closed, in model order")
+          (let ((texts (mapcar #'nlk:tool-result-event-result
+                               (session-events "overlap-cancel" :type 'nlk:tool-result-event))))
+            (is (search "interrupted by user" (first texts)) (first texts))
+            (is (equal "napped n2" (second texts)) "the call that finished keeps its answer")))))))
+
+(deftest a-round-with-one-runnable-call-keeps-the-turn-thread (with-session-store ("lone"))
+  ;; A listed tool's call beside a call preflight refused: one runnable call,
+  ;; so the round keeps the sequential shape and the body the turn thread.
+  (with-overlapping-tools ("nap")
+    (let ((trace (list '()))
+          (driver sb-thread:*current-thread*))
+      (register-nap-tool trace)
+      (with-durable-turn (turn "lone" :command-id "lone-cmd" :input "go" :current t)
+        (let ((messages (nle::execute-tool-calls
+                         (vector (nap-call "n1" 10) (wire-tool-call "x2" "no-such-tool" "{}"))
+                         (compiled-context '()))))
+          (is (eq driver (third (find :start (car trace) :key #'first))) "on the turn thread")
+          (is (equal '((:call . "n1") (:result . "n1") (:call . "x2") (:result . "x2"))
+                     (tool-fact-order "lone")))
+          (is (equal '(nil t) (mapcar (lambda (result) (and (nlk:tool-result-event-failed result) t))
+                                      (session-events "lone" :type 'nlk:tool-result-event))))
+          (is (equal '("n1" "x2") (message-call-ids messages)))
+          (is (not (search "[seq " (gethash "content" (second messages)))) "a refusal answers without a seq, as before"))))))
+
+(deftest a-metered-refusal-answers-in-its-place-in-an-overlapping-round (with-session-store ("metered"))
+  ;; A budget of two calls: the round's first two run at once, the third is
+  ;; refused before anything runs and answers its refusal in its own place.
+  (with-overlapping-tools ("nap")
+    (let ((trace (list '()))
+          (nle::*live-turn* (nle::%make-live-turn :session-id "metered" :turn-id "t"
+                                                  :budget '(:calls 2))))
+      (register-nap-tool trace)
+      (with-durable-turn (turn "metered" :command-id "metered-cmd" :input "go" :current t)
+        (let* ((start (get-internal-real-time))
+               (messages (nle::execute-tool-calls
+                          (vector (nap-call "n1" 200) (nap-call "n2" 200) (nap-call "n3" 200))
+                          (compiled-context '())))
+               (elapsed (seconds-since start))
+               (results (session-events "metered" :type 'nlk:tool-result-event)))
+          (is (< elapsed 0.38) "the two calls the budget let through ran at once")
+          (is (equal '("n1" "n2")
+                     (sort (mapcar #'second (remove :end (car trace) :key #'first)) #'string<)) "the refused call ran nothing")
+          (is (equal '((:call . "n1") (:call . "n2") (:call . "n3")
+                       (:result . "n1") (:result . "n2") (:result . "n3"))
+                     (tool-fact-order "metered")))
+          (is (equal '(nil nil t) (mapcar (lambda (result)
+                                            (and (nlk:tool-result-event-failed result) t))
+                                          results)))
+          (is (equal '("n1" "n2" "n3") (message-call-ids messages)))
+          (is (eql 0 (search "ERROR: refused: this turn has spent its budget"
+                             (gethash "content" (third messages)))))
+          (is (nle::live-turn-closing nle::*live-turn*) "the refusal marks the turn closing"))))))
+
+(deftest only-snippets-that-touch-shared-state-keep-a-round-sequential ()
+  ;; The eval gate: a definer, a verb that rewrites what later snippets read,
+  ;; or a read of the snippet history keeps the round sequential; quoted data,
+  ;; a #'NAME, a multiplication and a text that reads to nothing do not.
+  (dolist (text '("(defun probe () 1)" "(context :drop t)" "(print *)" "(list ** 1)"
+                  "`(a ,(defvar *probe* 1))" "(let ((f (lambda () (defmacro m () 1)))) f)"
+                  "(sh \"ls\") (load \"x.lisp\")"))
+    (is (nle::serial-snippet-p text) text))
+  (dolist (text '("(sh \"ls\")" "(* 2 3)" "(mapcar #'* '(1 2) '(3 4))" "'(defun quoted)"
+                  "(list '*)" "#1=(progn . #1#)" "" "#<" "(sleep 0.1)"))
+    (is (not (nle::serial-snippet-p text)) text))
+  (flet ((round-of (&rest specs)
+           (mapcar (lambda (spec)
+                     (nle::make-tool-run :name (first spec) :arguments (second spec)
+                                         :refusal (third spec)))
+                   specs)))
+    (let ((plain (nlk:json-object "form" "(sleep 0)"))
+          (defining (nlk:json-object "form" "(defun probe () 1)")))
+      (is (nle::concurrent-round-p (round-of (list "eval" plain) (list "eval" plain))))
+      (is (not (nle::concurrent-round-p (round-of (list "eval" plain)))) "one call")
+      (is (not (nle::concurrent-round-p (round-of (list "eval" plain)
+                                                  (list "eval" plain "ERROR: refused")))) "one runnable call")
+      (is (not (nle::concurrent-round-p (round-of (list "eval" plain) (list "eval" defining)))) "a definer runs alone")
+      (is (not (nle::concurrent-round-p (round-of (list "eval" plain) (list "step" nil)))) "a tool not listed runs alone")
+      (is (not (nle::concurrent-round-p (round-of (list "eval" plain)
+                                                  (list "eval" (nlk:json-object "form" 3))))) "a form that is not text runs alone"))))
+
+(deftest two-eval-calls-of-a-round-evaluate-at-once ()
+  ;; The tool the gate lists, end to end: two 350 ms eval snippets of one
+  ;; round answer in about one snippet's time, each its own value, in model
+  ;; order.
+  (unwind-protect
+       (with-session-store ("eval-overlap")
+         (with-durable-turn (turn "eval-overlap" :command-id "eval-overlap-cmd" :input "go"
+                                                 :current t)
+           (let* ((context (compiled-context '()))
+                  (start (get-internal-real-time))
+                  (messages (nle::execute-tool-calls
+                             (vector (wire-tool-call "e1" "eval"
+                                                     "{\"form\": \"(progn (sleep 0.35) :first)\"}")
+                                     (wire-tool-call "e2" "eval"
+                                                     "{\"form\": \"(progn (sleep 0.35) :second)\"}"))
+                             context))
+                  (elapsed (seconds-since start))
+                  (results (session-events "eval-overlap" :type 'nlk:tool-result-event)))
+             (is (<= 0.35 elapsed))
+             (is (< elapsed 0.6) "the snippets overlapped")
+             (is (equal '("e1" "e2") (message-call-ids messages)))
+             (is (search "FIRST" (gethash "content" (first messages))))
+             (is (search "SECOND" (gethash "content" (second messages))))
+             (is (notany #'nlk:tool-result-event-failed results))
+             (is (equal '((:call . "e1") (:call . "e2") (:result . "e1") (:result . "e2"))
+                        (tool-fact-order "eval-overlap"))))))
+    (nle::destroy-all-execs (nle::exec-registry-instance))))
+
+(deftest an-overlapping-round-shares-one-bracket-and-checkpoints-every-call (with-temp-store ())
+  ;; Calls that ran at once share one workspace bracket: one baseline walk
+  ;; and one closing walk for the round, the round's diff riding its last
+  ;; call's result, and a checkpoint of the round's tree under every call.
+  (let ((workspace (temp-directory "roundwalk")))
+    (if (not (nlk:git-available-p))
+        (is t "git unavailable: no walk to count")
+        (with-workspace-captures (t)
+          (nlk:create-session :id "roundwalk" :cwd (namestring workspace))
+          (with-overlapping-tools ("write")
+            (let ((walks 0))
+              (nle:register-tool "write" (probe-schema)
+                                 (lambda (args)
+                                   (write-temp-file
+                                    (merge-pathnames (gethash "file" args) workspace) "x")
+                                   "wrote"))
+              (let ((turn (nlk:admit-turn "roundwalk" "roundwalk-cmd" "go"))
+                    (context (compiled-context '())))
+                (with-stubbed-fdefinitions
+                    ((nlk:capture-workspace-tree (store)
+                      (incf walks)
+                      (funcall original store)))
+                  (let ((nle::*current-durable-turn* turn))
+                    (nle::execute-tool-calls
+                     (vector (wire-tool-call "w1" "write" "{\"file\": \"a.txt\"}")
+                             (wire-tool-call "w2" "write" "{\"file\": \"b.txt\"}"))
+                     context)))
+                (is (= 2 walks) "one baseline walk and one closing walk for the round")
+                (let ((captures (nlk:session-workspace-captures "roundwalk"))
+                      (results (session-events "roundwalk" :type 'nlk:tool-result-event)))
+                  (is (equal '("w1" "w2")
+                             (sort (mapcar (lambda (capture) (getf capture :tool-call-id)) captures)
+                                   #'string<)) "one checkpoint per call")
+                  (is (= 1 (length (remove-duplicates (mapcar (lambda (capture)
+                                                                (getf capture :tree-sha))
+                                                              captures)
+                                                      :test #'equal))) "both anchor the round's tree")
+                  (dolist (capture captures)
+                    (is (= 40 (length (or (getf capture :tree-sha) ""))))
+                    (is (not (equal (getf capture :pre-tree-sha) (getf capture :tree-sha)))))
+                  (flet ((paths (call-id)
+                           (let* ((result (find call-id results
+                                                :key #'nlk:tool-result-event-call-id
+                                                :test #'equal))
+                                  (metadata (and result
+                                                 (nlk::tool-result-event-metadata result)))
+                                  (document (and (hash-table-p metadata)
+                                                 (gethash "workspace_diff" metadata))))
+                             (and (hash-table-p document)
+                                  (sort (map 'list (lambda (file) (gethash "path" file))
+                                             (gethash "files" document))
+                                        #'string<)))))
+                    (is (null (paths "w1")) "no diff rides the first call")
+                    (is (equal '("a.txt" "b.txt") (paths "w2")) "the round's rides the last")))
+                (nlk:complete-turn turn nil))))))))
 
 ;;; --- the loop, offline --------------------------------------------------
 
