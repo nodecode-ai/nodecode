@@ -846,3 +846,16 @@ write's four values."
                                            (if (= 2 (length path)) (gethash "n" value) value)))))
     (is (equal '(1 2) (list (gethash "a" (gethash "m" value)) (gethash "b" (gethash "m" value)))))
     (is (equal '("n" "a" "n" "b" "m") (reverse order)) "inner members close first")))
+
+(deftest normalize-jsonc-fast-path-and-json-object-file-both-dialects ()
+  (let ((clean "{\"a\": [1, 2, 3], \"b\": \"ok // not a comment\"}"))
+    (is (eq clean (nlk::normalize-jsonc clean)) "clean JSON returns the original string untouched"))
+  (with-temp-file (strict :contents "{\"k\": 42, \"s\": \"plain\"}")
+    (let ((obj (nlk::json-object-file strict)))
+      (is (= 42 (nlk:json-value obj :integer "k")))
+      (is (equal "plain" (nlk:json-value obj :string "s")))))
+  (with-temp-file (jsonc :contents "// comment
+{\"k\": 7, /* inline */ \"a\": [1, 2,],}")
+    (let ((obj (nlk::json-object-file jsonc)))
+      (is (= 7 (nlk:json-value obj :integer "k")))
+      (is (= 2 (length (nlk:json-array obj "a")))))))

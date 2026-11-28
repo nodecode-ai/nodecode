@@ -387,23 +387,97 @@ spans the unit: the file that holds one holds them all."
       (region-forms 0 (length text))
       (nreverse found))))
 
+(defvar *file-definitions-memo* nil
+  "Optional per-load hash table PATH-NAMESTRING -> (INO SIZE MTIME HITS) so
+one layer file is parsed at most once across unit split, override check, and
+dependency scan.")
+
+(defun file-stat-triple (path)
+  "Return (INO SIZE MTIME) for PATH, or NIL."
+  (when-let (stat (ignore-errors (sb-posix:stat (namestring path))))
+    (list (sb-posix:stat-ino stat)
+          (sb-posix:stat-size stat)
+          (sb-posix:stat-mtime stat))))
+
 (defun file-definitions (path &key name read-eval)
   "TOPLEVEL-DEFINITIONS over PATH's text, or NIL when the file cannot be read
 or does not scan: one owner for the rule that a walk over a tree of
 definitions must not go blind over one broken file."
   ;; NAME and READ-EVAL are the scanner's own.
-  (ignore-errors (toplevel-definitions (uiop:read-file-string path)
-                                       :name name :read-eval read-eval)))
+  (if (and *file-definitions-memo* (null name) (null read-eval))
+      (let* ((key (namestring path))
+             (stamp (file-stat-triple path))
+             (cached (and stamp (gethash key *file-definitions-memo*))))
+        (if (and cached
+                 (eql (first cached) (first stamp))
+                 (eql (second cached) (second stamp))
+                 (eql (third cached) (third stamp)))
+            (fourth cached)
+            (let ((hits (ignore-errors
+                          (let ((text (read-text path)))
+                            (and text (toplevel-definitions text))))))
+              (when stamp
+                (setf (gethash key *file-definitions-memo*) (append stamp (list hits))))
+              hits)))
+      (ignore-errors
+        (let ((text (read-text path)))
+          (and text (toplevel-definitions text :name name :read-eval read-eval))))))
 
 ;;; --- the read side: the shipped source --------------------------------------
 
 ;;; Built on first use and kept for the process: shipped source does not
 ;;; change under a running image, and one full read of the tree is what it
 ;;; costs to answer "what did this layer override" at every splice and every
-;;; boot.
+;;; boot. Also cached on disk per (*IMAGE-STAMP* ROOT) with per-file
+;;; (INO SIZE MTIME) validation so fresh launches skip reparsing unchanged files.
 (defvar *shipped-definitions* nil
   "(ROOT . TABLE): the index of every definition in the shipped source under
-ROOT — NAME string -> ((KEY PATH START END) ...) in file order.")
+ROOT - NAME string -> ((KEY PATH START END) ...) in file order.")
+
+(declaim (special *layer-cache-directory* *image-stamp*))
+
+(defparameter +shipped-definitions-cache-format+ 1
+  "On-disk format version for the shipped-definitions index cache.")
+
+(defun shipped-definitions-cache-path (root)
+  "Disk path for ROOT's cached shipped-definitions index, or NIL when layer
+caching is off."
+  (when (and root *layer-cache-directory* *image-stamp*)
+    (merge-pathnames (format nil "~a/shipped-defs-~a.sexp"
+                             *image-stamp*
+                             (subseq (sha256-text (namestring root)) 7 19))
+                     *layer-cache-directory*)))
+
+(defun read-shipped-definitions-cache (cache-path)
+  "Read cached file entries RELPATH -> (INO SIZE MTIME ENTRIES) from CACHE-PATH."
+  (let ((table (make-hash-table :test 'equal)))
+    (when (and cache-path (probe-file cache-path))
+      (let ((data (ignore-errors
+                    (let ((text (read-text cache-path)))
+                      (when text
+                        (with-standard-io-syntax
+                          (let ((*package* (find-package '#:nodecode.kernel))
+                                (*read-eval* nil))
+                            (read-from-string text))))))))
+        (when (and (consp data)
+                   (eql (first data) +shipped-definitions-cache-format+)
+                   (listp (second data)))
+          (dolist (entry (second data))
+            (when (and (consp entry) (stringp (first entry)) (= 5 (length entry)))
+              (setf (gethash (first entry) table) (rest entry)))))))
+    table))
+
+(defun write-shipped-definitions-cache (cache-path entries)
+  "Write ENTRIES ((RELPATH INO SIZE MTIME FILE-HITS) ...) atomically to CACHE-PATH."
+  (when cache-path
+    (ignore-errors
+      (ensure-directories-exist cache-path)
+      (write-file-atomically
+       cache-path
+       (with-standard-io-syntax
+         (let ((*package* (find-package '#:nodecode.kernel))
+               (*print-readably* nil))
+           (prin1-to-string (list +shipped-definitions-cache-format+ entries))))))))
 
 (defun shipped-definitions (&optional (root *source-root*) &aux (memo *shipped-definitions*))
   "The shipped-definition index for ROOT (see *SHIPPED-DEFINITIONS*), or an
@@ -412,19 +486,46 @@ empty table when no source travels with this image."
   ;; one broken file.
   (cond ((null root) (make-hash-table :test 'equal))
         ((equal (car memo) root) (cdr memo))
-        (t (let ((table (make-hash-table :test 'equal)))
-             (dolist (path (sort (directory (merge-pathnames "**/*.lisp" root))
-                                 #'string< :key #'namestring))
-               (dolist (hit (file-definitions path :read-eval t))
-                 (alexandria:appendf (gethash (getf (first hit) :name) table)
-                                     (list (list (first hit) path (second hit) (third hit))))))
+        (t (let* ((table (make-hash-table :test 'equal))
+                  (cache-path (shipped-definitions-cache-path root))
+                  (cached (read-shipped-definitions-cache cache-path))
+                  (paths (sort (directory (merge-pathnames "**/*.lisp" root))
+                               #'string< :key #'namestring))
+                  (fresh-entries '())
+                  (dirty nil))
+             (dolist (path paths)
+               (let* ((rel (enough-namestring path root))
+                      (stamp (file-stat-triple path))
+                      (prior (and stamp (gethash rel cached)))
+                      (file-hits
+                        (if (and prior
+                                 (eql (first prior) (first stamp))
+                                 (eql (second prior) (second stamp))
+                                 (eql (third prior) (third stamp)))
+                            (fourth prior)
+                            (progn
+                              (setf dirty t)
+                              (loop for hit in (file-definitions path :read-eval t)
+                                    collect (list (first hit) (second hit) (third hit)))))))
+                 (when stamp
+                   (push (list rel (first stamp) (second stamp) (third stamp) file-hits)
+                         fresh-entries))
+                 (dolist (hit file-hits)
+                   (alexandria:appendf (gethash (getf (first hit) :name) table)
+                                       (list (list (first hit) path (second hit) (third hit)))))))
+             (when (and cache-path
+                        (or dirty (/= (hash-table-count cached) (length fresh-entries))))
+               (write-shipped-definitions-cache cache-path (nreverse fresh-entries)))
              (setf *shipped-definitions* (cons root table))
              table))))
 
 (defun forget-shipped-definitions ()
-  "Drop the index so the next read rebuilds it — after the shipped tree was
+  "Drop the index so the next read rebuilds it - after the shipped tree was
 edited by a human while this image runs, or between tests."
-  (setf *shipped-definitions* nil))
+  (let ((prior-root (or (car *shipped-definitions*) *source-root*)))
+    (setf *shipped-definitions* nil)
+    (when-let (cache-path (shipped-definitions-cache-path prior-root))
+      (ignore-errors (delete-file cache-path)))))
 
 (defun definition-name-key (name)
   "NAME as an index key: a symbol's name, or a string upcased."
@@ -711,19 +812,24 @@ PATH is new. DIRECTORY-MODE is the directory's mode."
   (and (named-form-p component "FILE") (stringp (second component))))
 
 (defun read-defsystem-form (path name)
-  "The DEFSYSTEM form declaring NAME in PATH, read as ASDF reads it — in the
-ASDF-USER package, no read-time evaluation — and never evaluated: what the
+  "The DEFSYSTEM form declaring NAME in PATH, read as ASDF reads it - in the
+ASDF-USER package, no read-time evaluation - and never evaluated: what the
 folder loader asks a .asd before anything loads, and what the scribe
 rewrites."
   ;; NIL when PATH is absent or declares no such system; a file that does not
   ;; read signals.
   (when (probe-file path)
-    (find-if (lambda (form)
-               (and (named-form-p form "DEFSYSTEM")
-                    (typep (rest form) '(cons (or string symbol)))
-                    (string-equal name (string (second form)))))
-             (let ((*package* (find-package :asdf-user)) (*read-eval* nil))
-               (uiop:read-file-forms path)))))
+    (let ((text (or (read-text path) (uiop:read-file-string path)))
+          (*package* (find-package :asdf-user))
+          (*read-eval* nil)
+          (eof (gensym "EOF")))
+      (with-input-from-string (in text)
+        (loop for form = (read in nil eof)
+              until (eq form eof)
+              when (and (named-form-p form "DEFSYSTEM")
+                        (typep (rest form) '(cons (or string symbol)))
+                        (string-equal name (string (second form))))
+                return form)))))
 
 (defun layer-system-blurb (name)
   "The header line of the .asd of NAME, a folder of kept code: the layer's,

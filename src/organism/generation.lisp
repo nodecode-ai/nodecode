@@ -294,8 +294,13 @@ format."
 (defun manifest-paths ()
   "The file of every generation sealed in this home: the numbered manifests in
 the generations directory, none of them read."
-  (remove-if-not (lambda (path) (parse-integer (or (pathname-name path) "") :junk-allowed t))
-                 (directory (merge-pathnames "*.json" (generations-directory)))))
+  (let* ((dir (generations-directory))
+         (native (uiop:native-namestring (uiop:ensure-directory-pathname dir))))
+    (loop for name in (directory-names native)
+          when (and (> (length name) 5)
+                    (uiop:string-suffix-p name ".json")
+                    (parse-integer name :end (- (length name) 5) :junk-allowed t))
+            collect (merge-pathnames name dir))))
 
 (defun manifest-path-number (path)
   "The generation number PATH's name carries, or NIL for a name that is no
@@ -306,6 +311,14 @@ by it costs no read."
 (defun manifest-paths-newest-first ()
   "Every generation's manifest in this home, newest first, none of them read."
   (sort (manifest-paths) #'> :key #'manifest-path-number))
+
+(defun latest-manifest ()
+  "The newest valid generation manifest sealed in this home, or NIL.
+Reads newest first and stops at the first valid manifest."
+  (loop for path in (manifest-paths-newest-first)
+        for manifest = (read-generation-manifest path)
+        when manifest
+          return manifest))
 
 (defun manifests ()
   "Every generation sealed in this home, newest first."
@@ -359,18 +372,129 @@ manifest sealed before seals recorded them."
 (defun manifest-identity (manifest)
   (self-identity (manifest-rows manifest) (json-value manifest :string "binary" "version")))
 
+(defvar *manifest-identity-cache* nil
+  "(DIR-KEY . TABLE): in-process memo mapping manifest filename to
+(INO SIZE MTIME DIGEST) for the generations directory last checked.")
+
+(defun manifest-identity-digest (identity)
+  "Deterministic SHA-256 digest of a manifest IDENTITY."
+  (sha256-text (with-standard-io-syntax (prin1-to-string identity))))
+
+(defun cacheable-identity-p (identity)
+  "Whether IDENTITY has the standard (VERSION . ROWS) shape safe to index on disk."
+  (and (consp identity) (or (null (car identity)) (stringp (car identity)))))
+
+(defun manifest-file-stamp (path)
+  "Return (INO SIZE MTIME) for PATH, or NIL when stat fails."
+  (when-let (stat (ignore-errors (sb-posix:stat (namestring path))))
+    (list (sb-posix:stat-ino stat)
+          (sb-posix:stat-size stat)
+          (sb-posix:stat-mtime stat))))
+
+(defun manifest-identities-cache-path (directory)
+  "Disk path for DIRECTORY's cached manifest identity digests, under cache-path
+so reading generations never writes into or moves the generations directory."
+  (merge-pathnames (format nil "~a.json" (subseq (sha256-text (namestring directory)) 7 23))
+                   (cache-path "nodecode/manifest-identities/")))
+
+(defun load-manifest-identity-table (directory)
+  "Hash table FILENAME -> (INO SIZE MTIME DIGEST) for DIRECTORY."
+  (let* ((dir-key (namestring directory))
+         (memo *manifest-identity-cache*))
+    (if (and memo (equal dir-key (car memo)))
+        (cdr memo)
+        (let ((table (make-hash-table :test #'equal))
+              (raw (ignore-errors (json-object-file (manifest-identities-cache-path directory)))))
+          (when (hash-table-p raw)
+            (maphash (lambda (name entry)
+                       (when (and (stringp name) (vectorp entry) (= 4 (length entry))
+                                  (integerp (aref entry 0)) (integerp (aref entry 1))
+                                  (integerp (aref entry 2)) (stringp (aref entry 3)))
+                         (setf (gethash name table)
+                               (list (aref entry 0) (aref entry 1) (aref entry 2) (aref entry 3)))))
+                     raw))
+          (setf *manifest-identity-cache* (cons dir-key table))
+          table))))
+
+(defun save-manifest-identity-table (directory table)
+  "Persist TABLE (FILENAME -> (INO SIZE MTIME DIGEST)) atomically under cache-path."
+  (ignore-errors
+    (let ((path (manifest-identities-cache-path directory))
+          (obj (make-hash-table :test #'equal :size (max 1 (hash-table-count table)))))
+      (maphash (lambda (name entry)
+                 (setf (gethash name obj) (coerce entry 'vector)))
+               table)
+      (ensure-directories-exist path)
+      (write-file-atomically path (encode-json-object obj)))))
+
+(defun note-manifest-identity (path manifest)
+  "Record MANIFEST's identity digest in the cache for PATH."
+  (when (and path manifest)
+    (ignore-errors
+      (let* ((directory (generations-directory))
+             (stamp (manifest-file-stamp path))
+             (identity (manifest-identity manifest)))
+        (when (and stamp (cacheable-identity-p identity))
+          (let ((table (load-manifest-identity-table directory)))
+            (setf (gethash (file-namestring path) table)
+                  (append stamp (list (manifest-identity-digest identity))))
+            (save-manifest-identity-table directory table)))))))
+
 (defun sealed-generation (&optional (identity (self-identity)) manifests)
   "The manifest carrying IDENTITY -- the generation the folder stands at --
-or NIL when it matches none. Without MANIFESTS the manifests are read newest
-first and the walk stops at the first that matches: a folder almost always
-stands at its newest seal, and decoding every manifest of a home with
-thousands of generations cost seconds before the boot line (GENERATION-LABEL)."
-  (if manifests
-      (find identity manifests :key #'manifest-identity :test #'equal)
-      (loop for path in (manifest-paths-newest-first)
-            for manifest = (read-generation-manifest path)
-            when (and manifest (equal identity (manifest-identity manifest)))
-              return manifest)))
+or NIL when it matches none. Without MANIFESTS the manifests are checked newest
+first via the validated identity cache and the walk stops at the first match."
+  (cond
+    (manifests
+     (find identity manifests :key #'manifest-identity :test #'equal))
+    ((not (cacheable-identity-p identity))
+     (loop for path in (manifest-paths-newest-first)
+           for manifest = (read-generation-manifest path)
+           when (and manifest (equal identity (manifest-identity manifest)))
+             return manifest))
+    (t
+     (let* ((directory (generations-directory))
+            (paths (manifest-paths-newest-first))
+            (table (load-manifest-identity-table directory))
+            (target (manifest-identity-digest identity))
+            (dirty nil)
+            (found nil))
+       (dolist (path paths)
+         (let* ((name (file-namestring path))
+                (stamp (manifest-file-stamp path))
+                (cached (and stamp (gethash name table))))
+           (if (and cached
+                    (eql (first cached) (first stamp))
+                    (eql (second cached) (second stamp))
+                    (eql (third cached) (third stamp)))
+               (when (string= target (fourth cached))
+                 (let ((manifest (read-generation-manifest path)))
+                   (when (and manifest (equal identity (manifest-identity manifest)))
+                     (setf found manifest)
+                     (return))))
+               (let ((manifest (read-generation-manifest path)))
+                 (when manifest
+                   (let* ((mid (manifest-identity manifest))
+                          (digest (and (cacheable-identity-p mid)
+                                       (manifest-identity-digest mid))))
+                     (when (and stamp digest)
+                       (setf (gethash name table) (append stamp (list digest))
+                             dirty t))
+                     (when (equal identity mid)
+                       (setf found manifest)
+                       (return))))))))
+       (when (and (null found) (> (hash-table-count table) (length paths)))
+         (let ((live (make-hash-table :test #'equal :size (max 1 (length paths)))))
+           (dolist (path paths) (setf (gethash (file-namestring path) live) t))
+           (maphash (lambda (name entry)
+                      (declare (ignore entry))
+                      (unless (gethash name live)
+                        (remhash name table)
+                        (setf dirty t)))
+                    table)))
+       (when dirty
+         (save-manifest-identity-table directory table))
+       found))))
 
 (defun row-json (row)
   (json-object (:getf row "name" "kind" "origin" "revision")
@@ -397,19 +521,21 @@ PROBE the trial child's report -- and record the fact when a store is open.
 The manifest carries the bytes no repository can put back (KEPT-ROWS), so
 BUILD-GENERATION lays it whole, and the knowledge folders as they stand
 (MEMORY-ROWS). ROOT is the folder ROWS were read under. => the number."
-  (let ((number (1+ (or (manifest-number (first (manifests))) 0))))
-    (write-json-file (manifest-path number)
-                     "format" +manifest-format+
-                     "number" number
-                     "sealed_at" (iso-now)
-                     "binary" (json-object "version" *binary-version*
-                                           "stamp" *image-stamp*)
-                     "key" key
-                     "rows" (map 'vector #'row-json (kept-rows rows root))
-                     "memory" (map 'vector #'row-json (and root (kept-rows (memory-rows root) root)))
-                     "probe" (json-object "verdict" "green"
-                                          "overrides" (or (json-value probe :integer "overrides")
-                                                          0)))
+  (let* ((number (1+ (or (manifest-number (latest-manifest)) 0)))
+         (path (manifest-path number))
+         (object (json-object "format" +manifest-format+
+                              "number" number
+                              "sealed_at" (iso-now)
+                              "binary" (json-object "version" *binary-version*
+                                                    "stamp" *image-stamp*)
+                              "key" key
+                              "rows" (map 'vector #'row-json (kept-rows rows root))
+                              "memory" (map 'vector #'row-json (and root (kept-rows (memory-rows root) root)))
+                              "probe" (json-object "verdict" "green"
+                                                   "overrides" (or (json-value probe :integer "overrides")
+                                                                   0)))))
+    (write-file-atomically path (pretty-json object))
+    (note-manifest-identity path object)
     ;; a red verdict that stood for an earlier key is over: the folder proved
     (ignore-errors (delete-file (refusal-path)))
     (record-generation-fact +kind-generation-sealed+ "organism.generation_sealed"
@@ -431,12 +557,13 @@ BUILD-GENERATION lays it whole, and the knowledge folders as they stand
   "What the standing verdict says, one line a failure."
   (and refusal (coerce (json-array refusal "failures") 'list)))
 
-(defun refusal-text (lines &optional (manifests (manifests)))
+(defun refusal-text (lines &optional (manifests nil manifests-p))
   "The board's line under `generation' while a red verdict stands."
-  (format nil "the folder as it stands is not sealed: ~{~a~^; ~}~@[. Generation ~d is the ~
-               last sealed~]. A keep that mends it seals the next generation; (generations) ~
-               lists them."
-          lines (manifest-number (first manifests))))
+  (let ((newest (if manifests-p (first manifests) (latest-manifest))))
+    (format nil "the folder as it stands is not sealed: ~{~a~^; ~}~@[. Generation ~d is the ~
+                 last sealed~]. A keep that mends it seals the next generation; (generations) ~
+                 lists them."
+            lines (manifest-number newest))))
 
 ;;; --- the prover ----------------------------------------------------------------
 
@@ -942,7 +1069,7 @@ BUILTIN the names of the cells this binary ships, TITLE-OF a session's title."
 (defun manifest-named (number)
   "The manifest of generation NUMBER, or an error naming what there is."
   (or (and (integerp number) (plusp number) (read-generation-manifest (manifest-path number)))
-      (let ((newest (first (manifests))))
+      (let ((newest (latest-manifest)))
         (error "no generation ~a: ~:[none is sealed yet~;1 to ~d are~]"
                number newest (and newest (manifest-number newest))))))
 

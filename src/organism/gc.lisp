@@ -167,9 +167,13 @@ from now under KEYS, as SB-EXT:SCHEDULE-TIMER takes them. => the timer."
 (defun restore-nursery ()
   "Put back the nursery the first raise found, unless a raise runs again."
   (with-handlers ((error () nil))
-    (bt2:with-lock-held (*nursery-lock*)
-      (when (and (zerop *nursery-raises*) *nursery-floor*)
-        (cap-nursery (shiftf *nursery-floor* nil))))))
+    (let ((restored nil))
+      (bt2:with-lock-held (*nursery-lock*)
+        (when (and (zerop *nursery-raises*) *nursery-floor*)
+          (cap-nursery (shiftf *nursery-floor* nil))
+          (setf restored t)))
+      (when (and restored (member 'walk-past-slack sb-ext:*after-gc-hooks*))
+        (walk-past-slack)))))
 
 (defmacro with-nursery ((bytes) &body body)
   "BODY with the nursery and every generation's budget at least BYTES; shortly
@@ -427,6 +431,7 @@ operator's input has rested *SLACK-WALK-REST*."
   ;; a timer thread of its own, as the other dead-window collections do, and
   ;; serializes with them.
   (when (and (not *slack-walk-pending*)
+             (zerop *nursery-raises*)
              (> (- (sb-kernel:dynamic-usage) *forced-heap-at*)
                 (max *heap-slack*
                      (floor (* *heap-slack-ratio*
