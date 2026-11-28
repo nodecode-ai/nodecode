@@ -2264,3 +2264,43 @@ images a provider refused with their notes)."
                              :history-turns history-turns :history-boundary boundary
                              :history-floors floors :visible-images visible-images)))
 
+;;; --- where the live turn opens ----------------------------------------------
+;;; A turn that ends is not the turn the next one reads: its images leave with
+;;; it (turn.lisp *TURN-IMAGES*), and a lane that binds thinking to its prefix
+;;; sheds the reasoning behind the change. Everything ahead of the turn stays
+;;; byte for byte what it was, so the prompt cache can keep that much across
+;;; the turn boundary, given a breakpoint that marks it.
+
+(defun history-turn-position (turn messages)
+  "Where TURN's messages open in MESSAGES, by identity, or NIL."
+  ;; A fold's message is a value no seam writes to, so a retained turn stands
+  ;; in the window as itself -- save the live turn's newest user message,
+  ;; which ATTACH-VISIBLE-IMAGES copies to carry the turn's images. The first
+  ;; message found, less how far into TURN it stands, is where TURN opens: an
+  ;; attachment's own message only ever follows a tool result, behind the
+  ;; turn's first assistant message.
+  (loop for message in turn.messages
+        for offset from 0
+        for at = (position message messages :test #'eq)
+        when at
+          return (and (>= at offset) (- at offset))))
+
+(defun turn-openings (context &aux (messages context.messages)
+                                   (turns (last context.history-turns 2)))
+  "(values LIVE BEFORE): where CONTEXT's live turn, its newest history turn,
+opens in its messages, and where the turn before it does, as indices into
+them; NIL for one not in the window."
+  ;; The turn before is found first: its messages are all its own, and the
+  ;; live turn opens right behind its last one. The live turn alone is found
+  ;; by its own messages, which a lone opening message that carries images
+  ;; leaves unfound. A compile with no history turns is one live turn.
+  (let* ((live (car (last turns)))
+         (before (and (rest turns) (history-turn-messages (first turns))))
+         (before-at (and before (history-turn-position (first turns) messages)))
+         (behind (and before-at (+ before-at (length before))))
+         ;; the turn before stands whole and contiguous, its last message last
+         (whole-p (and behind (<= behind (length messages))
+                       (eq (aref messages (1- behind)) (car (last before))))))
+    (values (if whole-p behind (and live (history-turn-position live messages)))
+            (and whole-p before-at))))
+
