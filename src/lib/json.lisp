@@ -123,6 +123,57 @@ now on; the table starts over once it holds +JSON-SHARED-STRING-COUNT+."
                 *json-shared-strings* table))
         (setf (gethash string table) string))))
 
+;;; What one decode works in -- its value stack, its character buffer and a
+;;; probe string of each short length -- outlives the decode, one spare for
+;;; the whole image. A turn's stream is hundreds of documents of a hundred
+;;; bytes each, and a stack, a buffer and a probe vector made fresh for each
+;;; cost more than the document's own values did. A decode takes the spare
+;;; when no other decode holds it and makes its own when one does -- a
+;;; second thread, or a KEEP or REVIVE that decodes -- so no two decodes
+;;; ever share one, and gives it back when it ends, holding nothing it read.
+(defstruct (json-scratch (:constructor make-json-scratch ()) (:copier nil) (:predicate nil))
+  "What one DECODE-JSON works in, and the next one after it."
+  ;; the value stack, every slot past its fill pointer 0 (DECODE-JSON)
+  (stack (make-array 64 :adjustable t :fill-pointer 0)
+   :type (and (vector t) (not simple-array)) :read-only t)
+  ;; where a string with escapes is rebuilt; a decode that outgrows it grows
+  ;; its own copy, and this one stays as it was made
+  (buffer (make-string 64) :type (simple-array character (*)) :read-only t)
+  ;; the probe a short ASCII string is looked up by, one base string a length
+  (probes (make-array (1+ +json-shared-string-length+) :initial-element nil)
+   :type simple-vector :read-only t))
+
+(defparameter +json-local-shares+ 128
+  "How many short strings a document shares through the image's table, one
+lock each, before it keeps a table of its own beside it (DECODE-JSON).")
+
+(defparameter +json-scratch-stack-limit+ 4096
+  "The most stack slots a spare JSON-SCRATCH keeps: a decode that grew its
+stack past this drops its scratch, so one large document does not pin a
+large vector for the life of the image.")
+
+(defvar *json-spare-scratch* (vector nil)
+  "This vector's one slot holds the spare JSON-SCRATCH, or NIL while a decode
+holds it.")
+
+(defun take-json-scratch (&aux (slot *json-spare-scratch*))
+  "The spare JSON-SCRATCH, now this caller's alone, or a fresh one when
+another decode holds the spare."
+  (loop for spare = (svref slot 0)
+        do (cond ((null spare) (return (make-json-scratch)))
+                 ((eq spare (sb-ext:compare-and-swap (svref slot 0) spare nil))
+                  (return spare)))))
+
+(defun give-back-json-scratch (scratch &aux (stack (json-scratch-stack scratch)))
+  "SCRATCH as the spare again, its stack emptied of what the decode left on
+it -- all of it, after a refusal -- unless it outgrew
++JSON-SCRATCH-STACK-LIMIT+ or a spare already stands."
+  (when (<= (array-total-size stack) +json-scratch-stack-limit+)
+    (fill stack 0)
+    (setf (fill-pointer stack) 0)
+    (sb-ext:compare-and-swap (svref *json-spare-scratch* 0) nil scratch))
+  nil)
+
 (defparameter +json-max-exponent+ 100000
   "The largest exponent a number may spell: far past any float (1e308), and
 small enough that raising ten to it is instant.")
@@ -224,40 +275,89 @@ strings as simple strings, true T, false NIL, null :NULL."
          ;; each grown by doubling. An array's elements and an object's pairs
          ;; land on the stack until their extent is known, which is what lets
          ;; the result be exactly sized; a string with escapes is rebuilt in
-         ;; the buffer. Both are this call's own and neither outlives it.
-         (stack (make-array 64 :adjustable t :fill-pointer 0))
-         (buffer (make-string 64))
-         (filled 0))
+         ;; the buffer. Both come from the spare scratch (JSON-SCRATCH), and
+         ;; no value this returns holds either.
+         (scratch (take-json-scratch))
+         (stack (json-scratch-stack scratch))
+         (buffer (json-scratch-buffer scratch))
+         (probes (json-scratch-probes scratch))
+         (filled 0)
+         ;; A large document's own table of the strings it shared, once it has
+         ;; shared +JSON-LOCAL-SHARES+ (NARROW-BYTES): a repeat found there
+         ;; takes no lock. A small one never makes it.
+         (shares 0)
+         (local nil))
     (declare (type octets octets)
-             (type fixnum index end filled)
-             (type (simple-array character (*)) buffer))
+             (type (and (vector t) (not simple-array)) stack)
+             (type fixnum index end filled shares)
+             (type (simple-array character (*)) buffer)
+             (type simple-vector probes))
     (labels
         ((refuse (control &rest arguments)
            (error 'json-refusal :position index
                                 :detail (apply #'format nil control arguments)))
          (peek ()
+           (declare (optimize speed))
            (when (< index end) (aref octets index)))
          (skip-space ()
-           (loop while (and (< index end)
-                            (member (aref octets index)
-                                    '#.(mapcar #'char-code '(#\Space #\Tab #\Newline #\Return))))
-                 do (incf index)))
+           (declare (optimize speed))
+           (let ((at index))
+             (declare (type fixnum at))
+             (loop while (< at end)
+                   for byte of-type (unsigned-byte 8) = (aref octets at)
+                   while (or (= byte #.(char-code #\Space))
+                             (= byte #.(char-code #\Newline))
+                             (= byte #.(char-code #\Return))
+                             (= byte #.(char-code #\Tab)))
+                   do (incf at))
+             (setf index at)))
+         (kept-share (shared)
+           "SHARED, the image's copy of a short string, kept in this document's
+own table too once it has shared +JSON-LOCAL-SHARES+."
+           (when (and (null local) (> (incf shares) (the fixnum +json-local-shares+)))
+             (setf local (make-hash-table :test #'equal :size 64)))
+           (if local
+               (setf (gethash shared local) shared)
+               shared))
          (share (string)
            (if (<= (length string) +json-shared-string-length+)
-               (json-shared-string string)
+               (or (and local (gethash string local))
+                   (kept-share (json-shared-string string)))
                string))
+         (narrow-bytes (from to)
+           "FROM..TO of OCTETS, all ASCII, as an exactly-sized base string:
+the shared one when short, looked up by a probe the bytes are copied into,
+so a string already shared costs no allocation, and past +JSON-LOCAL-SHARES+
+no lock either."
+           (declare (type fixnum from to)
+                    (optimize speed))
+           (let ((length (- to from)))
+             (declare (type fixnum length))
+             (flet ((fill-from-octets (string)
+                      (declare (type simple-base-string string))
+                      (loop for i of-type fixnum from from below to
+                            for j of-type fixnum from 0
+                            do (setf (schar string j) (code-char (aref octets i))))
+                      string))
+               (if (and (<= length (the fixnum +json-shared-string-length+))
+                        (< length (length probes)))
+                   (let ((probe (fill-from-octets
+                                 (or (svref probes length)
+                                     (setf (svref probes length)
+                                           (make-string length :element-type 'base-char))))))
+                     (or (and local (gethash probe local))
+                         (kept-share (or (gethash probe *json-shared-strings*)
+                                         (json-shared-string (copy-seq probe))))))
+                   (fill-from-octets (make-string length :element-type 'base-char))))))
          (decode-bytes (from to narrow)
-           "FROM..TO of OCTETS as a fresh exactly-sized string: a base string
-straight from the bytes when NARROW says they are all ASCII, else the
-characters they spell."
+           "FROM..TO of OCTETS as an exactly-sized string, shared when short
+(SHARE): a base string straight from the bytes when NARROW says they are all
+ASCII, else the characters they spell."
+           (declare (type fixnum from to))
            (if narrow
-               (let ((out (make-string (- to from) :element-type 'base-char)))
-                 (loop for i of-type fixnum from from below to
-                       for j of-type fixnum from 0
-                       do (setf (schar out j) (code-char (aref octets i))))
-                 out)
+               (narrow-bytes from to)
                (progn (buffer-run from to)
-                      (subseq buffer 0 filled))))
+                      (share (subseq buffer 0 filled)))))
          (buffer-run (from to)
            "Bytes FROM..TO of OCTETS onto the end of BUFFER, as the characters
 they spell, with room left for the escape that follows them."
@@ -309,22 +409,23 @@ they spell, with room left for the escape that follows them."
              (setf filled 0)
              (loop
                ;; Past the plain ASCII run to the byte that ends it.
-               (let ((at index))
-                 (declare (type fixnum at))
-                 (loop while (and (< at end)
-                                  (let ((byte (aref octets at)))
-                                    (and (< #.(1- (char-code #\Space)) byte #x80)
-                                         (/= byte #.(char-code #\"))
-                                         (/= byte #.(char-code #\\)))))
-                       do (incf at))
-                 (setf index at))
+               (locally (declare (optimize speed))
+                 (let ((at index))
+                   (declare (type fixnum at))
+                   (loop while (< at end)
+                         for byte of-type (unsigned-byte 8) = (aref octets at)
+                         while (and (< #.(1- (char-code #\Space)) byte #x80)
+                                    (/= byte #.(char-code #\"))
+                                    (/= byte #.(char-code #\\)))
+                         do (incf at))
+                   (setf index at)))
                (when (>= index end) (refuse "a string never closes"))
                (let ((byte (aref octets index)))
                  (cond
                    ((= byte #.(char-code #\"))
                     (incf index)
                     (return (if (zerop filled)
-                                (share (decode-bytes from (1- index) narrow))
+                                (decode-bytes from (1- index) narrow)
                                 (progn (buffer-run from (1- index))
                                        (tighten narrow)))))
                    ((= byte #.(char-code #\\))
@@ -410,30 +511,41 @@ passes it, or past +JSON-MAX-DIGITS+ of them."
            (setf index stop)
            value)
          (skip-string ()
+           (declare (optimize speed))
            ;; INDEX is at the opening quote; past the closing one.
-           (incf index)
-           (loop (when (>= index end) (refuse "a string never closes"))
-                 (let ((byte (aref octets index)))
-                   (incf index)
-                   (cond ((= byte #.(char-code #\")) (return))
-                         ((= byte #.(char-code #\\)) (incf index))))))
+           (let ((at (1+ index)))
+             (declare (type fixnum at))
+             (loop (when (>= at end)
+                     (setf index at)
+                     (refuse "a string never closes"))
+                   (let ((byte (aref octets at)))
+                     (incf at)
+                     (cond ((= byte #.(char-code #\")) (setf index at) (return))
+                           ((= byte #.(char-code #\\)) (incf at)))))))
          (skip-value (&aux (nesting 0))
            "Past the value at INDEX, building nothing."
-           (declare (type fixnum nesting))
+           (declare (type fixnum nesting)
+                    (optimize speed))
            (skip-space)
            (loop
              (when (>= index end) (refuse "the text ends inside a value"))
              (let ((byte (aref octets index)))
                (cond ((= byte #.(char-code #\")) (skip-string) (when (zerop nesting) (return)))
-                     ((member byte '(#.(char-code #\{) #.(char-code #\[))) (incf nesting) (incf index))
-                     ((member byte '(#.(char-code #\}) #.(char-code #\])))
+                     ((or (= byte #.(char-code #\{)) (= byte #.(char-code #\[)))
+                      (incf nesting)
+                      (incf index))
+                     ((or (= byte #.(char-code #\})) (= byte #.(char-code #\])))
                       ;; at nesting 0 it closes the container around the value
                       (when (zerop nesting) (return))
                       (decf nesting)
                       (incf index)
                       (when (zerop nesting) (return)))
                      ((and (zerop nesting)
-                           (member byte '#.(mapcar #'char-code '(#\, #\Space #\Tab #\Newline #\Return))))
+                           (or (= byte #.(char-code #\,))
+                               (= byte #.(char-code #\Space))
+                               (= byte #.(char-code #\Newline))
+                               (= byte #.(char-code #\Return))
+                               (= byte #.(char-code #\Tab))))
                       (return))
                      (t (incf index))))))
          (read-container (depth close path &aux (mark (fill-pointer stack))
@@ -479,6 +591,9 @@ passes it, or past +JSON-MAX-DIGITS+ of them."
                                        (aref stack (1+ pair))))
                         table)
                       (subseq stack mark))
+             ;; The stack outlives this decode (JSON-SCRATCH): nothing past
+             ;; its fill pointer may keep a value alive.
+             (fill stack 0 :start mark)
              (setf (fill-pointer stack) mark)))
          (read-value (depth path)
            (when (> depth +json-max-depth+)
@@ -497,11 +612,13 @@ passes it, or past +JSON-MAX-DIGITS+ of them."
                           (<= #.(char-code #\0) byte #.(char-code #\9)))
                       (read-number)
                       (refuse "~s begins no value" (code-char byte))))))))
-      (let ((value (read-value 0 '())))
-        (when whole
-          (skip-space)
-          (when (< index end) (refuse "a second value follows the first")))
-        value))))
+      (unwind-protect
+           (let ((value (read-value 0 '())))
+             (when whole
+               (skip-space)
+               (when (< index end) (refuse "a second value follows the first")))
+             value)
+        (give-back-json-scratch scratch)))))
 
 (defun json-value (object type &rest path &aux (value object)
                                                (present t))
@@ -564,9 +681,21 @@ passes it, or past +JSON-MAX-DIGITS+ of them."
   ;; onto a second line to do it.
   (or (apply #'json-value object :array path) #()))
 
+(defvar *wire-keyword-cache* (make-hash-table :test #'equal :synchronized t)
+  "Wire KEY strings to the keywords WIRE-SYMBOL interned for them, at most
+4096: the same few hundred keys name every frame and option.")
+
 (defun wire-symbol (key &optional (package :keyword))
   "A snake_case wire KEY as the symbol it names in PACKAGE: max_results is MAX-RESULTS."
-  (intern (substitute #\- #\_ (string-upcase key)) package))
+  (flet ((wire-intern () (intern (substitute #\- #\_ (string-upcase key)) package)))
+    (if (and (eq package :keyword) (stringp key))
+        (or (gethash key *wire-keyword-cache*)
+            (let ((symbol (wire-intern)))
+              ;; a copy: the caller's string is the caller's to change
+              (when (< (hash-table-count *wire-keyword-cache*) 4096)
+                (setf (gethash (copy-seq key) *wire-keyword-cache*) symbol))
+              symbol))
+        (wire-intern))))
 
 (defun json-members (object type &rest keys)
   "OBJECT's members KEYS, each read as TYPE (JSON-VALUE), as a plist under each
@@ -671,12 +800,17 @@ in precedence order: llama.cpp streams `reasoning_content`, vLLM streams
 (define-refusal jsonc-refusal jsonc-refuse "malformed JSONC document: ~a"
   "A JSONC document is malformed in a way no reader or writer may guess at." :export t)
 
+(declaim (inline jsonc-space-p))
 (defun jsonc-space-p (character)
   "The whitespace set of this dialect, #\\Page included (config.zig
 normalizeJsonc)."
   ;; Note shasht itself does not accept #\Page, so it survives normalization
   ;; only as the gap between tokens it already was.
-  (and (member character '(#\Space #\Tab #\Newline #\Return #\Page)) t))
+  (or (char= character #\Space)
+      (char= character #\Tab)
+      (char= character #\Newline)
+      (char= character #\Return)
+      (char= character #\Page)))
 
 (defun jsonc-string-end (source index &optional (limit (length source)))
   "INDEX names a string's opening #\\\"; => the index just past its closer."
@@ -684,7 +818,10 @@ normalizeJsonc)."
   ;; ending in a literal backslash both land where the reader lands. An
   ;; unterminated string is a refusal: the %JSONC-QUOTED-END this replaces
   ;; answered NIL and let its caller splice on regardless.
-  (loop with i = (1+ index)
+  (declare (type string source)
+           (type fixnum index limit)
+           (optimize speed))
+  (loop with i of-type fixnum = (1+ index)
         while (< i limit)
         do (let ((character (char source i)))
              (cond ((char= character #\\) (incf i 2))
@@ -719,37 +856,72 @@ dropped, both string-aware (config.zig normalizeJsonc)."
   ;; arrives, so a comment sitting between a trailing comma and its closer
   ;; still lets the comma go. #\Page counts as whitespace while a comma is
   ;; held.
-  (with-output-to-string (out)
-    (let ((i 0)
-          (n (length source))
-          (comma-pending nil)
-          (gap (make-string-output-stream)))
-      (flet ((flush (closed)
-               ;; A held comma rides out unless the container closed on it;
-               ;; the whitespace it was holding always does.
-               (when comma-pending
-                 (unless closed (write-char #\, out))
-                 (write-string (get-output-stream-string gap) out)
-                 (setf comma-pending nil))))
-        (loop while (< i n)
-              for character = (char source i)
-              for comment = (jsonc-comment-end source i n)
-              do (let ((next (1+ i)))
-                   (cond
-                     (comment (setf next comment))
-                     ((jsonc-space-p character)
-                      (write-char character (if comma-pending gap out)))
-                     ((char= character #\,)
-                      (flush nil)
-                      (setf comma-pending t))
-                     (t
-                      (flush (or (char= character #\}) (char= character #\])))
-                      (when (char= character #\") (setf next (jsonc-string-end source i n)))
-                      (write-string source out :start i :end next)))
-                   (setf i next)))
-        ;; Nothing significant followed: the comma is data, not punctuation,
-        ;; and the parser downstream is the one that gets to refuse it.
-        (flush nil)))))
+  (let ((n (length source))
+        (dirty nil))
+    (declare (type string source)
+             (type fixnum n))
+    ;; Fast zero-allocation pass: return SOURCE untouched when it carries no
+    ;; comments and no trailing commas, while still enforcing unterminated
+    ;; string and comment refusals.
+    (loop with i of-type fixnum = 0
+          with comma-pending = nil
+          while (< i n)
+          for character = (char source i)
+          do (cond
+               ((and (char= character #\/) (jsonc-comment-end source i n))
+                (setf dirty t)
+                (return))
+               ((jsonc-space-p character)
+                (incf i))
+               ((char= character #\,)
+                (setf comma-pending t)
+                (incf i))
+               ((and comma-pending (or (char= character #\}) (char= character #\])))
+                (setf dirty t)
+                (return))
+               ((char= character #\")
+                (setf comma-pending nil
+                      i (jsonc-string-end source i n)))
+               (t
+                (setf comma-pending nil)
+                (incf i))))
+    (unless dirty
+      (return-from normalize-jsonc source))
+    (with-output-to-string (out)
+      (let ((i 0)
+            (comma-pending nil)
+            (gap (make-array 32 :element-type 'character :adjustable t :fill-pointer 0)))
+        (declare (type fixnum i))
+        (flet ((flush (closed)
+                 ;; A held comma rides out unless the container closed on it;
+                 ;; the whitespace it was holding always does.
+                 (when comma-pending
+                   (unless closed (write-char #\, out))
+                   (when (plusp (fill-pointer gap))
+                     (write-string gap out)
+                     (setf (fill-pointer gap) 0))
+                   (setf comma-pending nil))))
+          (loop while (< i n)
+                for character = (char source i)
+                for comment = (and (char= character #\/) (jsonc-comment-end source i n))
+                do (let ((next (1+ i)))
+                     (cond
+                       (comment (setf next comment))
+                       ((jsonc-space-p character)
+                        (if comma-pending
+                            (vector-push-extend character gap)
+                            (write-char character out)))
+                       ((char= character #\,)
+                        (flush nil)
+                        (setf comma-pending t))
+                       (t
+                        (flush (or (char= character #\}) (char= character #\])))
+                        (when (char= character #\") (setf next (jsonc-string-end source i n)))
+                        (write-string source out :start i :end next)))
+                     (setf i next)))
+          ;; Nothing significant followed: the comma is data, not punctuation,
+          ;; and the parser downstream is the one that gets to refuse it.
+          (flush nil))))))
 
 ;;; --- the JSONC edit side ----------------------------------------------------
 ;;; Setting one member of an operator-owned document, every other byte

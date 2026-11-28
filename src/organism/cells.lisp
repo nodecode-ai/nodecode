@@ -100,7 +100,9 @@ in the EVOLVED package, loaded from source at every boot."))
   (refusal nil)
   ;; the text this boot compiled the folder from, FOLDER-CONTENT-KEY's answer
   ;; when its load began; NIL for a folder whose fasls no key directs
-  (content-key nil))
+  (content-key nil)
+  ;; providers declared by the folder's primary .asd at load time, or :UNKNOWN
+  (declared-providers :unknown))
 
 (access (cell cell) (layer cell))
 
@@ -256,22 +258,36 @@ its own folder to RESTART-CELLS, whatever name it was installed under."
 (defun definition-objects (symbol &aux (fn (and (fboundp symbol) (unadvised-function symbol))))
   "SYMBOL's definitions as a snapshot records them, (:FUNCTION F :SETF S :METHODS N), each
 NIL when absent: the function under any advice, the setf function, a generic's method count."
-  (list :function fn
-        :setf (and (fboundp `(setf ,symbol)) (unadvised-function `(setf ,symbol)))
-        :methods (and (typep fn 'generic-function) (length (sb-mop:generic-function-methods fn)))))
+  (let ((probe (list 'setf symbol)))
+    (declare (dynamic-extent probe))
+    (list :function fn
+          :setf (and (fboundp probe) (unadvised-function (list 'setf symbol)))
+          :methods (and (typep fn 'generic-function) (length (sb-mop:generic-function-methods fn))))))
 
-(defun definition-snapshot (&aux (table (make-hash-table :test 'equal))
-                                 (package (find-package '#:nodecode.evolved)))
+(defun definition-snapshot (&aux (table (make-hash-table :test 'equal :size 8192))
+                                 (package (find-package '#:nodecode.evolved))
+                                 (setf-probe (list 'setf nil)))
   "EVOLVED's definitions right now: a table of (KIND . SYMBOL) -> object,
 KIND one of :function (the fdefinition under any advice), :setf (the setf
 function), :value (the symbol's value), :methods (a generic function's
 method count)."
   ;; Only symbols EVOLVED itself owns are snapshotted: inherited kernel names
   ;; are locked, and a folder that touches one fails its load outright.
+  (declare (dynamic-extent setf-probe))
   (do-symbols (symbol package)
     (when (eq (symbol-package symbol) package)
-      (loop for (kind object) on (definition-objects symbol) by #'cddr
-            when object do (setf (gethash (cons kind symbol) table) object))
+      (when (fboundp symbol)
+        (let ((fn (unadvised-function symbol)))
+          (when fn
+            (setf (gethash (cons :function symbol) table) fn)
+            (when (typep fn 'generic-function)
+              (setf (gethash (cons :methods symbol) table)
+                    (length (sb-mop:generic-function-methods fn)))))))
+      (setf (second setf-probe) symbol)
+      (when (fboundp setf-probe)
+        (let ((sfn (unadvised-function (list 'setf symbol))))
+          (when sfn
+            (setf (gethash (cons :setf symbol) table) sfn))))
       (when (boundp symbol)
         (setf (gethash (cons :value symbol) table) (symbol-value symbol)))))
   table)
@@ -1363,19 +1379,25 @@ code is read (OWN-CELL-DIRECTORY), which it keeps (CELL-FOLDER-SOURCE)."
   (setf (gethash folder *cell-folder-sources*) source)
   folder)
 
+(defun systems-served-providers (systems &aux (primary (first systems)))
+  "The providers declared on the primary system of SYSTEMS."
+  (loop for serves in (and primary (declared-system-serves primary))
+        for provider = (cdr (assoc "provider" serves :test #'string=))
+        when (and (stringp provider) (plusp (length provider)))
+          collect provider))
+
 (defun folder-served-providers (directory)
   "The providers the cell folder DIRECTORY says it serves: its .asd's serves
 lines, read as data, the folder never loaded."
-  (let* ((folder (and directory (ignore-errors (make-cell-folder directory))))
-         (primary (and folder (first (cell-folder-systems folder)))))
-    (loop for serves in (and primary (declared-system-serves primary))
-          for provider = (cdr (assoc "provider" serves :test #'string=))
-          when (and (stringp provider) (plusp (length provider)))
-            collect provider)))
+  (let ((folder (and directory (ignore-errors (make-cell-folder directory)))))
+    (and folder (systems-served-providers (cell-folder-systems folder)))))
 
 (defun cell-served-providers (cell)
   "The providers CELL's folder says it serves: its .asd's serves lines."
-  (folder-served-providers (cell-path cell)))
+  (let ((cached (cell-declared-providers cell)))
+    (if (eq cached :unknown)
+        (folder-served-providers (cell-path cell))
+        cached)))
 
 (defun starting-cells-serving (provider)
   "The cells still to start (CELL-START-PENDING-P) whose folders say they
@@ -1582,6 +1604,7 @@ two launches compiling the same file at once each publish a whole fasl."
                (write-file-atomically (missing-names-path fasl)
                                       (with-standard-io-syntax (prin1-to-string missing)))
                (uiop:rename-file-overwriting-target output fasl)
+               (ignore-errors (delete-file (layer-skip-ahead-path fasl)))
                (when *layer-compiled*
                  (setf (gethash (pathname-name source) *layer-compiled*) (pathname-name fasl)))
                (values fasl missing))
@@ -1589,13 +1612,26 @@ two launches compiling the same file at once each publish a whole fasl."
                (when output (ignore-errors (delete-file output)))
                (values nil missing)))))))
 
+(defun layer-skip-ahead-path (fasl)
+  "Marker beside FASL recording that this stamp and file digest was skipped or
+failed in-order, so START-LAYER-COMPILE does not spawn a child to re-attempt it."
+  (make-pathname :type "skip-ahead" :defaults fasl))
+
+(defun mark-layer-skip-ahead (path)
+  "Record that PATH need not trigger an ahead-compiler child for this stamp and text."
+  (when *layer-cache-directory*
+    (ignore-errors
+      (let ((marker (layer-skip-ahead-path (layer-fasl-path path))))
+        (ensure-directories-exist marker)
+        (write-file-atomically marker "1")))))
+
 (defvar *layer-fasl-paths* nil
   "A table PATH -> its fasl under the layer cache while one layer loads, so
 the text is read and digested once per launch; NIL outside a load.")
 
 (defun layer-fasl-path (path)
   "Where PATH's compiled form lives: <cache>/<stamp>/<folder>/<name>-<twelve
-hex of the text's sha256>.fasl — the text is the key, the stamp directory
+hex of the text's sha256>.fasl - the text is the key, the stamp directory
 this build's alone."
   (values (alexandria:ensure-gethash
            path (or *layer-fasl-paths* (make-hash-table :test 'equal))
@@ -1603,7 +1639,9 @@ this build's alone."
                                     *image-stamp*
                                     (folder-name (uiop:pathname-directory-pathname path))
                                     (pathname-name path)
-                                    (subseq (sha256-text (uiop:read-file-string path)) 7 19))
+                                    (subseq (sha256-text (or (file-octets path)
+                                                             (uiop:read-file-string path)))
+                                            7 19))
                             *layer-cache-directory*))))
 
 ;;; --- compiling a layer ahead, in a child ------------------------------------
@@ -1753,9 +1791,13 @@ and the paths. Signals only what SCAN signals."
         (with-cleanup ((ignore-errors (close (layer-child-input (first (first handle))))))
           (let ((paths (funcall scan)))
             (ignore-errors
-             (let ((pending (remove-if (lambda (path) (probe-file (layer-fasl-path path))) paths)))
+             (let ((pending (remove-if (lambda (path)
+                                         (let ((fasl (layer-fasl-path path)))
+                                           (or (probe-file fasl)
+                                               (probe-file (layer-skip-ahead-path fasl)))))
+                                       paths)))
                (setf handle (or handle (launch (length pending))))
-               (when handle
+               (when (and handle pending)
                  (setf (fourth handle) pending)
                  ;; one per directory, not one per file: a folder's files share it
                  (mapc #'ensure-directories-exist
@@ -1920,10 +1962,12 @@ when it loaded, the reason it was skipped, as the boot line prints it, or
                                                                  :start start :end end)))))))))
                          (list exact loose prefixes))))))
     (if-let (stale (stale-layer-file path))
-      (destructuring-bind (relative recorded current) (rest stale)
-        (format nil "~:[the shipped source took it over~*~;the shipped definition it overrides ~
-                     ~:[is gone~;changed~]~] (~a)"
-                recorded current relative))
+      (progn
+        (mark-layer-skip-ahead path)
+        (destructuring-bind (relative recorded current) (rest stale)
+          (format nil "~:[the shipped source took it over~*~;the shipped definition it overrides ~
+                       ~:[is gone~;changed~]~] (~a)"
+                  recorded current relative)))
       (multiple-value-bind (fasl missing)
           ;; the fasl compiled from this text before, with its missing names, else a compile now
           (handler-case
@@ -1937,8 +1981,11 @@ when it loaded, the reason it was skipped, as the boot line prints it, or
                                       (list (uiop:safe-read-file-form (missing-names-path fasl)))))))
                 (if (and read-back (listp (first read-back)))
                     (values fasl (first read-back))
-                    (progn (ensure-directories-exist fasl)
-                           (compile-layer-file path fasl))))
+                    (multiple-value-bind (compiled missing)
+                        (progn (ensure-directories-exist fasl)
+                               (compile-layer-file path fasl))
+                      (unless compiled (mark-layer-skip-ahead path))
+                      (values compiled missing))))
             (error () nil))
         ;; a name the compile took for a function or a variable that is a macro
         ;; now: compiled in a child ahead of the layer file defining it
@@ -2219,6 +2266,7 @@ left (BEFORE for the first) against OWNERS. => the records, in load order."
                                                       (sb-posix:getpid) (get-internal-real-time))
                                               (uiop:temporary-directory)))))
                  (*layer-fasl-paths* (make-hash-table :test 'equal))
+                 (source-folder (folder-name (cell-folder-source folder)))
                  (scan (lambda ()
                          ;; a file of several definitions is judged one definition at a time
                          (mapcan #'layer-file-units
@@ -2233,8 +2281,10 @@ left (BEFORE for the first) against OWNERS. => the records, in load order."
                     (start-layer-compile
                      scan
                      ;; no directory for the layer under this stamp: none of its fasls exists
-                     (unless (probe-file (merge-pathnames (format nil "~a/~a/" *image-stamp* folder.name)
-                                                          *layer-cache-directory*))
+                     (unless (or (probe-file (merge-pathnames (format nil "~a/~a/" *image-stamp* folder.name)
+                                                              *layer-cache-directory*))
+                                 (probe-file (merge-pathnames (format nil "~a/~a/" *image-stamp* source-folder)
+                                                              *layer-cache-directory*)))
                        (length declared.files))
                      (mapcar #'cell-folder-source
                              (remove-if (lambda (other)
@@ -2248,7 +2298,8 @@ left (BEFORE for the first) against OWNERS. => the records, in load order."
         (let ((cell (make-cell :name folder.name
                                :path folder.directory
                                :systems (mapcar #'declared-system-name folder.systems)
-                               :content-key (content-key keys folder.name))))
+                               :content-key (content-key keys folder.name)
+                               :declared-providers (systems-served-providers folder.systems))))
           ;; Diagnostics a failing load prints — SBCL's "while evaluating the form
           ;; at line N" context, a compile-time error's body — belong on the record
           ;; beside the condition, not scattered across a boot terminal the TUI is
@@ -2340,38 +2391,40 @@ also (CELLS) from now on."
   ;; each loads in name order — dependencies first — under its own error
   ;; boundary.
   (bt2:with-recursive-lock-held (*cell-load-lock*)
-    (let ((folders (mapcar #'make-cell-folder (cell-folders root)))
-          ;; The pristine floor: EVOLVED as the image booted, read before a
-          ;; single layer file has loaded. Held for the life of the image so
-          ;; REVERT can put a definition back with one SETF — no reader, no
-          ;; compiler, no source tree (provisional.lisp). Only the first load
-          ;; of a process sets it; a later reload would be reading a composed
-          ;; image and calling it pristine.
-          (pristine (definition-snapshot)))
-      (setf *cells* '())
-      (unless *pristine-definitions*
-        (setf *pristine-definitions* pristine))
-      (setf *cells* (folder-records folders (make-hash-table :test 'equal) pristine))
-      ;; A cell whose folder is gone is a failure of this load, said out
-      ;; loud, whether or not any folder loaded — the walk above cannot see
-      ;; one at all.
-      (setf *cells*
-            (append *cells*
-                    ;; each failed as a unit, its one line naming where the link still points
-                    (mapcar (lambda (name &aux (path (merge-pathnames name root)))
-                              (make-cell :name name
-                                          :path path
-                                          :state :failed
-                                          :failures
-                                          (list (cons nil
-                                                      (format nil "the installed folder is gone~
-                                                                   ~@[ (the link points at ~a)~]; relink it, ~
-                                                                   or (install-cell ~s) to put the shipped ~
-                                                                   one back"
-                                                              (ignore-errors (symlink-target path))
-                                                              name)))))
-                            (broken-cell-links root))))
-      *cells*)))
+    (with-nursery ((* 64 1024 1024))
+      (let ((*file-definitions-memo* (or *file-definitions-memo* (make-hash-table :test 'equal)))
+            (folders (mapcar #'make-cell-folder (cell-folders root)))
+            ;; The pristine floor: EVOLVED as the image booted, read before a
+            ;; single layer file has loaded. Held for the life of the image so
+            ;; REVERT can put a definition back with one SETF -- no reader, no
+            ;; compiler, no source tree (provisional.lisp). Only the first load
+            ;; of a process sets it; a later reload would be reading a composed
+            ;; image and calling it pristine.
+            (pristine (definition-snapshot)))
+        (setf *cells* '())
+        (unless *pristine-definitions*
+          (setf *pristine-definitions* pristine))
+        (setf *cells* (folder-records folders (make-hash-table :test 'equal) pristine))
+        ;; A cell whose folder is gone is a failure of this load, said out
+        ;; loud, whether or not any folder loaded -- the walk above cannot see
+        ;; one at all.
+        (setf *cells*
+              (append *cells*
+                      ;; each failed as a unit, its one line naming where the link still points
+                      (mapcar (lambda (name &aux (path (merge-pathnames name root)))
+                                (make-cell :name name
+                                           :path path
+                                           :state :failed
+                                           :failures
+                                           (list (cons nil
+                                                       (format nil "the installed folder is gone~
+                                                                    ~@[ (the link points at ~a)~]; relink it, ~
+                                                                    or (install-cell ~s) to put the shipped ~
+                                                                    one back"
+                                                               (ignore-errors (symlink-target path))
+                                                               name)))))
+                              (broken-cell-links root))))
+        *cells*))))
 
 (defun layer-revision ()
   "The revision of the organism's definitions for provenance: `<layer>:<short

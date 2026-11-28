@@ -503,3 +503,13 @@
                    (nlk:lambda-ignoring (model message error) (setf said (list message error)))))
         (is (equal '(:post "/api/gateway/keys" t) (car (last asked))) "the organism was asked")
         (is (equal '("Anthropic key works, saved to auth.json" nil) said))))))
+
+(deftest cell-served-providers-uses-loaded-declaration-without-rereading-asd ()
+  (let ((cell (nlk::make-cell :name "nl-cached" :path #p"/nonexistent/"
+                              :declared-providers '("nl-fast")))
+        (disk-reads 0))
+    (with-stubbed-fdefinition (nlk::folder-served-providers (dir)
+                                (incf disk-reads)
+                                (funcall original dir))
+      (is (equal '("nl-fast") (nlk::cell-served-providers cell)) "answers from loaded declaration")
+      (is (zerop disk-reads) "never rereads .asd from disk"))))

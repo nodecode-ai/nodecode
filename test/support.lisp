@@ -178,6 +178,11 @@ operator file."
          ;; direct path and every fixture folder out of the operator's
          ;; cache; the warm tests bind their own directory inside this.
          (nodecode.kernel::*warm-cache-directory* nil)
+         ;; The kept manifest identities, one file per generations folder
+         ;; under ~/.cache/nodecode/manifest-identities/: NIL keeps every
+         ;; fixture home's out of the operator's cache; the tests that cover
+         ;; the file bind their own directory inside this.
+         (nodecode.kernel::*manifest-identities-directory* nil)
          ;; What this process learned of each saved key's check: a key a
          ;; test left unanswered must not read `not checked' in the next.
          (nodecode.evolved::*key-checks* (make-hash-table :test #'equalp))
@@ -556,6 +561,16 @@ UNIX-SECONDS, seconds since 1970."
            (when (zerop (%set-file-time handle nil (sb-alien:addr time) (sb-alien:addr time)))
              (error "~a keeps its times: SetFileTime failed" path)))
       (sb-win32::close-handle handle)))
+  path)
+
+(defun overwrite-in-place (path contents &optional mtime)
+  "CONTENTS over the bytes of the file PATH, written in the file itself -- no
+rename, so its inode stays -- and when MTIME is given, its modification time
+put back to MTIME: with CONTENTS as long as what it replaces, the edit a
+cache keyed on the file's stat must not miss."
+  (with-open-file (out path :direction :output :if-exists :overwrite :external-format :utf-8)
+    (write-string contents out))
+  (when mtime (set-file-times path mtime))
   path)
 
 (defun write-temp-file (path &optional (contents ""))

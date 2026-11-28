@@ -162,14 +162,29 @@ from now under KEYS, as SB-EXT:SCHEDULE-TIMER takes them. => the timer."
   (unwind-protect (funcall thunk)
     (bt2:with-lock-held (*nursery-lock*)
       (when (zerop (decf *nursery-raises*))
-        (thread-timer #'restore-nursery "nodecode-nursery" *nursery-restore-delay*)))))
+        (thread-timer #'lower-nursery "nodecode-nursery" *nursery-restore-delay*)))))
 
 (defun restore-nursery ()
-  "Put back the nursery the first raise found, unless a raise runs again."
+  "Put back the nursery the first raise found, unless a raise runs again.
+=> whether it was put back."
   (with-handlers ((error () nil))
     (bt2:with-lock-held (*nursery-lock*)
       (when (and (zerop *nursery-raises*) *nursery-floor*)
-        (cap-nursery (shiftf *nursery-floor* nil))))))
+        (cap-nursery (shiftf *nursery-floor* nil))
+        t))))
+
+(defun lower-nursery ()
+  "The nursery timer's callback (WITH-NURSERY): the nursery put back, then the
+slack walk a collection inside the raise passed over (WALK-PAST-SLACK) looked
+for again."
+  ;; The look arms a timer of its own, so it is this callback's, on its own
+  ;; thread, and never RESTORE-NURSERY's: a process about to dump puts the
+  ;; nursery back with that alone (DISARM-TIMERS), after every timer is gone,
+  ;; and a timer armed there would ride into the dump -- the alarm GC-AND-SAVE
+  ;; must never take.
+  (when (and (restore-nursery) (member 'walk-past-slack sb-ext:*after-gc-hooks*))
+    (with-handlers ((error () nil))
+      (walk-past-slack))))
 
 (defmacro with-nursery ((bytes) &body body)
   "BODY with the nursery and every generation's budget at least BYTES; shortly
@@ -427,6 +442,7 @@ operator's input has rested *SLACK-WALK-REST*."
   ;; a timer thread of its own, as the other dead-window collections do, and
   ;; serializes with them.
   (when (and (not *slack-walk-pending*)
+             (zerop *nursery-raises*)
              (> (- (sb-kernel:dynamic-usage) *forced-heap-at*)
                 (max *heap-slack*
                      (floor (* *heap-slack-ratio*

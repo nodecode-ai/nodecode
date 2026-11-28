@@ -1340,10 +1340,47 @@ its dump."
                  (uiop:string-prefix-p "Timer " (or (sb-thread:thread-name thread) "")))
         (sb-thread:join-thread thread :default nil :timeout 10)))
     (unschedule-all))
+  #+win32 (retire-timer-thread)
   ;; A nursery a load raised comes back on a timer (WITH-NURSERY); unscheduled,
   ;; the image would carry the raise and the floor it found into every
   ;; process it starts.
   (restore-nursery))
+
+#+win32
+(defun retire-timer-thread (&optional (seconds 10))
+  "Stop SBCL's Windows timer thread, every timer unscheduled first, while the
+scheduler's lock is free; wait SECONDS for it, then close its waitable timer.
+=> whether no such thread is left. A save hook: every dump on Windows runs it,
+and a process that goes on after starts both again with its next timer."
+  ;; Windows has no SIGALRM: the first timer a process arms starts one
+  ;; thread, `System timer watchdog thread', that waits on a waitable timer
+  ;; and runs the expired timers under the scheduler's lock. SAVE-LISP-AND-DIE
+  ;; stops that thread itself (ITIMER-EMULATION-DEINIT), but holding the same
+  ;; lock: the stop wakes the thread, the thread goes for the lock to run the
+  ;; expired timers before it unwinds, and the save waits on the thread for
+  ;; good. Every Windows dump of a process that had ever armed a timer hung
+  ;; there -- the release build once LOAD-CELLS raised the nursery (WITH-NURSERY
+  ;; comes back down on a timer) in the load warm.lisp runs. Stopped here, with
+  ;; the lock free, the thread takes it, finds nothing due, and unwinds; the
+  ;; save then finds neither the thread nor its timer left to close. Both go
+  ;; together, as SBCL makes them: a timer armed after this, by a process
+  ;; whose save refused or that never meant to save, starts them both again.
+  (dolist (timer (sb-ext:list-all-timers))
+    (ignore-errors (sb-ext:unschedule-timer timer)))
+  (let ((thread sb-impl::*timer-thread*))
+    (when (and thread (sb-thread:thread-alive-p thread))
+      (ignore-errors (sb-thread:terminate-thread thread))
+      (ignore-errors (sb-thread:join-thread thread :default nil :timeout seconds)))
+    (unless (and thread (sb-thread:thread-alive-p thread))
+      (sb-int:with-system-mutex (sb-impl::*scheduler-lock*)
+        (when (eq thread sb-impl::*timer-thread*)
+          (let ((handle (shiftf sb-impl::*waitable-timer-handle* nil)))
+            (when handle
+              (sb-win32::os-close-wtimer handle)))
+          (setf sb-impl::*timer-thread* nil)))
+      t)))
+
+#+win32 (pushnew 'retire-timer-thread sb-ext:*save-hooks*)
 
 (defun warm-dump-records (&optional (stream *error-output*))
   "The records a dump freezes: the folder loaded directly, never through the

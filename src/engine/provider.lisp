@@ -4914,12 +4914,42 @@ when the file is read anew or written, so a memo that answers from the
 listing (RESOLVE-MODEL-CAPABILITY) keys on it without touching the file."
   *provider-models-memo*)
 
+(defvar *provider-models-rows-memo* nil
+  "(IDENTITY . TABLE): memo of parsed listing rows and id->context-window index
+per (PROVIDER . BASE-URL), invalidated whenever *PROVIDER-MODELS-MEMO* moves.")
+
+(defun provider-models-parsed-rows (provider base-url entry)
+  "Return (VALUES MODELS CONTEXT-INDEX) for ENTRY, memoized on the cache
+identity so per-model lookups in LISTED-CONTEXT-WINDOW are O(1)."
+  (let* ((identity (provider-models-identity))
+         (memo *provider-models-rows-memo*)
+         (table (if (and memo (eq (car memo) identity))
+                    (cdr memo)
+                    (let ((fresh (make-hash-table :test #'equal :synchronized t)))
+                      (setf *provider-models-rows-memo* (cons identity fresh))
+                      fresh)))
+         (key (cons provider base-url))
+         (cached (gethash key table)))
+    (if cached
+        (values (car cached) (cdr cached))
+        (let* ((models (listing-rows-from-json (json-value entry :array "models")))
+               (index (make-hash-table :test #'equal :size (max 1 (length models)))))
+          (dolist (row models)
+            (when-let (window (getf row :context-window))
+              (setf (gethash (getf row :id) index) window)))
+          (setf (gethash key table) (cons models index))
+          (values models index)))))
+
 (defun listed-context-window (model-id provider)
   "The window PROVIDER's own cached listing gives MODEL-ID, or NIL."
-  (and (stringp model-id) (stringp provider)
-       (getf (find model-id (getf (provider-models-cache-entry provider) :models)
-                   :key (lambda (row) (getf row :id)) :test #'equal)
-             :context-window)))
+  (when (and (stringp model-id) (stringp provider))
+    (when-let (entry (provider-models-cache-entry provider))
+      (let ((index (getf entry :context-index)))
+        (if (hash-table-p index)
+            (gethash model-id index)
+            (getf (find model-id (getf entry :models)
+                        :key (lambda (row) (getf row :id)) :test #'equal)
+                  :context-window))))))
 
 (defun provider-models-cache-entry (provider)
   "The cached listing for PROVIDER as a plist (:models :error :fetched-at
@@ -4927,26 +4957,29 @@ listing (RESOLVE-MODEL-CAPABILITY) keys on it without touching the file."
 different base_url than the one configured now."
   ;; MODELS are row plists
   ;; (:id :display :context-window); an entry can carry both rows and an error,
-  ;; the rows a failed refresh kept. FRESH-P is NIL once the TTL has lapsed —
-  ;; the listing TTL, or the shorter failure TTL when an error is recorded — and
+  ;; the rows a failed refresh kept. FRESH-P is NIL once the TTL has lapsed -
+  ;; the listing TTL, or the shorter failure TTL when an error is recorded - and
   ;; the rows still show, the picker just refetches behind them.
-  (let ((entry (json-value (provider-models-cache) :object provider)))
-    (when (and entry
-               (equal (json-value entry :text "base_url") (provider-listing-base provider)))
+  (let* ((entry (json-value (provider-models-cache) :object provider))
+         (base-url (and entry (json-value entry :text "base_url"))))
+    (when (and entry (equal base-url (provider-listing-base provider)))
       (let ((fetched-at (json-value entry :integer "fetched_at"))
             (error (json-value entry :text "error")))
-        (list :models (listing-rows-from-json (json-value entry :array "models"))
-              :error error
-              :fetched-at fetched-at
-              :fresh-p (and fetched-at
-                            (< (- (get-universal-time) fetched-at)
-                               (min (if error
-                                        *provider-models-failure-ttl-seconds*
-                                        *provider-models-ttl-seconds*)
-                                    ;; a machine of the operator's own is asked again sooner
-                                    (if (local-endpoint-p (json-value entry :text "base_url"))
-                                        *local-provider-models-ttl-seconds*
-                                        most-positive-fixnum)))))))))
+        (multiple-value-bind (models index)
+            (provider-models-parsed-rows provider base-url entry)
+          (list :models models
+                :context-index index
+                :error error
+                :fetched-at fetched-at
+                :fresh-p (and fetched-at
+                              (< (- (get-universal-time) fetched-at)
+                                 (min (if error
+                                          *provider-models-failure-ttl-seconds*
+                                          *provider-models-ttl-seconds*)
+                                      ;; a machine of the operator's own is asked again sooner
+                                      (if (local-endpoint-p base-url)
+                                          *local-provider-models-ttl-seconds*
+                                          most-positive-fixnum))))))))))
 
 (defun local-runtime-answering-p (id &aux (entry (provider-models-cache-entry id)))
   "Whether the last listing asked of ID, a local runtime, answered: an entry
