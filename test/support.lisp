@@ -178,6 +178,11 @@ operator file."
          ;; direct path and every fixture folder out of the operator's
          ;; cache; the warm tests bind their own directory inside this.
          (nodecode.kernel::*warm-cache-directory* nil)
+         ;; The kept manifest identities, one file per generations folder
+         ;; under ~/.cache/nodecode/manifest-identities/: NIL keeps every
+         ;; fixture home's out of the operator's cache; the tests that cover
+         ;; the file bind their own directory inside this.
+         (nodecode.kernel::*manifest-identities-directory* nil)
          ;; What this process learned of each saved key's check: a key a
          ;; test left unanswered must not read `not checked' in the next.
          (nodecode.evolved::*key-checks* (make-hash-table :test #'equalp))

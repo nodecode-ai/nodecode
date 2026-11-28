@@ -26,7 +26,8 @@
 ;; alone, and the gateway's workers the attach below dials read the global
 ;; values. Each is a startup parameter, which the image computes again at its
 ;; start.
-(dolist (name '(nlk::*cells-directory* nlk::*layer-cache-directory* *shared-config-path*
+(dolist (name '(nlk::*cells-directory* nlk::*layer-cache-directory* nlk::*manifest-identities-directory*
+                *shared-config-path*
                 *theme-selection-path* *composer-history-path* *keybinds-path*
                 *composer-catalog-cache-path* *models-catalog-path* *provider-models-cache-path*))
   (setf (symbol-value name) nil))

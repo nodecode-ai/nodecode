@@ -395,11 +395,21 @@ last checked, TABLE a manifest's file name -> (STAMP . DIGEST).")
   "Whether IDENTITY has the standard (VERSION . ROWS) shape safe to index on disk."
   (and (consp identity) (or (null (car identity)) (stringp (car identity)))))
 
+;;; NIL keeps none on disk -- the hermetic test posture, so no fixture's
+;;; generations leave a file in the operator's cache -- and the memo alone
+;;; spares a second walk in the same process.
+(define-startup-parameter *manifest-identities-directory*
+  (cache-path "nodecode/manifest-identities/")
+  "Where each generations directory's kept manifest identities live, one file
+a directory, or NIL for none kept on disk.")
+
 (defun manifest-identities-cache-path (directory)
-  "Disk path for DIRECTORY's cached manifest identity digests, under cache-path
-so reading generations never writes into or moves the generations directory."
-  (merge-pathnames (format nil "~a.json" (subseq (sha256-text (namestring directory)) 7 23))
-                   (cache-path "nodecode/manifest-identities/")))
+  "Disk path for DIRECTORY's cached manifest identity digests, under
+*MANIFEST-IDENTITIES-DIRECTORY* so reading generations never writes into or
+moves the generations directory; NIL when none is kept on disk."
+  (when *manifest-identities-directory*
+    (merge-pathnames (format nil "~a.json" (subseq (sha256-text (namestring directory)) 7 23))
+                     *manifest-identities-directory*)))
 
 (defun load-manifest-identity-table (directory)
   "DIRECTORY's kept identities, a table FILENAME -> (STAMP . DIGEST): the
@@ -410,8 +420,9 @@ memo's when it is DIRECTORY's, else read from the cache file."
          (memo *manifest-identity-cache*))
     (if (and memo (equal dir-key (car memo)))
         (cdr memo)
-        (let ((table (make-hash-table :test #'equal))
-              (raw (ignore-errors (json-object-file (manifest-identities-cache-path directory)))))
+        (let* ((table (make-hash-table :test #'equal))
+               (path (manifest-identities-cache-path directory))
+               (raw (and path (ignore-errors (json-object-file path)))))
           (when (hash-table-p raw)
             (maphash (lambda (name entry)
                        (when (and (stringp name) (vectorp entry) (= 5 (length entry))
@@ -425,14 +436,14 @@ memo's when it is DIRECTORY's, else read from the cache file."
 
 (defun save-manifest-identity-table (directory table)
   "Persist TABLE (FILENAME -> (STAMP . DIGEST)) atomically under cache-path."
-  (ignore-errors
-    (let ((path (manifest-identities-cache-path directory))
-          (obj (make-hash-table :test #'equal :size (max 1 (hash-table-count table)))))
-      (maphash (lambda (name entry)
-                 (setf (gethash name obj) (coerce (append (car entry) (list (cdr entry))) 'vector)))
-               table)
-      (ensure-directories-exist path)
-      (write-file-atomically path (encode-json-object obj)))))
+  (when-let (path (manifest-identities-cache-path directory))
+    (ignore-errors
+      (let ((obj (make-hash-table :test #'equal :size (max 1 (hash-table-count table)))))
+        (maphash (lambda (name entry)
+                   (setf (gethash name obj) (coerce (append (car entry) (list (cdr entry))) 'vector)))
+                 table)
+        (ensure-directories-exist path)
+        (write-file-atomically path (encode-json-object obj))))))
 
 (defun sealed-generation (&optional (identity (self-identity)) manifests)
   "The manifest carrying IDENTITY -- the generation the folder stands at --
