@@ -563,3 +563,20 @@ keeps the stream alive."
            (warn "ws sever: reader did not close within ~as; abandoning"
                  grace-seconds))))))
   t)
+
+;;; --- a wss handshake keeps cl+ssl's check flag to itself -----------------------
+;;; websocket-driver's client sets cl+ssl's process-wide check flag,
+;;; (SETF CL+SSL:SSL-CHECK-VERIFY-P), before every wss handshake, though its
+;;; own stream names its :VERIFY. The flag outlived the connection and is
+;;; every later TLS stream's default: one that names no :VERIFY then checked
+;;; its peer against cl+ssl's global context, which on Windows trusts no
+;;; root. After one nodecode.ai round on its WebSocket (provider-websocket.lisp),
+;;; or a channel's or the link line's socket, the release feed's own socket
+;;; was refused `tls certificate rejected' at every reconnect until a restart.
+
+(defmethod wsd:start-connection :around ((client websocket-driver.ws.client:client)
+                                         &key &allow-other-keys)
+  "The handshake with cl+ssl's check flag bound for it alone: what
+websocket-driver sets there ends with the handshake."
+  (let ((cl+ssl::*ssl-check-verify-p* cl+ssl::*ssl-check-verify-p*))
+    (call-next-method)))

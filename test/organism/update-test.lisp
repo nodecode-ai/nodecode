@@ -580,6 +580,84 @@ ended by CRLF, then closes. => (values PORT LISTENER)."
       (is-carrying (text (refusal-text error (nle::feed-open-socket (format nil "http://127.0.0.1:~d/feed" port))))
         ("404" "a failed answer is refused with its status")))))
 
+(defun serve-one-tls-answer (&rest lines)
+  "A listener on 127.0.0.1 that shakes hands under the loopback fixture's
+certificate (self-signed for IP 127.0.0.1, beside provider-watchdog-test),
+reads one request and writes LINES, each ended by CRLF, then closes; a
+client that refuses the certificate hangs up first. => (values PORT LISTENER)."
+  (let ((listener (usocket:socket-listen "127.0.0.1" 0 :reuse-address t
+                                         :element-type '(unsigned-byte 8)))
+        (answer (format nil "~{~a~C~C~}" (mapcan (lambda (l) (list l #\Return #\Newline)) lines))))
+    (nlk:spawn "feed-tls-answer"
+      (ignore-errors
+       (let ((client (usocket:socket-accept listener)))
+         (nlk:with-cleanup ((usocket:socket-close client))
+           (let ((stream (cl+ssl:make-ssl-server-stream (usocket:socket-stream client)
+                                                        :certificate (loopback-ca-path "loopback-ca.pem")
+                                                        :key (loopback-ca-path "loopback-ca-key.pem"))))
+             (loop with tail = 0
+                   for byte = (read-byte stream nil nil)
+                   while byte
+                   do (setf tail (if (member byte '(10 13)) (1+ tail) 0))
+                   until (>= tail 4))
+             (write-sequence (sb-ext:string-to-octets answer :external-format :latin-1) stream)
+             (finish-output stream)
+             (close stream))))))
+    (values (usocket:get-local-port listener) listener)))
+
+(defun serve-one-tls-label (label)
+  "SERVE-ONE-TLS-ANSWER of a feed naming LABEL, chunked. => (values PORT LISTENER)."
+  (let ((event (format nil "data: ~a~%~%" label)))
+    (serve-one-tls-answer "HTTP/1.1 200 OK" "Content-Type: text/event-stream"
+                          "Transfer-Encoding: chunked" "" (format nil "~x" (length event)) event "0" "")))
+
+(defmacro with-windows-tls-defaults (&body body)
+  "BODY with cl+ssl's stream defaults as a Windows image holds them: no
+:VERIFY by default, the check flag unset."
+  `(let ((cl+ssl:*make-ssl-client-stream-verify-default* nil)
+         (cl+ssl::*ssl-check-verify-p* :unspecified))
+     ,@body))
+
+(defun shake-wss-hands-with-a-peer-that-hangs-up ()
+  "One wss handshake, as a nodecode.ai round's socket or a channel's opens
+one, against a loopback peer that takes the connection and hangs up."
+  (let ((listener (usocket:socket-listen "127.0.0.1" 0 :reuse-address t :element-type '(unsigned-byte 8))))
+    (nlk:with-cleanup ((usocket:socket-close listener))
+      (let ((peer (bt2:make-thread (lambda () (ignore-errors (usocket:socket-close (usocket:socket-accept listener))))
+                                   :name "a wss peer that hangs up")))
+        (ignore-errors
+         (wsd:start-connection (wsd:make-client (format nil "wss://127.0.0.1:~d/" (usocket:get-local-port listener)))))
+        (bt2:join-thread peer)))))
+
+(deftest update-feed-socket-checks-its-host-where-cl+ssl-checks-nothing ()
+  ;; On Windows cl+ssl's own default checks no certificate; the feed's
+  ;; socket checks its host's anyway. This host's is self-signed, and no
+  ;; root the system trusts vouches for it.
+  (with-windows-tls-defaults
+    (multiple-value-bind (port listener) (serve-one-tls-label "rel42")
+      (nlk:with-cleanup ((usocket:socket-close listener))
+        (is (signals-error cl+ssl::ssl-error-verify
+              (close (nle::feed-open-socket (format nil "https://127.0.0.1:~d/api/release/feed?pointer=x" port)))))))))
+
+(deftest update-feed-socket-opens-a-host-it-trusts-after-a-wss-handshake ()
+  ;; The feed reconnects after a wss socket -- a nodecode.ai round's, a
+  ;; channel's, the link line's -- shook hands in this image. On Windows it
+  ;; was then refused `tls certificate rejected' at every reconnect until a
+  ;; restart: websocket-driver's handshake had set cl+ssl's check flag, and
+  ;; the feed's stream was checked against cl+ssl's global context, which
+  ;; trusts no root there. The feed trusts the loopback fixture here as a box
+  ;; trusts its system's roots.
+  (with-windows-tls-defaults
+    (let ((nle::*feed-ca-location* (loopback-ca-path "loopback-ca.pem"))
+          (labels '()))
+      (shake-wss-hands-with-a-peer-that-hangs-up)
+      (multiple-value-bind (port listener) (serve-one-tls-label "rel42")
+        (nlk:with-cleanup ((usocket:socket-close listener))
+          (let ((stream (nle::feed-open-socket (format nil "https://127.0.0.1:~d/api/release/feed?pointer=x" port))))
+            (nlk:with-cleanup ((ignore-errors (close stream)))
+              (nlk:read-events stream (lambda (payload) (push (nlk:trimmed payload) labels) nil) :idle 10)))))
+      (is (equal '("rel42") labels) "the host's label, the handshake checked"))))
+
 (defmacro with-octet-pipe ((in out) &body body &aux (read-fd (gensym)) (write-fd (gensym)))
   "BODY with IN an octet fd-stream reading what OUT, a character stream,
 writes: a socket's shape, where only a deadline bounds a read."

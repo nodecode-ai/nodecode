@@ -846,22 +846,42 @@ beside its /dl path, naming the pointer this platform reads."
           (ppcre:regex-replace "(.)/dl\\z" (string-right-trim "/" host) "\\1")
           channel (release-platform) cache-buster))
 
+(defvar *feed-ca-location* :default
+  "Where the feed's own socket finds the roots it checks its host against:
+a cl+ssl verify location, :DEFAULT the system's (on Windows its certificate
+store, DIAL.LISP).")
+
+(defun feed-tls-stream (stream host)
+  "STREAM, a socket's stream connected to HOST, wrapped in TLS: HOST's
+certificate checked against *FEED-CA-LOCATION* and its name against HOST,
+whatever cl+ssl's process-wide defaults say."
+  ;; cl+ssl's :VERIFY default is the process's: NIL on Windows, :OPTIONAL
+  ;; once anything has set its check flag, and its global context, the one
+  ;; a stream with no context of its own gets, trusts no root on Windows.
+  ;; There a box whose image had once dialed a wss socket was refused `tls
+  ;; certificate rejected' at every reconnect. A context of the feed's own
+  ;; and :REQUIRED check the same on every platform at every connection. The
+  ;; context verifies nothing in the handshake, so a certificate that fails
+  ;; comes out of the check as SSL-ERROR-VERIFY, with its reason.
+  (let ((context (cl+ssl:make-context :verify-mode cl+ssl:+ssl-verify-none+
+                                      :verify-location *feed-ca-location*)))
+    (cl+ssl:with-global-context (context :auto-free-p t)
+      (cl+ssl:make-ssl-client-stream stream :hostname host :verify :required))))
+
 (defun feed-open-socket (url &aux (uri (quri:uri url)) (host (quri:uri-host uri))
                                    (tls (equal "https" (quri:uri-scheme uri))))
   "GET URL over a socket of this image's own and answer its body as an octet
 stream, chunked transfer undone; signals when the answer is not a 200."
-  ;; TLS is cl+ssl's, which on Windows checks no certificate: it has no store
-  ;; to check one against (cl-plus-ssl#54). What this stream can say is a
-  ;; label, and a label only makes the box look: the pointer is then read
-  ;; over the system's own TLS and the release fetched and checked against
-  ;; its sha256 by the installer, so a forged label buys a look, never an
-  ;; install.
+  ;; TLS is cl+ssl's, the host's certificate checked as FEED-TLS-STREAM
+  ;; says. What this stream can say is a label, and a label only makes the
+  ;; box look: the pointer is then read over the system's own TLS and the
+  ;; release fetched and checked against its sha256 by the installer.
   (let* ((socket (usocket:socket-connect host (or (quri:uri-port uri) (if tls 443 80))
                                          :element-type '(unsigned-byte 8) :timeout 10))
          (stream (usocket:socket-stream socket)))
     (with-handlers ((error (condition) (ignore-errors (usocket:socket-close socket)) (error condition)))
       (when tls
-        (setf stream (cl+ssl:make-ssl-client-stream stream :hostname host)))
+        (setf stream (feed-tls-stream stream host)))
       (write-sequence
        (sb-ext:string-to-octets
         (format nil "GET ~a~@[?~a~] HTTP/1.1~C~CHost: ~a~C~CAccept: text/event-stream~C~CUser-Agent: nodecode~C~CConnection: close~C~C~C~C"
