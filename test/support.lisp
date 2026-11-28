@@ -558,6 +558,16 @@ UNIX-SECONDS, seconds since 1970."
       (sb-win32::close-handle handle)))
   path)
 
+(defun overwrite-in-place (path contents &optional mtime)
+  "CONTENTS over the bytes of the file PATH, written in the file itself -- no
+rename, so its inode stays -- and when MTIME is given, its modification time
+put back to MTIME: with CONTENTS as long as what it replaces, the edit a
+cache keyed on the file's stat must not miss."
+  (with-open-file (out path :direction :output :if-exists :overwrite :external-format :utf-8)
+    (write-string contents out))
+  (when mtime (set-file-times path mtime))
+  path)
+
 (defun write-temp-file (path &optional (contents ""))
   "Create PATH, and any parent directory it needs, holding CONTENTS."
   ;; The contentless call is the `touch' a workspace fixture wants: the walks

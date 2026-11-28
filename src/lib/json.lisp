@@ -123,6 +123,57 @@ now on; the table starts over once it holds +JSON-SHARED-STRING-COUNT+."
                 *json-shared-strings* table))
         (setf (gethash string table) string))))
 
+;;; What one decode works in -- its value stack, its character buffer and a
+;;; probe string of each short length -- outlives the decode, one spare for
+;;; the whole image. A turn's stream is hundreds of documents of a hundred
+;;; bytes each, and a stack, a buffer and a probe vector made fresh for each
+;;; cost more than the document's own values did. A decode takes the spare
+;;; when no other decode holds it and makes its own when one does -- a
+;;; second thread, or a KEEP or REVIVE that decodes -- so no two decodes
+;;; ever share one, and gives it back when it ends, holding nothing it read.
+(defstruct (json-scratch (:constructor make-json-scratch ()) (:copier nil) (:predicate nil))
+  "What one DECODE-JSON works in, and the next one after it."
+  ;; the value stack, every slot past its fill pointer 0 (DECODE-JSON)
+  (stack (make-array 64 :adjustable t :fill-pointer 0)
+   :type (and (vector t) (not simple-array)) :read-only t)
+  ;; where a string with escapes is rebuilt; a decode that outgrows it grows
+  ;; its own copy, and this one stays as it was made
+  (buffer (make-string 64) :type (simple-array character (*)) :read-only t)
+  ;; the probe a short ASCII string is looked up by, one base string a length
+  (probes (make-array (1+ +json-shared-string-length+) :initial-element nil)
+   :type simple-vector :read-only t))
+
+(defparameter +json-local-shares+ 128
+  "How many short strings a document shares through the image's table, one
+lock each, before it keeps a table of its own beside it (DECODE-JSON).")
+
+(defparameter +json-scratch-stack-limit+ 4096
+  "The most stack slots a spare JSON-SCRATCH keeps: a decode that grew its
+stack past this drops its scratch, so one large document does not pin a
+large vector for the life of the image.")
+
+(defvar *json-spare-scratch* (vector nil)
+  "This vector's one slot holds the spare JSON-SCRATCH, or NIL while a decode
+holds it.")
+
+(defun take-json-scratch (&aux (slot *json-spare-scratch*))
+  "The spare JSON-SCRATCH, now this caller's alone, or a fresh one when
+another decode holds the spare."
+  (loop for spare = (svref slot 0)
+        do (cond ((null spare) (return (make-json-scratch)))
+                 ((eq spare (sb-ext:compare-and-swap (svref slot 0) spare nil))
+                  (return spare)))))
+
+(defun give-back-json-scratch (scratch &aux (stack (json-scratch-stack scratch)))
+  "SCRATCH as the spare again, its stack emptied of what the decode left on
+it -- all of it, after a refusal -- unless it outgrew
++JSON-SCRATCH-STACK-LIMIT+ or a spare already stands."
+  (when (<= (array-total-size stack) +json-scratch-stack-limit+)
+    (fill stack 0)
+    (setf (fill-pointer stack) 0)
+    (sb-ext:compare-and-swap (svref *json-spare-scratch* 0) nil scratch))
+  nil)
+
 (defparameter +json-max-exponent+ 100000
   "The largest exponent a number may spell: far past any float (1e308), and
 small enough that raising ten to it is instant.")
@@ -224,14 +275,21 @@ strings as simple strings, true T, false NIL, null :NULL."
          ;; each grown by doubling. An array's elements and an object's pairs
          ;; land on the stack until their extent is known, which is what lets
          ;; the result be exactly sized; a string with escapes is rebuilt in
-         ;; the buffer. Both are this call's own and neither outlives it.
-         (stack (make-array 64 :adjustable t :fill-pointer 0))
-         (buffer (make-string 64))
+         ;; the buffer. Both come from the spare scratch (JSON-SCRATCH), and
+         ;; no value this returns holds either.
+         (scratch (take-json-scratch))
+         (stack (json-scratch-stack scratch))
+         (buffer (json-scratch-buffer scratch))
+         (probes (json-scratch-probes scratch))
          (filled 0)
-         (local-shared (make-hash-table :test #'equal :size 64))
-         (probes (make-array (1+ +json-shared-string-length+) :initial-element nil)))
+         ;; A large document's own table of the strings it shared, once it has
+         ;; shared +JSON-LOCAL-SHARES+ (NARROW-BYTES): a repeat found there
+         ;; takes no lock. A small one never makes it.
+         (shares 0)
+         (local nil))
     (declare (type octets octets)
-             (type fixnum index end filled)
+             (type (and (vector t) (not simple-array)) stack)
+             (type fixnum index end filled shares)
              (type (simple-array character (*)) buffer)
              (type simple-vector probes))
     (labels
@@ -253,48 +311,51 @@ strings as simple strings, true T, false NIL, null :NULL."
                              (= byte #.(char-code #\Tab)))
                    do (incf at))
              (setf index at)))
+         (kept-share (shared)
+           "SHARED, the image's copy of a short string, kept in this document's
+own table too once it has shared +JSON-LOCAL-SHARES+."
+           (when (and (null local) (> (incf shares) (the fixnum +json-local-shares+)))
+             (setf local (make-hash-table :test #'equal :size 64)))
+           (if local
+               (setf (gethash shared local) shared)
+               shared))
          (share (string)
            (if (<= (length string) +json-shared-string-length+)
-               (or (gethash string local-shared)
-                   (let ((canonical (json-shared-string string)))
-                     (setf (gethash canonical local-shared) canonical)))
+               (or (and local (gethash string local))
+                   (kept-share (json-shared-string string)))
                string))
-         (share-narrow-bytes (from to)
-           "FROM..TO of OCTETS (all ASCII) as a shared string when short,
-allocating nothing and taking no lock on a repeat within this call."
+         (narrow-bytes (from to)
+           "FROM..TO of OCTETS, all ASCII, as an exactly-sized base string:
+the shared one when short, looked up by a probe the bytes are copied into,
+so a string already shared costs no allocation, and past +JSON-LOCAL-SHARES+
+no lock either."
            (declare (type fixnum from to)
                     (optimize speed))
-           (let ((len (- to from)))
-             (declare (type fixnum len))
-             (if (<= len +json-shared-string-length+)
-                 (let ((probe (or (svref probes len)
-                                  (setf (svref probes len)
-                                        (make-string len :element-type 'base-char)))))
-                   (declare (type simple-base-string probe))
-                   (loop for i of-type fixnum from from below to
-                         for j of-type fixnum from 0
-                         do (setf (schar probe j) (code-char (aref octets i))))
-                   (or (gethash probe local-shared)
-                       (let* ((global (gethash probe *json-shared-strings*))
-                              (canonical (or global
-                                             (let ((fresh (make-string len :element-type 'base-char)))
-                                               (declare (type simple-base-string fresh))
-                                               (replace fresh probe)
-                                               (json-shared-string fresh)))))
-                         (setf (gethash canonical local-shared) canonical))))
-                 (let ((out (make-string len :element-type 'base-char)))
-                   (declare (type simple-base-string out))
-                   (loop for i of-type fixnum from from below to
-                         for j of-type fixnum from 0
-                         do (setf (schar out j) (code-char (aref octets i))))
-                   out))))
+           (let ((length (- to from)))
+             (declare (type fixnum length))
+             (flet ((fill-from-octets (string)
+                      (declare (type simple-base-string string))
+                      (loop for i of-type fixnum from from below to
+                            for j of-type fixnum from 0
+                            do (setf (schar string j) (code-char (aref octets i))))
+                      string))
+               (if (and (<= length (the fixnum +json-shared-string-length+))
+                        (< length (length probes)))
+                   (let ((probe (fill-from-octets
+                                 (or (svref probes length)
+                                     (setf (svref probes length)
+                                           (make-string length :element-type 'base-char))))))
+                     (or (and local (gethash probe local))
+                         (kept-share (or (gethash probe *json-shared-strings*)
+                                         (json-shared-string (copy-seq probe))))))
+                   (fill-from-octets (make-string length :element-type 'base-char))))))
          (decode-bytes (from to narrow)
-           "FROM..TO of OCTETS as a fresh exactly-sized string: a base string
-straight from the bytes when NARROW says they are all ASCII, else the
-characters they spell."
+           "FROM..TO of OCTETS as an exactly-sized string, shared when short
+(SHARE): a base string straight from the bytes when NARROW says they are all
+ASCII, else the characters they spell."
            (declare (type fixnum from to))
            (if narrow
-               (share-narrow-bytes from to)
+               (narrow-bytes from to)
                (progn (buffer-run from to)
                       (share (subseq buffer 0 filled)))))
          (buffer-run (from to)
@@ -530,6 +591,9 @@ passes it, or past +JSON-MAX-DIGITS+ of them."
                                        (aref stack (1+ pair))))
                         table)
                       (subseq stack mark))
+             ;; The stack outlives this decode (JSON-SCRATCH): nothing past
+             ;; its fill pointer may keep a value alive.
+             (fill stack 0 :start mark)
              (setf (fill-pointer stack) mark)))
          (read-value (depth path)
            (when (> depth +json-max-depth+)
@@ -548,11 +612,13 @@ passes it, or past +JSON-MAX-DIGITS+ of them."
                           (<= #.(char-code #\0) byte #.(char-code #\9)))
                       (read-number)
                       (refuse "~s begins no value" (code-char byte))))))))
-      (let ((value (read-value 0 '())))
-        (when whole
-          (skip-space)
-          (when (< index end) (refuse "a second value follows the first")))
-        value))))
+      (unwind-protect
+           (let ((value (read-value 0 '())))
+             (when whole
+               (skip-space)
+               (when (< index end) (refuse "a second value follows the first")))
+             value)
+        (give-back-json-scratch scratch)))))
 
 (defun json-value (object type &rest path &aux (value object)
                                                (present t))
@@ -616,17 +682,20 @@ passes it, or past +JSON-MAX-DIGITS+ of them."
   (or (apply #'json-value object :array path) #()))
 
 (defvar *wire-keyword-cache* (make-hash-table :test #'equal :synchronized t)
-  "Memo of wire KEY strings to their :KEYWORD symbols for WIRE-SYMBOL.")
+  "Wire KEY strings to the keywords WIRE-SYMBOL interned for them, at most
+4096: the same few hundred keys name every frame and option.")
 
 (defun wire-symbol (key &optional (package :keyword))
   "A snake_case wire KEY as the symbol it names in PACKAGE: max_results is MAX-RESULTS."
-  (if (eq package :keyword)
-      (or (gethash key *wire-keyword-cache*)
-          (let ((sym (intern (substitute #\- #\_ (string-upcase key)) :keyword)))
-            (when (< (hash-table-count *wire-keyword-cache*) 4096)
-              (setf (gethash key *wire-keyword-cache*) sym))
-            sym))
-      (intern (substitute #\- #\_ (string-upcase key)) package)))
+  (flet ((wire-intern () (intern (substitute #\- #\_ (string-upcase key)) package)))
+    (if (and (eq package :keyword) (stringp key))
+        (or (gethash key *wire-keyword-cache*)
+            (let ((symbol (wire-intern)))
+              ;; a copy: the caller's string is the caller's to change
+              (when (< (hash-table-count *wire-keyword-cache*) 4096)
+                (setf (gethash (copy-seq key) *wire-keyword-cache*) symbol))
+              symbol))
+        (wire-intern))))
 
 (defun json-members (object type &rest keys)
   "OBJECT's members KEYS, each read as TYPE (JSON-VALUE), as a plist under each

@@ -388,56 +388,55 @@ spans the unit: the file that holds one holds them all."
       (nreverse found))))
 
 (defvar *file-definitions-memo* nil
-  "Optional per-load hash table PATH-NAMESTRING -> (INO SIZE MTIME HITS) so
-one layer file is parsed at most once across unit split, override check, and
-dependency scan.")
+  "While one load of the layers runs, a table PATH-NAMESTRING -> (STAMP . HITS):
+what FILE-DEFINITIONS scanned in each file, kept under its settled stamp
+(SETTLED-FILE-STAMP), so the unit split, the override check and the
+dependency scan parse a layer file once between them. NIL outside a load.")
 
-(defun file-stat-triple (path)
-  "Return (INO SIZE MTIME) for PATH, or NIL."
-  (when-let (stat (ignore-errors (sb-posix:stat (namestring path))))
-    (list (sb-posix:stat-ino stat)
-          (sb-posix:stat-size stat)
-          (sb-posix:stat-mtime stat))))
+(defun scan-file-definitions (path name read-eval)
+  "TOPLEVEL-DEFINITIONS over PATH's text, or NIL (FILE-DEFINITIONS)."
+  (ignore-errors
+    (let ((text (read-text path)))
+      (and text (toplevel-definitions text :name name :read-eval read-eval)))))
 
 (defun file-definitions (path &key name read-eval)
   "TOPLEVEL-DEFINITIONS over PATH's text, or NIL when the file cannot be read
 or does not scan: one owner for the rule that a walk over a tree of
 definitions must not go blind over one broken file."
-  ;; NAME and READ-EVAL are the scanner's own.
+  ;; NAME and READ-EVAL are the scanner's own. A file whose stamp has not
+  ;; settled is scanned on every ask: a write in the second it last moved
+  ;; can keep its inode, its size and its mtime.
   (if (and *file-definitions-memo* (null name) (null read-eval))
-      (let* ((key (namestring path))
-             (stamp (file-stat-triple path))
-             (cached (and stamp (gethash key *file-definitions-memo*))))
-        (if (and cached
-                 (eql (first cached) (first stamp))
-                 (eql (second cached) (second stamp))
-                 (eql (third cached) (third stamp)))
-            (fourth cached)
-            (let ((hits (ignore-errors
-                          (let ((text (read-text path)))
-                            (and text (toplevel-definitions text))))))
-              (when stamp
-                (setf (gethash key *file-definitions-memo*) (append stamp (list hits))))
-              hits)))
-      (ignore-errors
-        (let ((text (read-text path)))
-          (and text (toplevel-definitions text :name name :read-eval read-eval))))))
+      (let ((key (namestring path)))
+        (multiple-value-bind (stamp settled) (settled-file-stamp path)
+          (let ((kept (and stamp (gethash key *file-definitions-memo*))))
+            (if (and kept (equal stamp (car kept)))
+                (cdr kept)
+                (let ((hits (scan-file-definitions path nil nil)))
+                  (if settled
+                      (setf (gethash key *file-definitions-memo*) (cons stamp hits))
+                      (remhash key *file-definitions-memo*))
+                  hits)))))
+      (scan-file-definitions path name read-eval)))
 
 ;;; --- the read side: the shipped source --------------------------------------
 
 ;;; Built on first use and kept for the process: shipped source does not
 ;;; change under a running image, and one full read of the tree is what it
 ;;; costs to answer "what did this layer override" at every splice and every
-;;; boot. Also cached on disk per (*IMAGE-STAMP* ROOT) with per-file
-;;; (INO SIZE MTIME) validation so fresh launches skip reparsing unchanged files.
+;;; boot. A launch starts from what the last one scanned: each file's
+;;; definitions are kept on disk, per build and source tree, under the file's
+;;; settled stamp (SETTLED-FILE-STAMP), and only a file whose stamp moved, or
+;;; had not settled when it was scanned, is scanned again.
 (defvar *shipped-definitions* nil
   "(ROOT . TABLE): the index of every definition in the shipped source under
 ROOT - NAME string -> ((KEY PATH START END) ...) in file order.")
 
 (declaim (special *layer-cache-directory* *image-stamp*))
 
-(defparameter +shipped-definitions-cache-format+ 1
-  "On-disk format version for the shipped-definitions index cache.")
+(defparameter +shipped-definitions-cache-format+ 2
+  "On-disk format version for the shipped-definitions index cache: 2 keys
+each file on (INO SIZE MTIME CTIME).")
 
 (defun shipped-definitions-cache-path (root)
   "Disk path for ROOT's cached shipped-definitions index, or NIL when layer
@@ -449,26 +448,30 @@ caching is off."
                      *layer-cache-directory*)))
 
 (defun read-shipped-definitions-cache (cache-path)
-  "Read cached file entries RELPATH -> (INO SIZE MTIME ENTRIES) from CACHE-PATH."
-  (let ((table (make-hash-table :test 'equal)))
-    (when (and cache-path (probe-file cache-path))
-      (let ((data (ignore-errors
-                    (let ((text (read-text cache-path)))
-                      (when text
-                        (with-standard-io-syntax
-                          (let ((*package* (find-package '#:nodecode.kernel))
-                                (*read-eval* nil))
-                            (read-from-string text))))))))
-        (when (and (consp data)
-                   (eql (first data) +shipped-definitions-cache-format+)
-                   (listp (second data)))
-          (dolist (entry (second data))
-            (when (and (consp entry) (stringp (first entry)) (= 5 (length entry)))
-              (setf (gethash (first entry) table) (rest entry)))))))
+  "The kept scans at CACHE-PATH, a table RELPATH -> (STAMP . FILE-HITS); empty
+when there is none, or it is of another format."
+  (let ((table (make-hash-table :test 'equal))
+        (data (and cache-path
+                   (ignore-errors
+                     (let ((text (read-text cache-path)))
+                       (when text
+                         (with-standard-io-syntax
+                           (let ((*package* (find-package '#:nodecode.kernel))
+                                 (*read-eval* nil))
+                             (read-from-string text)))))))))
+    (when (and (consp data)
+               (eql (first data) +shipped-definitions-cache-format+)
+               (listp (second data)))
+      (dolist (entry (second data))
+        (when (and (consp entry) (stringp (first entry))
+                   (consp (second entry)) (= 4 (length (second entry)))
+                   (every #'integerp (second entry))
+                   (listp (third entry)))
+          (setf (gethash (first entry) table) (cons (second entry) (third entry))))))
     table))
 
 (defun write-shipped-definitions-cache (cache-path entries)
-  "Write ENTRIES ((RELPATH INO SIZE MTIME FILE-HITS) ...) atomically to CACHE-PATH."
+  "Write ENTRIES ((RELPATH STAMP FILE-HITS) ...) atomically to CACHE-PATH."
   (when cache-path
     (ignore-errors
       (ensure-directories-exist cache-path)
@@ -491,31 +494,30 @@ empty table when no source travels with this image."
                   (cached (read-shipped-definitions-cache cache-path))
                   (paths (sort (directory (merge-pathnames "**/*.lisp" root))
                                #'string< :key #'namestring))
-                  (fresh-entries '())
+                  (entries '())
                   (dirty nil))
              (dolist (path paths)
-               (let* ((rel (enough-namestring path root))
-                      (stamp (file-stat-triple path))
-                      (prior (and stamp (gethash rel cached)))
-                      (file-hits
-                        (if (and prior
-                                 (eql (first prior) (first stamp))
-                                 (eql (second prior) (second stamp))
-                                 (eql (third prior) (third stamp)))
-                            (fourth prior)
-                            (progn
-                              (setf dirty t)
-                              (loop for hit in (file-definitions path :read-eval t)
-                                    collect (list (first hit) (second hit) (third hit)))))))
-                 (when stamp
-                   (push (list rel (first stamp) (second stamp) (third stamp) file-hits)
-                         fresh-entries))
-                 (dolist (hit file-hits)
-                   (alexandria:appendf (gethash (getf (first hit) :name) table)
-                                       (list (list (first hit) path (second hit) (third hit)))))))
+               (let ((rel (enough-namestring path root)))
+                 (multiple-value-bind (stamp settled) (settled-file-stamp path)
+                   (let* ((kept (and stamp (gethash rel cached)))
+                          (file-hits
+                            (if (and kept (equal stamp (car kept)))
+                                (cdr kept)
+                                (progn
+                                  (setf dirty t)
+                                  (loop for hit in (file-definitions path :read-eval t)
+                                        collect (list (first hit) (second hit) (third hit)))))))
+                     ;; a stamp that has not settled keys nothing: the next
+                     ;; launch scans the file again
+                     (if (and stamp (or settled (and kept (equal stamp (car kept)))))
+                         (push (list rel stamp file-hits) entries)
+                         (setf dirty t))
+                     (dolist (hit file-hits)
+                       (alexandria:appendf (gethash (getf (first hit) :name) table)
+                                           (list (list (first hit) path (second hit) (third hit)))))))))
              (when (and cache-path
-                        (or dirty (/= (hash-table-count cached) (length fresh-entries))))
-               (write-shipped-definitions-cache cache-path (nreverse fresh-entries)))
+                        (or dirty (/= (hash-table-count cached) (length entries))))
+               (write-shipped-definitions-cache cache-path (nreverse entries)))
              (setf *shipped-definitions* (cons root table))
              table))))
 
@@ -1025,8 +1027,11 @@ need, advanced by every commit RECORD-DEFINITIONS lands. NIL until asked.")
 index, the layer name, the observed revision — so a dumped image (the
 release build, a warm launch image) re-reads them where it wakes instead
 of carrying the dumping machine's answers."
-  (forget-shipped-definitions)
-  (setf *layer-name* nil
+  ;; The index alone: the scans kept on disk (SHIPPED-DEFINITIONS) are each
+  ;; checked against their file's stamp, and are what the dumped image's first
+  ;; launch starts from.
+  (setf *shipped-definitions* nil
+        *layer-name* nil
         *layer-revision* nil))
 
 (pushnew 'forget-scribe-memos sb-ext:*save-hooks*)

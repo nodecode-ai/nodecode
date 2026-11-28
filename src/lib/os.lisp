@@ -1723,6 +1723,40 @@ written: whole seconds since 1970, UTC."
         (- (floor (logior (sb-alien:deref data 5) (ash (sb-alien:deref data 6) 32)) 10000000)
            11644473600))))
 
+;;; A cache that keeps what it read from a file, to answer from until the
+;;; file changes, keys it on the file's stat. The stat says whole seconds --
+;;; and FAT's two-second steps where the folder is on one -- so a write in the
+;;; step the file last moved leaves the stat where the read found it: the
+;;; same inode, the same size, the same mtime, other bytes. A sub-second
+;;; mtime would not close it either: Linux stamps a write with a clock that
+;;; ticks every few milliseconds, so two writes within a tick share their
+;;; mtime to the nanosecond. What closes it is time itself: a stamp whose
+;;; file last moved more than +FILE-STAMP-SETTLE-SECONDS+ before the stat was
+;;; taken is settled, and any write after the stat lands in a later step and
+;;; moves it. Only a settled stamp may key a kept read. The change time is in
+;;; the stamp too: a copy that keeps the source's mtime (cp -p, touch -d)
+;;; moves it, and where Windows has none to give, its creation time stands
+;;; in and moves nothing.
+(defparameter +file-stamp-settle-seconds+ 2
+  "How long before its stat a file must have last moved for the stamp to key
+a kept read (SETTLED-FILE-STAMP): FAT's mtime step, the coarsest there is.")
+
+(defun settled-file-stamp (path &aux (now (sb-ext:get-time-of-day)))
+  "PATH's stat as the stamp a cache keys what it reads from PATH on: (INO SIZE
+MTIME CTIME), or NIL when PATH has no stat. The second value is T when the
+stamp is settled -- PATH last moved more than +FILE-STAMP-SETTLE-SECONDS+
+before now -- and only then may the read the caller makes next be kept under
+it. Take the stamp before the read, never after."
+  ;; The clock is read before the stat, the stat before the caller's read: a
+  ;; write after the read lands past NOW, in a step the stamp does not hold.
+  (let ((stat (ignore-errors
+               (sb-posix:stat (if (pathnamep path) (sb-ext:native-namestring path) path)))))
+    (when stat
+      (let ((mtime (sb-posix:stat-mtime stat))
+            (ctime (sb-posix:stat-ctime stat)))
+        (values (list (sb-posix:stat-ino stat) (sb-posix:stat-size stat) mtime ctime)
+                (< (max mtime ctime) (- now +file-stamp-settle-seconds+)))))))
+
 (defun claim-temp-beside (path claim)
   "Call CLAIM with fresh names beside PATH until one is not taken, CLAIM
 signalling EEXIST for one that is. => the name claimed."

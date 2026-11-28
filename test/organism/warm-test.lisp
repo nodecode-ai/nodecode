@@ -452,6 +452,17 @@ exit 0~%" ,inner))
       (is (notany (lambda (thread) (equal "Timer test-warm-slow-check" (sb-thread:thread-name thread)))
                   (sb-thread:list-all-threads)))
       (is (not (sb-ext:timer-scheduled-p slow)))
+      ;; Windows: SBCL's own timer thread is gone with them, which the save
+      ;; would otherwise wait on for good (RETIRE-TIMER-THREAD), and a timer
+      ;; armed after starts it again and fires
+      #+win32 (is (notany (lambda (thread)
+                            (equal "System timer watchdog thread" (sb-thread:thread-name thread)))
+                          (sb-thread:list-all-threads)))
+      #+win32 (let ((fired (bt2:make-semaphore :name "test-warm-after-disarm")))
+                (sb-ext:schedule-timer (sb-ext:make-timer (lambda () (bt2:signal-semaphore fired))
+                                                          :thread t :name "test-warm-after-disarm")
+                                       0.01)
+                (is (bt2:wait-on-semaphore fired :timeout 10) "a timer after the disarm fires"))
       ;; no alarm left armed for the save, and none raised can land
       #-win32 (is (equal '(t 0 0 0 0) (multiple-value-list (sb-unix:unix-getitimer :real))))
       #+linux (is (logbitp (1- sb-unix:sigalrm)

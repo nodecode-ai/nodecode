@@ -372,9 +372,20 @@ manifest sealed before seals recorded them."
 (defun manifest-identity (manifest)
   (self-identity (manifest-rows manifest) (json-value manifest :string "binary" "version")))
 
+;;; Which generation the folder stands at is a match of its identity against
+;;; every manifest's, newest first, and a folder that matches none -- one
+;;; being edited -- read every manifest to find that out: a home with
+;;; hundreds of generations decoded them all for a boot line. So each
+;;; manifest's identity is kept as its digest, under the manifest's settled
+;;; stamp (SETTLED-FILE-STAMP), in a file under the cache folder, never in
+;;; the generations folder itself: a manifest whose stamp has not moved is
+;;; passed over unread when its digest is not the one sought.
 (defvar *manifest-identity-cache* nil
-  "(DIR-KEY . TABLE): in-process memo mapping manifest filename to
-(INO SIZE MTIME DIGEST) for the generations directory last checked.")
+  "(DIRECTORY-KEY . TABLE): the kept identities of the generations directory
+last checked, TABLE a manifest's file name -> (STAMP . DIGEST).")
+
+(defvar *manifest-identity-lock* (bt2:make-lock :name "nodecode-manifest-identities")
+  "Held while SEALED-GENERATION reads and amends *MANIFEST-IDENTITY-CACHE*.")
 
 (defun manifest-identity-digest (identity)
   "Deterministic SHA-256 digest of a manifest IDENTITY."
@@ -384,13 +395,6 @@ manifest sealed before seals recorded them."
   "Whether IDENTITY has the standard (VERSION . ROWS) shape safe to index on disk."
   (and (consp identity) (or (null (car identity)) (stringp (car identity)))))
 
-(defun manifest-file-stamp (path)
-  "Return (INO SIZE MTIME) for PATH, or NIL when stat fails."
-  (when-let (stat (ignore-errors (sb-posix:stat (namestring path))))
-    (list (sb-posix:stat-ino stat)
-          (sb-posix:stat-size stat)
-          (sb-posix:stat-mtime stat))))
-
 (defun manifest-identities-cache-path (directory)
   "Disk path for DIRECTORY's cached manifest identity digests, under cache-path
 so reading generations never writes into or moves the generations directory."
@@ -398,7 +402,10 @@ so reading generations never writes into or moves the generations directory."
                    (cache-path "nodecode/manifest-identities/")))
 
 (defun load-manifest-identity-table (directory)
-  "Hash table FILENAME -> (INO SIZE MTIME DIGEST) for DIRECTORY."
+  "DIRECTORY's kept identities, a table FILENAME -> (STAMP . DIGEST): the
+memo's when it is DIRECTORY's, else read from the cache file."
+  ;; On disk each is [INO, SIZE, MTIME, CTIME, DIGEST]; one of any other
+  ;; shape -- an older format's, or a damaged file's -- is read as absent.
   (let* ((dir-key (namestring directory))
          (memo *manifest-identity-cache*))
     (if (and memo (equal dir-key (car memo)))
@@ -407,43 +414,38 @@ so reading generations never writes into or moves the generations directory."
               (raw (ignore-errors (json-object-file (manifest-identities-cache-path directory)))))
           (when (hash-table-p raw)
             (maphash (lambda (name entry)
-                       (when (and (stringp name) (vectorp entry) (= 4 (length entry))
-                                  (integerp (aref entry 0)) (integerp (aref entry 1))
-                                  (integerp (aref entry 2)) (stringp (aref entry 3)))
+                       (when (and (stringp name) (vectorp entry) (= 5 (length entry))
+                                  (every #'integerp (subseq entry 0 4))
+                                  (stringp (aref entry 4)))
                          (setf (gethash name table)
-                               (list (aref entry 0) (aref entry 1) (aref entry 2) (aref entry 3)))))
+                               (cons (coerce (subseq entry 0 4) 'list) (aref entry 4)))))
                      raw))
           (setf *manifest-identity-cache* (cons dir-key table))
           table))))
 
 (defun save-manifest-identity-table (directory table)
-  "Persist TABLE (FILENAME -> (INO SIZE MTIME DIGEST)) atomically under cache-path."
+  "Persist TABLE (FILENAME -> (STAMP . DIGEST)) atomically under cache-path."
   (ignore-errors
     (let ((path (manifest-identities-cache-path directory))
           (obj (make-hash-table :test #'equal :size (max 1 (hash-table-count table)))))
       (maphash (lambda (name entry)
-                 (setf (gethash name obj) (coerce entry 'vector)))
+                 (setf (gethash name obj) (coerce (append (car entry) (list (cdr entry))) 'vector)))
                table)
       (ensure-directories-exist path)
       (write-file-atomically path (encode-json-object obj)))))
 
-(defun note-manifest-identity (path manifest)
-  "Record MANIFEST's identity digest in the cache for PATH."
-  (when (and path manifest)
-    (ignore-errors
-      (let* ((directory (generations-directory))
-             (stamp (manifest-file-stamp path))
-             (identity (manifest-identity manifest)))
-        (when (and stamp (cacheable-identity-p identity))
-          (let ((table (load-manifest-identity-table directory)))
-            (setf (gethash (file-namestring path) table)
-                  (append stamp (list (manifest-identity-digest identity))))
-            (save-manifest-identity-table directory table)))))))
-
 (defun sealed-generation (&optional (identity (self-identity)) manifests)
   "The manifest carrying IDENTITY -- the generation the folder stands at --
-or NIL when it matches none. Without MANIFESTS the manifests are checked newest
-first via the validated identity cache and the walk stops at the first match."
+or NIL when it matches none. Without MANIFESTS the manifests are read newest
+first and the walk stops at the first that matches, passing unread over each
+whose kept digest (*MANIFEST-IDENTITY-CACHE*) says it carries another."
+  ;; A folder almost always stands at its newest seal; one being edited
+  ;; stands at none, and decoding every manifest of a home with thousands of
+  ;; generations cost seconds before the boot line (GENERATION-LABEL).
+  ;; A manifest is read again whenever its stamp moved, and its digest kept
+  ;; only under a settled stamp: one sealed or edited in place a moment ago
+  ;; is read on every walk until it settles, so an edit that keeps its inode
+  ;; and its size in the second it was written is never passed over.
   (cond
     (manifests
      (find identity manifests :key #'manifest-identity :test #'equal))
@@ -453,48 +455,47 @@ first via the validated identity cache and the walk stops at the first match."
            when (and manifest (equal identity (manifest-identity manifest)))
              return manifest))
     (t
-     (let* ((directory (generations-directory))
-            (paths (manifest-paths-newest-first))
-            (table (load-manifest-identity-table directory))
-            (target (manifest-identity-digest identity))
-            (dirty nil)
-            (found nil))
-       (dolist (path paths)
-         (let* ((name (file-namestring path))
-                (stamp (manifest-file-stamp path))
-                (cached (and stamp (gethash name table))))
-           (if (and cached
-                    (eql (first cached) (first stamp))
-                    (eql (second cached) (second stamp))
-                    (eql (third cached) (third stamp)))
-               (when (string= target (fourth cached))
-                 (let ((manifest (read-generation-manifest path)))
-                   (when (and manifest (equal identity (manifest-identity manifest)))
-                     (setf found manifest)
-                     (return))))
-               (let ((manifest (read-generation-manifest path)))
-                 (when manifest
-                   (let* ((mid (manifest-identity manifest))
-                          (digest (and (cacheable-identity-p mid)
-                                       (manifest-identity-digest mid))))
-                     (when (and stamp digest)
-                       (setf (gethash name table) (append stamp (list digest))
-                             dirty t))
-                     (when (equal identity mid)
-                       (setf found manifest)
-                       (return))))))))
-       (when (and (null found) (> (hash-table-count table) (length paths)))
-         (let ((live (make-hash-table :test #'equal :size (max 1 (length paths)))))
-           (dolist (path paths) (setf (gethash (file-namestring path) live) t))
-           (maphash (lambda (name entry)
-                      (declare (ignore entry))
-                      (unless (gethash name live)
-                        (remhash name table)
-                        (setf dirty t)))
-                    table)))
-       (when dirty
-         (save-manifest-identity-table directory table))
-       found))))
+     (bt2:with-lock-held (*manifest-identity-lock*)
+       (let* ((directory (generations-directory))
+              (paths (manifest-paths-newest-first))
+              (table (load-manifest-identity-table directory))
+              (target (manifest-identity-digest identity))
+              (dirty nil)
+              (found nil))
+         (dolist (path paths)
+           (let ((name (file-namestring path)))
+             (multiple-value-bind (stamp settled) (settled-file-stamp path)
+               (let ((kept (and stamp (gethash name table))))
+                 (if (and kept (equal stamp (car kept)))
+                     (when (string= target (cdr kept))
+                       (let ((manifest (read-generation-manifest path)))
+                         (when (and manifest (equal identity (manifest-identity manifest)))
+                           (setf found manifest)
+                           (return))))
+                     (let* ((manifest (read-generation-manifest path))
+                            (seen (and manifest (manifest-identity manifest))))
+                       (cond ((and settled manifest (cacheable-identity-p seen))
+                              (setf (gethash name table) (cons stamp (manifest-identity-digest seen))
+                                    dirty t))
+                             ((gethash name table)
+                              (remhash name table)
+                              (setf dirty t)))
+                       (when (and manifest (equal identity seen))
+                         (setf found manifest)
+                         (return))))))))
+         ;; a walk that read every manifest knows which are gone
+         (when (and (null found) (> (hash-table-count table) (length paths)))
+           (let ((live (make-hash-table :test #'equal :size (max 1 (length paths)))))
+             (dolist (path paths) (setf (gethash (file-namestring path) live) t))
+             (maphash (lambda (name entry)
+                        (declare (ignore entry))
+                        (unless (gethash name live)
+                          (remhash name table)
+                          (setf dirty t)))
+                      table)))
+         (when dirty
+           (save-manifest-identity-table directory table))
+         found)))))
 
 (defun row-json (row)
   (json-object (:getf row "name" "kind" "origin" "revision")
@@ -521,21 +522,19 @@ PROBE the trial child's report -- and record the fact when a store is open.
 The manifest carries the bytes no repository can put back (KEPT-ROWS), so
 BUILD-GENERATION lays it whole, and the knowledge folders as they stand
 (MEMORY-ROWS). ROOT is the folder ROWS were read under. => the number."
-  (let* ((number (1+ (or (manifest-number (latest-manifest)) 0)))
-         (path (manifest-path number))
-         (object (json-object "format" +manifest-format+
-                              "number" number
-                              "sealed_at" (iso-now)
-                              "binary" (json-object "version" *binary-version*
-                                                    "stamp" *image-stamp*)
-                              "key" key
-                              "rows" (map 'vector #'row-json (kept-rows rows root))
-                              "memory" (map 'vector #'row-json (and root (kept-rows (memory-rows root) root)))
-                              "probe" (json-object "verdict" "green"
-                                                   "overrides" (or (json-value probe :integer "overrides")
-                                                                   0)))))
-    (write-file-atomically path (pretty-json object))
-    (note-manifest-identity path object)
+  (let ((number (1+ (or (manifest-number (latest-manifest)) 0))))
+    (write-json-file (manifest-path number)
+                     "format" +manifest-format+
+                     "number" number
+                     "sealed_at" (iso-now)
+                     "binary" (json-object "version" *binary-version*
+                                           "stamp" *image-stamp*)
+                     "key" key
+                     "rows" (map 'vector #'row-json (kept-rows rows root))
+                     "memory" (map 'vector #'row-json (and root (kept-rows (memory-rows root) root)))
+                     "probe" (json-object "verdict" "green"
+                                          "overrides" (or (json-value probe :integer "overrides")
+                                                          0)))
     ;; a red verdict that stood for an earlier key is over: the folder proved
     (ignore-errors (delete-file (refusal-path)))
     (record-generation-fact +kind-generation-sealed+ "organism.generation_sealed"

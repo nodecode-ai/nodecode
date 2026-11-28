@@ -900,6 +900,8 @@ its end so no test leaves one behind."
   (with-temp-trees ((root "shipped-cache-src") (cache "shipped-cache-dir"))
     (let* ((nlk::*source-root* root)
            (nlk::*layer-cache-directory* cache)
+           ;; the source here reads as written long ago, its stamp settled
+           (nlk::+file-stamp-settle-seconds+ -3600)
            (file (merge-pathnames "alpha.lisp" root))
            (parses 0))
       (nlk:with-cleanup ((nlk:forget-shipped-definitions))
@@ -927,3 +929,53 @@ its end so no test leaves one behind."
           (is (probe-file cpath) "disk cache file exists")
           (nlk:forget-shipped-definitions)
           (is (null (probe-file cpath)) "forget drops the disk cache"))))))
+
+(defun one-defun-source (name)
+  "A layer file's text defining NAME alone: as long as any other NAME as long."
+  (format nil "(in-package #:nodecode.evolved)~%(defun ~a () 1)~%" name))
+
+(defun edit-in-place-keeping-stamp (file text)
+  "TEXT over FILE in the file itself, its mtime put back where a change time
+records the edit (on Windows, which keeps none, the edit is as quick as the
+write). => whether inode, size and mtime are as they were before."
+  (let* ((before (nlk::settled-file-stamp file))
+         (after (progn (overwrite-in-place file text #-win32 (third before))
+                       (nlk::settled-file-stamp file))))
+    #-win32 (equal (subseq before 0 3) (subseq after 0 3))
+    #+win32 (equal (second before) (second after))))
+
+(deftest shipped-definitions-see-an-edit-in-place-that-keeps-inode-size-and-mtime ()
+  (with-temp-trees ((root "shipped-in-place-src") (cache "shipped-in-place-cache"))
+    (let ((nlk::*source-root* root)
+          (nlk::*layer-cache-directory* cache)
+          (file (merge-pathnames "alpha.lisp" root)))
+      (nlk:with-cleanup ((nlk:forget-shipped-definitions))
+        (write-temp-file file (one-defun-source "cached-alpha"))
+        (nlk:forget-shipped-definitions)
+        (is (gethash "CACHED-ALPHA" (nlk::shipped-definitions root)) "the first launch indexed the file")
+        (is (edit-in-place-keeping-stamp file (one-defun-source "cached-gamma")) "the edit kept the stamp")
+        ;; the next launch, its index built from the cache file
+        (setf nlk::*shipped-definitions* nil)
+        (let ((index (nlk::shipped-definitions root)))
+          (is (gethash "CACHED-GAMMA" index) "the next launch reads the edit")
+          (is (null (gethash "CACHED-ALPHA" index)) "and keeps nothing of what it replaced"))))))
+
+(deftest the-file-definitions-memo-sees-an-edit-in-place-and-keeps-a-settled-scan ()
+  (with-temp-trees ((root "file-definitions-memo"))
+    (let ((file (merge-pathnames "beta.lisp" root))
+          (nlk::*file-definitions-memo* (make-hash-table :test 'equal))
+          (scans 0))
+      (flet ((names ()
+               (mapcar (lambda (hit) (getf (first hit) :name)) (nlk::file-definitions file))))
+        (with-stubbed-fdefinition (nlk::toplevel-definitions (text &rest keys)
+                                    (incf scans)
+                                    (apply original text keys))
+          (write-temp-file file (one-defun-source "memo-alpha"))
+          (is (equal '("MEMO-ALPHA") (names)) "the file as written")
+          (is (edit-in-place-keeping-stamp file (one-defun-source "memo-gamma")) "the edit kept the stamp")
+          (is (equal '("MEMO-GAMMA") (names)) "the memo reads the edit")
+          (let ((nlk::+file-stamp-settle-seconds+ -3600))
+            (setf scans 0)
+            (names)
+            (is (equal '("MEMO-GAMMA") (names)) "a settled file answers from the memo")
+            (is (= 1 scans) "scanned once for both asks")))))))
