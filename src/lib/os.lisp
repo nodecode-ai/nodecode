@@ -2503,8 +2503,8 @@ page comes back alone when next touched."
 ;;; provider, an evaluation in SLEEP or SH), so it stays reachable; the
 ;;; classification reads the interrupted context's pc and result register.
 ;;; Where that reading is not written (x86-64 Linux and arm64 Darwin have
-;;; it), every landing counts as safe, as it did before; Windows interrupts at
-;;; safepoints only.
+;;; it; x86-64 Darwin does not yet), every landing counts as safe, as it did
+;;; before; Windows interrupts at safepoints only.
 
 #+(and linux x86-64)
 (defparameter +waiting-syscalls+

@@ -891,3 +891,21 @@ update trigger on it saw."
         (is (equal ours (standing)) "an unknown trigger goes with the rest")
         (is (equal '(nil 3) (row "dt-a")) "and the directory is filled again from the log")
         (is (equal '(nil 2) (row "dt-b")))))))
+
+(deftest insert-event-row-without-returning (with-session-store ("s-no-ret"))
+  ;; Pre-3.35 SQLite (macOS 10.15 Catalina ships 3.28.0, 11 Big Sur 3.32.3)
+  ;; lacks INSERT ... RETURNING; exercise the changes()+event_id fallback on
+  ;; any SQLite by binding *SQLITE-RETURNING-P* to NIL.
+  (let ((nlk::*sqlite-returning-p* nil))
+    (let* ((p1 (nlk:record-event "s-no-ret" "probe" (list :n 1) :event-id "ev-no-ret-1"))
+           (dup (nlk:record-event "s-no-ret" "probe" (list :n 1) :event-id "ev-no-ret-1"))
+           (p2 (nlk:record-event "s-no-ret" "probe" (list :n 2) :event-id "ev-no-ret-2"))
+           (rows (session-events "s-no-ret" :created nil)))
+      (is (= p1 dup) "dup returns original log position")
+      (is (< p1 p2) "distinct event advances log position")
+      (is (= 2 (length rows)) "duplicate event_id writes no second row")
+      (is (= p1 (nlk:event-log-position (first rows))) "first row matches returned pos")
+      (is (= p2 (nlk:event-log-position (second rows))) "second row matches returned pos")
+      (let ((s1 (nlk:event-aggregate-sequence (first rows)))
+            (s2 (nlk:event-aggregate-sequence (second rows))))
+        (is (= (1+ s1) s2) "aggregate sequence advances cleanly without RETURNING")))))

@@ -4,6 +4,8 @@ name: CI
 # is built on self-hosted runners, the same way a release is built:
 #   linux    lint, the release tarball (pack.sh), the core test suite
 #   macos    the Mac half of the release, driven over ssh (pack-macos.sh)
+#   macos-intel  the Intel Mac's half, the same way on the same runner
+#            (pack-macos.sh --arch x86_64)
 #   windows  the release's Windows half: build-windows.ps1 and both smokes
 #   windows-suite  after windows: the core suite on Windows, held to the
 #            reds tools/ci/windows-known-red.txt lists -- a test not on the
@@ -22,8 +24,9 @@ name: CI
 # runs by hand on the same machine.
 #
 # The repository is public, so a pull request from a fork never runs on our
-# machines: its code would run there. Linux, macOS and Windows show as
-# skipped; a maintainer pushes the branch into this repository to build it.
+# machines: its code would run there. Linux, macOS, macOS Intel and Windows
+# show as skipped; a maintainer pushes the branch into this repository to
+# build it.
 # Proofs runs on every run all the same: Lean needs no machine of ours and no
 # secret, so a fork's proofs are checked on a GitHub-hosted runner.
 on:
@@ -109,6 +112,16 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build, pack and smoke the Mac release
         run: tools/ci/ci-macos.sh
+
+  macos-intel:
+    name: macOS Intel
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, nc-mac-driver]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, pack and smoke the Intel Mac release
+        run: tools/ci/ci-macos-intel.sh
 
   windows:
     name: Windows

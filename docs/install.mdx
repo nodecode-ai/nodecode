@@ -16,7 +16,7 @@ Linux x86_64. glibc 2.34 or newer: Ubuntu 22.04+, Debian 12+, RHEL 9+, Fedora 35
 
 <For os="macos">
 
-Apple Silicon, macOS 15 or newer, with Homebrew `openssl@3` and `zstd`.
+Apple Silicon with macOS 15 or newer, or Intel with macOS 10.15 or newer. Both need Homebrew's `openssl@3` and `zstd`: under `/opt/homebrew` on Apple Silicon, under `/usr/local` on Intel.
 
 </For>
 
@@ -189,11 +189,11 @@ Run `nodecode` to start. Next: [Quickstart](quickstart.mdx).
 
 | Needs | Without it | It prints |
 | --- | --- | --- |
-| Apple Silicon | Stops | `no macOS build for Intel yet` |
-| macOS 15 or newer | Stops | `nodecode needs 15 (Sequoia) or newer` |
-| Homebrew `openssl@3` and `zstd` | Stops | `nodecode needs Homebrew's openssl@3 zstd` |
+| macOS 15 or newer on Apple Silicon | Stops | `nodecode needs 15 (Sequoia) or newer` |
+| macOS 10.15 or newer on Intel | Stops | `nodecode needs 10.15 (Catalina) or newer` |
+| Homebrew `openssl@3` and `zstd`, under `/opt/homebrew` or, on Intel, `/usr/local` | Stops | `nodecode needs Homebrew's openssl@3 zstd` |
 | `curl` or `wget`, and `tar` | Stops | `need curl or wget to download` |
-| A CA bundle at `/opt/homebrew/etc/openssl@3/cert.pem` | Warns | `WARNING: no CA bundle at …` |
+| A CA bundle at `/opt/homebrew/etc/openssl@3/cert.pem`, on Intel `/usr/local/etc/openssl@3/cert.pem` | Warns | `WARNING: no CA bundle at …` |
 | `git` | Warns | `WARNING: git is not installed` |
 
 </For>
@@ -235,6 +235,11 @@ No flag changes a stop. A warning lets the install go on.
 <What>Installing `openssl@3` alone</What>
 <Why>The build also opens Homebrew's `zstd` at every start. Without it, it does not answer at all.</Why>
 <Instead>`brew install openssl@3 zstd`, then run the installer again.</Instead>
+</Mistake>
+<Mistake os="macos">
+<What>Waiting for Homebrew on an Intel Mac with macOS 10.15</What>
+<Why>Homebrew no longer supports 10.15. The build opens `openssl@3` and `zstd` under `/usr/local/opt` all the same.</Why>
+<Instead>Build OpenSSL 3 and zstd into `/usr/local/opt/openssl@3` and `/usr/local/opt/zstd`, the CA bundle at `/usr/local/etc/openssl@3/cert.pem`, then run the installer again.</Instead>
 </Mistake>
 <Mistake os="macos">
 <What>Going on past `WARNING: no CA bundle at …`</What>

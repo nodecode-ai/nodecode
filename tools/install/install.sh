@@ -5,8 +5,8 @@
 #
 #   curl -fsSL https://nodecode.ai/install.sh | sh
 #
-# Fetches the release tarball for this machine — x86_64 Linux, Apple Silicon
-# macOS — checks it against the sha256
+# Fetches the release tarball for this machine - x86_64 Linux, Apple Silicon
+# or Intel macOS - checks it against the sha256
 # the release carries (no sidecar, no install), and lays it out under ~/.local/share/nodecode/<version>/
 # — the executable and src/, which must stay together: SOURCE-ROOT resolves
 # <runtime-directory>/src/, so that directory is the organism's own view of
@@ -96,9 +96,13 @@ case "$os" in
     ;;
   Darwin)
     platform=darwin
+    # Homebrew's own prefix for the CPU, where the image opens openssl@3 and
+    # zstd (src/lib/openssl.lisp), and the oldest macOS the build starts on,
+    # as major.minor: Apple Silicon builds are made for macOS 15, Intel ones
+    # for 10.15.
     case "$arch" in
-      arm64) ;;
-      x86_64) die "no macOS build for Intel yet — this release is Apple Silicon only" ;;
+      arm64) brew_prefix=/opt/homebrew macos_floor=15.0 macos_floor_name='15 (Sequoia)' ;;
+      x86_64) brew_prefix=/usr/local macos_floor=10.15 macos_floor_name='10.15 (Catalina)' ;;
       *) die "no build for $arch" ;;
     esac
     ;;
@@ -131,12 +135,21 @@ fi
 fi
 
 if [ "$platform" = darwin ]; then
-  # The macOS build is made on macOS 15 and the executable carries it as its
-  # floor (LC_BUILD_VERSION minos 15.0): below that the loader refuses it.
+  # The executable carries its floor as LC_BUILD_VERSION minos (15.0 on Apple
+  # Silicon, 10.15 on Intel): below that the loader refuses it. Major and
+  # minor are compared as numbers, so 10.15.7 and 11.0 pass an Intel floor of
+  # 10.15 and 10.14.6 does not.
   macos="$(sw_vers -productVersion 2>/dev/null || true)"
   macos_major="$(printf '%s' "${macos%%.*}" | tr -cd '0-9')"
-  if [ -n "$macos_major" ] && [ "$macos_major" -lt 15 ]; then
-    die "macOS $macos is too old — nodecode needs 15 (Sequoia) or newer"
+  macos_minor=0
+  case "$macos" in *.*) macos_minor="$(printf '%s' "${macos#*.}" | cut -d. -f1 | tr -cd '0-9')" ;; esac
+  [ -n "$macos_minor" ] || macos_minor=0
+  floor_major="${macos_floor%%.*}" floor_minor="${macos_floor#*.}"
+  if [ -n "$macos_major" ]; then
+    if [ "$macos_major" -lt "$floor_major" ] ||
+       { [ "$macos_major" -eq "$floor_major" ] && [ "$macos_minor" -lt "$floor_minor" ]; }; then
+      die "macOS $macos is too old - nodecode needs $macos_floor_name or newer"
+    fi
   fi
 fi
 
@@ -184,21 +197,28 @@ if [ "$platform" = darwin ]; then
   # "ASN1_STRING_data" is undefined'. And `brew install openssl@3' no longer
   # makes /opt/homebrew/opt/openssl at all. So whatever that path holds, or
   # whether it is there, is not asked.
+  #
+  # Both live under Homebrew's prefix for the CPU: /opt/homebrew on Apple
+  # Silicon, /usr/local on Intel. An Intel Mac on a macOS Homebrew no longer
+  # supports (10.15) needs the same files there, built for that prefix.
   formulae=''
-  { [ -e /opt/homebrew/opt/openssl@3/lib/libssl.3.dylib ] &&
-    [ -e /opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib ]; } || formulae="$formulae openssl@3"
-  [ -e /opt/homebrew/opt/zstd/lib/libzstd.1.dylib ] || formulae="$formulae zstd"
-  if [ -n "$formulae" ] && [ -x /opt/homebrew/bin/brew ]; then
+  { [ -e "$brew_prefix/opt/openssl@3/lib/libssl.3.dylib" ] &&
+    [ -e "$brew_prefix/opt/openssl@3/lib/libcrypto.3.dylib" ]; } || formulae="$formulae openssl@3"
+  [ -e "$brew_prefix/opt/zstd/lib/libzstd.1.dylib" ] || formulae="$formulae zstd"
+  old_macos=''
+  [ "$arch" = x86_64 ] && old_macos="
+  On a macOS Homebrew no longer supports, put the same files under $brew_prefix/opt."
+  if [ -n "$formulae" ] && [ -x "$brew_prefix/bin/brew" ]; then
     die "nodecode needs Homebrew's$formulae —
   brew install$formulae
   then run this installer again."
   elif [ -n "$formulae" ]; then
     die "nodecode needs Homebrew (https://brew.sh) and its$formulae —
   /bin/bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\"
-  /opt/homebrew/bin/brew install$formulae
-  then run this installer again."
+  $brew_prefix/bin/brew install$formulae
+  then run this installer again.$old_macos"
   fi
-  [ -e /opt/homebrew/etc/openssl@3/cert.pem ] || say "WARNING: no CA bundle at /opt/homebrew/etc/openssl@3/cert.pem —
+  [ -e "$brew_prefix/etc/openssl@3/cert.pem" ] || say "WARNING: no CA bundle at $brew_prefix/etc/openssl@3/cert.pem -
   brew reinstall ca-certificates, or the provider list on first run will be
   EMPTY with no error on screen."
 fi

@@ -86,9 +86,9 @@ nodecode gateway                 # state, pid, port, uptime, build
 | --- | --- | --- |
 | `glibc X is too old` | glibc is older than 2.34. | Move to Ubuntu 22.04+, Debian 12+, RHEL 9+, Fedora 35+ or Arch. No flag helps. |
 | `no Linux build for ARCH yet` | The machine is not x86_64. | None. No build exists. |
-| `no macOS build for Intel yet` | An Intel Mac. | None. No build exists. |
-| `macOS X is too old` | macOS is older than 15. | Upgrade macOS. |
+| `macOS X is too old` | macOS is older than 15 on Apple Silicon, or 10.15 on Intel. | Upgrade macOS. |
 | `nodecode needs Homebrew's openssl@3` or `zstd` | A Homebrew library is missing. | `brew install openssl@3 zstd`, then run the installer again. |
+| `nodecode needs Homebrew` on an Intel Mac with macOS 10.15 | Homebrew no longer supports 10.15, and the build opens both libraries under `/usr/local/opt`. | Build OpenSSL 3 and zstd into `/usr/local/opt/openssl@3` and `/usr/local/opt/zstd`, then run the installer again. |
 | The macOS executable does not answer at all | Homebrew `openssl@3` or `zstd` is missing. | `brew install openssl@3 zstd`. |
 | `The alien function "ASN1_STRING_data" is undefined` on a Mac | A build through 0.1.12 opened Homebrew's plain `openssl`, which is OpenSSL 4 now, and OpenSSL 4 removed that function. Later builds open `openssl@3` and read certificates through the name OpenSSL 4 kept. | `brew install openssl@3 zstd`, then run the installer again. A `DYLD_LIBRARY_PATH` wrapper is not enough: the processes nodecode starts itself, like `nodecode serve`, still open OpenSSL 4. |
 | `WARNING: not found: libsqlite3.so.0 ...` | A runtime library is missing on Linux. | Install sqlite3 and OpenSSL 3. |
