@@ -252,6 +252,165 @@ registry saved around it and the two counters zeroed."
       (is (null (nle::find-registered-command "declared")))
       (is (null (assoc :declared nle::*help-topics*))))))
 
+(deftest a-cells-status-rows-go-when-it-stops (with-cell-fixture (root))
+  ;; A status row its :start or its stop set is the cell's, and goes out of
+  ;; every shell when the cell stops, or when its start fails halfway,
+  ;; whether or not an ON-STOP clears it. Its ON-STOP clearing a key leaves
+  ;; the row another cell set there since. A thread it started is no cell's,
+  ;; as an eval is not: what that sets stands, for ON-STOP to clear.
+  (with-saved-globals (nle:*tools* nlk::*status-rows*)
+    (write-cell-folder
+     root "nl-rowed"
+     '(("cell" . "(defpackage #:nl-rowed (:use #:cl) (:export #:start-cell #:*fail* #:*go* #:*thread*))
+(in-package #:nl-rowed)
+(defvar *fail* nil)
+(defvar *go* (bt2:make-semaphore))
+(defvar *thread* nil)
+(nodecode.kernel:define-peripheral rowed :not-running t)
+(nodecode.evolved:define-cell rowed
+  (:section (\"nl-rowed\"))
+  (:start (lambda ()
+            (nodecode.evolved:status-row \"rowed: up\" :key \"nl-rowed\")
+            (nodecode.evolved:status-row \"rowed: shared\" :key \"nl-shared\")
+            (setf *thread* (nodecode.kernel:spawn \"nl-rowed thread\"
+                             (bt2:wait-on-semaphore *go*)
+                             (nodecode.evolved:status-row \"rowed: thread\" :key \"nl-rowed thread\")))
+            (nodecode.evolved:on-stop
+             (lambda ()
+               (nodecode.evolved:status-row nil :key \"nl-shared\")
+               (nodecode.evolved:status-row \"rowed: bye\" :key \"nl-rowed bye\")))
+            (when *fail* (error \"nl-rowed refuses halfway\")))))")))
+    (write-cell-folder
+     root "nl-taker"
+     '(("cell" . "(defpackage #:nl-taker (:use #:cl) (:export #:start-cell))
+(in-package #:nl-taker)
+(nodecode.kernel:define-peripheral taker :not-running t)
+(nodecode.evolved:define-cell taker
+  (:section (\"nl-taker\"))
+  (:start (lambda ()
+            (nodecode.evolved:status-row \"taker: shared\" :key \"nl-shared\"))))")))
+    (load-cell-fixture root)
+    (flet ((var (name) (symbol-value (uiop:find-symbol* name '#:nl-rowed)))
+           (keys () (mapcar #'first (nlk:status-rows)))
+           (text (key) (second (assoc key (nlk:status-rows) :test #'string=))))
+      (flet ((release-thread ()
+               ;; The handshake: the thread sets its row only once let go.
+               (bt2:signal-semaphore (var '#:*go*))
+               (bt2:join-thread (var '#:*thread*))))
+        (nle:status-row "mine" :key "nl-eval")
+        (nle::start-cells)
+        (is (nlk:cell-started-p (nlk:find-cell "nl-rowed")))
+        (is (equal '("nl-eval" "nl-rowed" "nl-shared") (keys)) "each start set its rows")
+        (is (equal "taker: shared" (text "nl-shared")) "the later start set the shared key")
+        (nle::stop-cells '("nl-rowed"))
+        ;; Stopping it took out the rows its start and its stop set, none
+        ;; cleared by ON-STOP; its ON-STOP's clear left the row the other cell
+        ;; set there since.
+        (is (equal '("nl-eval" "nl-shared") (keys)))
+        (is (equal "taker: shared" (text "nl-shared")))
+        (release-thread)
+        ;; A thread it started is no cell's: its row stands after the stop.
+        (is (equal "rowed: thread" (text "nl-rowed thread")))
+        (nle:status-row nil :key "nl-rowed thread")
+        (setf (symbol-value (uiop:find-symbol* '#:*fail* '#:nl-rowed)) t)
+        (nle::start-cells '("nl-rowed"))
+        (is (null (nlk:cell-started-p (nlk:find-cell "nl-rowed"))) "the start failed halfway")
+        (is (equal '("nl-eval") (keys)) "and took every row it set with it")
+        (release-thread)
+        (nle:status-row nil :key "nl-rowed thread")
+        (nle::stop-cells)
+        (nle:status-row nil :key "nl-eval")
+        (is (null (keys)) "a row no cell set still goes as it always did")))))
+
+(deftest a-cells-stop-clears-only-its-own-row-however-it-ran (with-cell-fixture (root))
+  ;; A stop always runs under a token of the cell's: one that a throw cut
+  ;; short has ended the cell, so stopping again runs nothing, and a cell
+  ;; started before tokens existed gets one for its stop. Either way its
+  ;; ON-STOP's clear leaves the row another cell set there since.
+  (with-saved-globals (nle:*tools* nlk::*status-rows*)
+    (write-cell-folder
+     root "nl-quitter"
+     '(("cell" . "(defpackage #:nl-quitter (:use #:cl) (:export #:start-cell #:*throw*))
+(in-package #:nl-quitter)
+(defvar *throw* nil)
+(nodecode.kernel:define-peripheral quitter :not-running t)
+(nodecode.evolved:define-cell quitter
+  (:section (\"nl-quitter\"))
+  (:start (lambda ()
+            (nodecode.evolved:status-row \"quitter: shared\" :key \"nl-shared\")
+            (nodecode.evolved:on-stop
+             (lambda ()
+               (nodecode.evolved:status-row nil :key \"nl-shared\")
+               (when *throw* (throw :nl-quitter-out :thrown)))))))")))
+    (write-cell-folder
+     root "nl-holder"
+     '(("cell" . "(defpackage #:nl-holder (:use #:cl) (:export #:start-cell))
+(in-package #:nl-holder)
+(nodecode.kernel:define-peripheral holder :not-running t)
+(nodecode.evolved:define-cell holder
+  (:section (\"nl-holder\"))
+  (:start (lambda () nil)))")))
+    (load-cell-fixture root)
+    (flet ((text (key) (second (assoc key (nlk:status-rows) :test #'string=)))
+           (take-shared ()
+             ;; nl-holder sets the shared key after nl-quitter.
+             (let ((nlk:*cell-at-work* (nlk:cell-at-work "nl-holder")))
+               (nle:status-row "holder: shared" :key "nl-shared")))
+           (quitter () (nlk:find-cell "nl-quitter")))
+      ;; A stop a throw cut short, then a second stop.
+      (setf (symbol-value (uiop:find-symbol* '#:*throw* '#:nl-quitter)) t)
+      (nle::start-cells)
+      (take-shared)
+      (is (eq :thrown (catch :nl-quitter-out (nle::stop-cells '("nl-quitter")))))
+      (is (null (nlk:cell-started-p (quitter))) "the throw still ended the cell")
+      (setf (symbol-value (uiop:find-symbol* '#:*throw* '#:nl-quitter)) nil)
+      (nle::stop-cells '("nl-quitter"))
+      (is (equal "holder: shared" (text "nl-shared")) "stopping again cleared another cell's row")
+      (nle::stop-cells)
+      (nle:status-row nil :key "nl-shared")
+      ;; A cell started before tokens: no token, its row no owner's.
+      (nle::start-cells '("nl-quitter"))
+      (bt2:with-lock-held (nlk::*notices-lock*)
+        (remhash "nl-quitter" nlk::*cells-at-work*)
+        (setf nlk::*status-rows*
+              (mapcar (lambda (row) (list (first row) (second row) (alexandria:remove-from-plist (third row) :cell)))
+                      nlk::*status-rows*)))
+      (nle::start-cells '("nl-holder"))
+      (take-shared)
+      (nle::stop-cells '("nl-quitter"))
+      (is (equal "holder: shared" (text "nl-shared")) "a pre-token stop cleared another cell's row")
+      (nle::stop-cells)
+      (nle:status-row nil :key "nl-shared")
+      (is (null (nlk:status-rows))))))
+
+(deftest a-cells-stop-runs-once-when-its-rows-going-is-cut-short (with-cell-fixture (root))
+  ;; Taking a stopped cell's rows out of the shells is a broadcast, and a
+  ;; :FRAME hook may leave it by a throw. The cell is stopped before that,
+  ;; so a second stop calls its stop thunk no second time.
+  (with-saved-globals (nle:*tools* nlk::*status-rows*)
+    (write-cell-folder
+     root "nl-counted"
+     '(("cell" . "(defpackage #:nl-counted (:use #:cl) (:export #:start-cell #:*stops*))
+(in-package #:nl-counted)
+(defvar *stops* 0)
+(defun start-cell (config)
+  (declare (ignore config))
+  (nodecode.evolved:status-row \"counted: on\" :key \"nl-counted\")
+  (lambda () (incf *stops*)))")))
+    (load-cell-fixture root)
+    (let ((stops (uiop:find-symbol* '#:*stops* '#:nl-counted)))
+      (nle::start-cells '("nl-counted"))
+      (is (equal "counted: on" (second (assoc "nl-counted" (nlk:status-rows) :test #'string=))))
+      (is (eq :cut (catch :nl-counted-cut
+                     (with-stubbed-fdefinition (nle::broadcast-organism (&rest args)
+                                                (declare (ignore args))
+                                                (throw :nl-counted-cut :cut))
+                       (nle::stop-cells '("nl-counted"))))))
+      (is (null (nlk:cell-started-p (nlk:find-cell "nl-counted"))) "the cut broadcast left the cell started")
+      (nle::stop-cells '("nl-counted"))
+      (is (= 1 (symbol-value stops)) "a second stop ran the stop thunk again")
+      (is (null (assoc "nl-counted" (nlk:status-rows) :test #'string=)) "its row outlived it"))))
+
 (deftest a-shell-lays-a-cells-words-for-its-calls-and-starts-nothing (with-cell-fixture (root))
   ;; Given a folder whose cell words its own calls with a hook on
   ;; TOOL-ARGUMENTS-ACTIVITY (an acp call is the command its agent ran), loaded
