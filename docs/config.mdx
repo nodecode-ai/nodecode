@@ -139,6 +139,25 @@ See [Gateway](gateway.mdx) and [Sessions and undo](sessions.mdx).
 
 See [Updates](updates.mdx).
 
+{/* source: src/engine/context.lisp */}
+## context
+
+A tool result stays in every later request of its turn. Nodecode drops whole turns only once the context reaches 85% of the model's window, which on a 1M-token window is 850,000 tokens. The soft ceiling acts sooner and drops nothing. Past `soft_ceiling_tokens`, each long tool result of the turn's older rounds is cut to its first 300 characters and a line that reads it back whole, `(getf (recall-entry SEQ) :text)`. The oldest go first, until the context is down to `soft_floor_ratio` of the ceiling.
+
+| Key | Type | Default |
+| --- | --- | --- |
+| `context.soft_ceiling_tokens` | Integer, 0 or more. `0` turns it off. | 160000 |
+| `context.soft_floor_ratio` | Number above 0.1 and below 0.9 | 0.6: down toward 96,000 tokens at the default ceiling |
+
+| Rule | Detail |
+| --- | --- |
+| Kept whole | The turn's newest 8 rounds, its first message and every earlier turn. No round and no turn leaves. |
+| Reasoning | The rounds before a thinning stop replaying their reasoning. |
+| Prompt cache | A thinning rewrites the provider's cache from its first thinned round on. It happens only when it gives back at least the gap between the ceiling and the floor, 64,000 tokens at the defaults, so the cache is rewritten at most once per that much growth. |
+| Small windows | Where 85% of the window is at or under the ceiling, as on a 128k model, only the 85% line acts. |
+| Unknown window | A model with no known window has no 85% line, and nothing is thinned. |
+| Read | At each model call. A value of the wrong type or out of range is refused, and the defaults apply. |
+
 {/* source: src/engine/turn.lisp */}
 ## request_bodies
 
