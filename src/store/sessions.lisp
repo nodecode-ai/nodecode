@@ -20,8 +20,12 @@
 ;;;; verified across rows: a row's payload and contract hashes are its own
 ;;;; (VERIFY-ROW-HASHES), and no row carries another's, so taking a session's
 ;;;; rows out leaves every other row as readable as it was. The pages they held
-;;;; go on SQLite's free list and later writes fill them; the file does not
-;;;; shrink, since the store runs no auto_vacuum and no VACUUM.
+;;;; go on SQLite's free list and later writes fill them. A store made since
+;;;; the schema asked for it keeps an incremental auto_vacuum, and after a
+;;;; delete RECLAIM-STORE-PAGES hands a bounded run of the free list back to
+;;;; the file system; an older store's file does not shrink (SQLite turns
+;;;; auto_vacuum on only in an empty file or through a VACUUM, which a live
+;;;; multi-GB store does not get), its free pages refilled by later writes.
 ;;;;
 ;;;; The file is JSON lines: a header naming its sessions, then their rows as
 ;;;; each table holds them -- a log row as its portable envelope
@@ -69,7 +73,8 @@
   '(("session_state_events" "id" "session_id" "ws" "key" "value_json" "log_seq" "occurred_at")
     ("session_state" "session_id" "ws" "key" "ver" "value_json" "updated_log_seq" "updated_at"))
   "The KV's tables and the columns a file carries of each: the fold's VER is
-the id of the event that wrote it, LOG_SEQ and UPDATED_LOG_SEQ positions.")
+the id of the event that wrote it (or a count of its own, for a key written
+without history), LOG_SEQ and UPDATED_LOG_SEQ positions.")
 
 (defparameter +exported-event-columns+
   (cons "log_position" (mapcar #'first +event-envelope-columns+))
@@ -133,22 +138,65 @@ answer the same."
                  :events (events :where (sql-in "session_id" ids) :as :count))))
     (if dry-run
         (with-store-handle (handle) (plan handle))
-        (with-store-transaction (handle)
-          (let* ((plan (plan handle))
-                 (ids (getf plan :sessions))
-                 (store *store*))
-            (dolist (table +session-tables+)
-              (apply #'sqlite:execute-non-query handle
-                     (format nil "delete from ~a where session_id in ~a" table (in-list ids))
-                     ids))
-            (forget-request-bodies handle ids)
-            ;; What this process committed stays in memory per session
-            ;; (COMMITTED-EVENTS-AFTER): a ring left standing would hand a
-            ;; consumer these facts again after an import of the same id.
-            (after-commit (lambda ()
-                            (sb-ext:with-locked-hash-table (store.committed)
-                              (dolist (id ids) (remhash id store.committed)))))
-            plan)))))
+        ;; The pages the rows held, handed back once the delete committed.
+        (multiple-value-prog1
+            (with-store-transaction (handle)
+              (let* ((plan (plan handle))
+                     (ids (getf plan :sessions))
+                     (store *store*))
+                (dolist (table +session-tables+)
+                  (apply #'sqlite:execute-non-query handle
+                         (format nil "delete from ~a where session_id in ~a" table (in-list ids))
+                         ids))
+                (forget-request-bodies handle ids)
+                ;; What this process committed stays in memory per session
+                ;; (COMMITTED-EVENTS-AFTER): a ring left standing would hand a
+                ;; consumer these facts again after an import of the same id.
+                (after-commit (lambda ()
+                                (sb-ext:with-locked-hash-table (store.committed)
+                                  (dolist (id ids) (remhash id store.committed)))))
+                plan))
+          (reclaim-store-pages)))))
+
+;;; --- the file's free pages --------------------------------------------------
+;;; What a delete or a prune frees goes on the free list. In a store with an
+;;; incremental auto_vacuum a bounded run of it goes back to the file system
+;;; after each, and the write-ahead log is checkpointed PASSIVE: as far as no
+;;; reader or writer has to wait for. Both run outside any transaction (a
+;;; checkpoint cannot run inside one), on the store's own connection, under
+;;; its lock for a few milliseconds at most; what one call leaves, the next
+;;; takes on.
+
+(defparameter +reclaim-pages-per-call+ 2048
+  "The most free pages one RECLAIM-STORE-PAGES hands back: 8 MiB at the
+default 4 KiB page.")
+
+(defun reclaim-store-pages (&key (pages +reclaim-pages-per-call+))
+  "Hand up to PAGES of the store's free pages back to the file system, when it
+keeps an incremental auto_vacuum, then checkpoint its write-ahead log
+PASSIVE."
+  ;; => (values FREED CHECKPOINTED): the pages the file gave back and the log
+  ;; frames the checkpoint copied, both 0 when there was nothing to do; NIL
+  ;; with no store open, or inside a transaction, where neither can run. Never
+  ;; signals: housekeeping must not fail the delete it follows.
+  (check-type pages (integer 1))
+  (when (and (store-open-p) (eq *after-commit* :none))
+    (with-handlers ((error () nil))
+      ;; The writer's connection even inside WITH-STORE-READER: the reader
+      ;; is query_only.
+      (let ((*store-reader* nil))
+        (with-store-handle (handle)
+          (let* ((free (and (eql 2 (sqlite:execute-single handle "pragma auto_vacuum"))
+                            (sqlite:execute-single handle "pragma freelist_count")))
+                 (freed (if (and (integerp free) (plusp free))
+                            (progn
+                              ;; Stepped to the end: the pragma frees a page a step.
+                              (sqlite:execute-to-list
+                               handle (format nil "pragma incremental_vacuum(~d)" pages))
+                              (- free (sqlite:execute-single handle "pragma freelist_count")))
+                            0))
+                 (checkpoint (first (sqlite:execute-to-list handle "pragma wal_checkpoint(passive)"))))
+            (values freed (max 0 (or (third checkpoint) 0)))))))))
 
 ;;; --- prune ----------------------------------------------------------------------
 ;;; A prune is a delete of many, picked by what the directory knows of each
@@ -374,21 +422,26 @@ run together -- in one transaction."
           (refuse-session-file "~a has no created fact" id)))
       (with-store-transaction (handle)
         (let ((landed (make-array 256 :adjustable t :fill-pointer 0))
-              (versions (make-hash-table)))
+              ;; (SESSION WS KEY ID) of each KV event -> the id it landed under.
+              (versions (make-hash-table :test #'equal)))
           ;; A position lands where the newest row at or below it landed:
           ;; the rows land in the order they had, so every row a watermark
           ;; covered stays under it and every row above stays above.
           (flet ((here (old)
                    (if (and (integerp old) (plusp old))
                        (or (cdr (find old landed :key #'car :test #'>= :from-end t)) 0)
-                       old)))
+                       old))
+                 (event-key (row id)
+                   (list (gethash "session_id" row) (gethash "ws" row) (gethash "key" row) id)))
             (dolist (row log)
               (vector-push-extend (cons (gethash "log_position" row)
                                         (adopt-event (carried-envelope row #'here incoming)
                                                      :within handle))
                                   landed))
             ;; The KV's events first, in the order of their ids, so the
-            ;; fold's VER finds the id each landed under.
+            ;; fold's VER finds the id its key's event landed under. A VER
+            ;; that names none of its key's events counts writes kept without
+            ;; history (state.lisp) and lands as it was.
             (loop for (table . columns) in +session-state-columns+
                   for inserted = (remove "id" columns :test #'string=)
                   do (dolist (row (sort (loop for (name session) being the hash-keys of state
@@ -406,11 +459,13 @@ run together -- in one transaction."
                                                            :test #'string=)
                                                    (here value))
                                                   ((string= column "ver")
-                                                   (or (gethash value versions)
-                                                       (refuse-session-file "a state row names no state event")))
+                                                   (or (gethash (event-key row value) versions)
+                                                       (if (integerp value)
+                                                           value
+                                                           (refuse-session-file "a state row has no version"))))
                                                   ((eq value :null) nil)
                                                   (t value))))
                        (when (gethash "id" row)
-                         (setf (gethash (gethash "id" row) versions)
+                         (setf (gethash (event-key row (gethash "id" row)) versions)
                                (sqlite:last-insert-rowid handle)))))
             (list :sessions incoming :kept kept :events (length landed))))))))

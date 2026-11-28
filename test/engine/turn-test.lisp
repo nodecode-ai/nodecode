@@ -8037,7 +8037,9 @@ three
 
 (deftest a-write-between-two-calls-rides-neither-result (with-temp-store ())
   ;; A write between two calls of one turn belongs to neither: a reading
-  ;; call ships no diff, and a writing call ships its own write alone.
+  ;; call ships no diff and records no capture (its bracket opened on the
+  ;; peer's write and closed on the same tree), and a writing call ships its
+  ;; own write alone.
   (let ((workspace (temp-directory "wsforeign")))
     (with-workspace-captures (t)
       (nlk:with-cleanup ((ignore-errors (uiop:delete-directory-tree workspace :validate t)))
@@ -8080,12 +8082,9 @@ three
                    (is (equal '("notes.txt") (diff-paths "call-1")))
                    (is (null (diff-paths "call-2")))
                    (is (equal '("mine.txt") (diff-paths "call-3")))
-                   (let ((capture (find "call-2" (nlk:session-workspace-captures "wsforeign")
-                                        :key (lambda (entry) (getf entry :tool-call-id))
-                                        :test #'equal)))
-                     (is (and capture
-                              (equal (getf capture :pre-tree-sha)
-                                     (getf capture :tree-sha))))))
+                   (is (equal '("call-1" "call-3")
+                              (mapcar (lambda (entry) (getf entry :tool-call-id))
+                                      (nlk:session-workspace-captures "wsforeign")))))
                   (t (is (every #'null (mapcar #'diff-paths
                                                '("call-1" "call-2" "call-3"))))))))))))
 
@@ -9702,8 +9701,9 @@ as its PUTHASH does when it finds the table mid-write."
 (deftest a-tool-round-walks-its-bracket-and-its-checkpoint-anchors-that-tree (with-temp-store ())
   ;; Three walks per tool call: a baseline, the reply's recapture, and a
   ;; deferred checkpoint reading the same unchanged tree a third time. The
-  ;; checkpoint anchors the reply's tree: its fact carries that sha and no
-  ;; walk of its own. The baseline stays a walk at dispatch; otherwise a
+  ;; checkpoint anchors the reply's tree with no walk of its own, and the
+  ;; call changed nothing, so no fact repeats the tree it opened on. The
+  ;; baseline stays a walk at dispatch; otherwise a
   ;; bracket opened on an earlier tree would charge a peer's writes during
   ;; the provider round to the call. The turn-start capture stays deferred,
   ;; overlapping the first request.
@@ -9738,11 +9738,10 @@ as its PUTHASH does when it finds the table mid-write."
                    (result (find "c1" captures
                                  :key (lambda (capture) (getf capture :tool-call-id))
                                  :test #'equal)))
-              (is (= 3 (length captures)) "start, tool round and end captures recorded")
-              (is (and start result))
-              (when (and start result)
-                (is (equal (getf start :tree-sha) (getf result :pre-tree-sha)))
-                (is (equal (getf result :pre-tree-sha) (getf result :tree-sha)))
+              (is (= 2 (length captures)) "start and end captures recorded")
+              (is start)
+              (is (null result) "and none for a tool round that changed nothing")
+              (when start
                 (is (null (gethash (getf start :turn-id) nlk::*deferred-turn-facts*)))))
             (let* ((kinds (mapcar #'nlk:event-kind (session-events "onewalk" :created nil)))
                    (captures (loop for kind in kinds for i from 0
@@ -9750,9 +9749,10 @@ as its PUTHASH does when it finds the table mid-write."
                    (assistants (loop for kind in kinds for i from 0
                                      when (equal kind "turn.assistant_message_completed") collect i))
                    (result (position "turn.tool_result" kinds :test #'equal)))
-              (when (and (= 3 (length captures)) (= 2 (length assistants)) result)
+              (is (and (= 2 (length captures)) (= 2 (length assistants)) result))
+              (when (and (= 2 (length captures)) (= 2 (length assistants)) result)
                 (is (< (first captures) (first assistants)))
-                (is (< result (second captures) (second assistants))))))))))
+                (is (< result (second assistants) (second captures))))))))))
 
 ;;; --- the request fact's prefix diagnosis -----------------------------------
 ;;; A round whose cached input fell short of the previous prompt is either a

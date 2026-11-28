@@ -30,6 +30,9 @@
 ;;;;   - capture NEVER fails a turn: git missing or broken degrades to a
 ;;;;     durable SESSION.WORKSPACE_CAPTURED fact with a nil tree sha and an
 ;;;;     unavailable-reason
+;;;;   - a boundary writes no fact it would only repeat: a tool call that
+;;;;     changed nothing (unless it went on in the background), a
+;;;;     workspace-too-large its session already recorded over that folder
 ;;;;   - all subprocess work runs OUTSIDE *STORE-LOCK*; durable facts commit
 ;;;;     in their own short transactions afterwards
 ;;;;
@@ -1175,6 +1178,52 @@ guarded by the parallel EXPECTED sha list."
                                :occurred-at occurred-at)
           checkpoint-id))
 
+;;; --- the facts a boundary does not repeat --------------------------------
+;;; Most capture facts in a busy log said nothing new. A tool call that wrote
+;;; nothing closes its bracket on the tree it opened on, and its fact would
+;;; name that tree twice: the boundary records none, and a rewind past the
+;;; call restores the same tree from the capture before it. A call that went
+;;; on in the background is the exception: its completion closes its window
+;;; from this capture's trees (CLOSE-DETACHED-WORKSPACE-WINDOW), so its fact
+;;; is kept whatever its yield wrote. And a workspace no walk may stage --
+;;; the home folder, a system folder, a tree past the walk bound -- stays one
+;;; from boundary to boundary: its fact is written once per session, folder
+;;; and store. A move to another folder, a store opened again, or a capture
+;;; that lands writes it again the next time it holds.
+
+(defvar *too-large-recorded* (make-hash-table :test #'equal :synchronized t)
+  "SESSION-ID -> (STORE . CWD): the store and folder over which SESSION-ID last
+recorded a workspace-too-large fact.")
+
+(defun too-large-recorded-p (session-id workspace)
+  "True when SESSION-ID recorded its workspace-too-large fact over WORKSPACE in
+the open store."
+  (let ((entry (gethash session-id *too-large-recorded*)))
+    (and entry (eq (car entry) *store*) (equal (cdr entry) workspace))))
+
+(defun note-capture-outcome (session-id workspace tree-sha unavailable)
+  "Remember what a boundary of SESSION-ID over WORKSPACE recorded: a
+workspace-too-large fact, or a tree, which forgets it."
+  (cond ((eq unavailable :workspace-too-large)
+         (setf (gethash session-id *too-large-recorded*) (cons *store* workspace)))
+        (tree-sha (remhash session-id *too-large-recorded*))))
+
+(defun background-result-p (session-id position)
+  "True when the tool result at log POSITION of SESSION-ID left its call
+running in the background: it carries the call's background_shell."
+  (and (integerp position)
+       (plusp (events :session-id session-id :kind +kind-tool-result+
+                      :where (list "log_position = ? and json_type(payload, '$.metadata.background_shell') = 'object'"
+                                   position)
+                      :as :count))))
+
+(defun unchanged-tool-capture-p (session-id boundary-kind pre-tree-sha tree-sha anchor-position)
+  "True when a tool_result boundary's fact would say nothing: the call closed
+on the tree it opened on, and did not go on in the background."
+  (and (equal boundary-kind "tool_result")
+       (stringp pre-tree-sha) (stringp tree-sha) (string= pre-tree-sha tree-sha)
+       (not (background-result-p session-id anchor-position))))
+
 (defun note-anchoring-capture (store)
   "Count one anchoring capture toward the repack cadence: a repack every 64,
 off the provider path; a held repack lock skips this one."
@@ -1218,6 +1267,9 @@ off the provider path; a held repack lock skips this one."
   ;; => plist (:checkpoint-id ... :tree-sha sha-or-nil :unavailable kw-or-nil),
   ;; :DEFERRED when the walk was handed off, or NIL when even the fact could not
   ;; be recorded. NIL immediately when *WORKSPACE-CAPTURE-ENABLED* is bound off.
+  ;; A fact the boundary would only repeat -- a tool call that changed
+  ;; nothing, a workspace-too-large the session already recorded over its
+  ;; folder -- is not written, and the plist says so with :CHECKPOINT-ID NIL.
   (when *workspace-capture-enabled*
     (with-handlers ((error (condition)
                       (warn "workspace capture skipped: ~a" condition)
@@ -1237,23 +1289,31 @@ off the provider path; a held repack lock skips this one."
                                             (store (values store nil))
                                             (t (ensure-snapshot-store workspace session-id)))))
             (flet ((record (store tree-sha unavailable)
-                     (let ((checkpoint-id
-                             (nth-value 1 (record-workspace-capture
-                                           session-id
-                                           :turn-id turn.turn-id
-                                           :command-id turn.command-id
-                                           :causation-id turn.started-event-id
-                                           :boundary-kind boundary-kind
-                                           :tool-call-id tool-call-id
-                                           :tree-sha tree-sha
-                                           :pre-tree-sha pre-tree-sha
-                                           :unavailable-reason unavailable
-                                           :anchor-position anchor-position
-                                           :occurred-at (and defer captured-at)))))
-                       (when (and store tree-sha)
-                         (note-anchoring-capture store))
-                       (list :checkpoint-id checkpoint-id :tree-sha tree-sha
-                             :unavailable unavailable))))
+                     ;; A fact that would repeat one before it is not
+                     ;; written (the facts a boundary does not repeat).
+                     (if (or (unchanged-tool-capture-p session-id boundary-kind pre-tree-sha
+                                                       tree-sha anchor-position)
+                             (and (eq unavailable :workspace-too-large)
+                                  (too-large-recorded-p session-id workspace)))
+                         (list :checkpoint-id nil :tree-sha tree-sha :unavailable unavailable)
+                         (let ((checkpoint-id
+                                 (nth-value 1 (record-workspace-capture
+                                               session-id
+                                               :turn-id turn.turn-id
+                                               :command-id turn.command-id
+                                               :causation-id turn.started-event-id
+                                               :boundary-kind boundary-kind
+                                               :tool-call-id tool-call-id
+                                               :tree-sha tree-sha
+                                               :pre-tree-sha pre-tree-sha
+                                               :unavailable-reason unavailable
+                                               :anchor-position anchor-position
+                                               :occurred-at (and defer captured-at)))))
+                           (note-capture-outcome session-id workspace tree-sha unavailable)
+                           (when (and store tree-sha)
+                             (note-anchoring-capture store))
+                           (list :checkpoint-id checkpoint-id :tree-sha tree-sha
+                                 :unavailable unavailable)))))
               (cond
                 (defer
                  (let ((walk (spawn "workspace-capture"
