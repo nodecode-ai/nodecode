@@ -1563,7 +1563,6 @@ dex:post's, unused."
   (with-session-store ("bg-silent")
     (let ((posts 0) (nle::*retry-base-delay* 0))
       (with-stubbed-fdefinition (dex:post (url &rest args)
-                                 (declare (ignore url))
                                  ;; Silent every time it is asked after the handoff.
                                  (values (silent-handoff-post (min 2 (incf posts)) args) 200))
         (nlk:with-cleanup ((dolist (entry (nle::list-evals))
@@ -1585,7 +1584,6 @@ dex:post's, unused."
   (with-session-store ("bg-silent-read")
     (let ((posts 0) (third-body nil) (nle::*retry-base-delay* 0))
       (with-stubbed-fdefinition (dex:post (url &rest args)
-                                 (declare (ignore url))
                                  (when (= 3 (incf posts))
                                    (let ((content (getf args :content)))
                                      (setf third-body
@@ -2747,7 +2745,6 @@ lane function, so nothing dials."
            (nle::failover-candidate-config (provider model)
              (stub-effective-provider-config provider model))
            (nle::call-provider-streaming (context &key on-part)
-             (declare (ignorable on-part))
              (incf calls)
              (if (equal "alt-model" (nle::effective-provider-config-model context.provider-config))
                  (wire-message "assistant" :content "answered on the candidate")
@@ -2833,7 +2830,6 @@ lane function, so nothing dials."
          (nle::failover-candidate-config (provider model)
            (stub-effective-provider-config provider model))
          (nle::call-provider-streaming (context &key on-part)
-           (declare (ignorable on-part))
            (incf calls)
            (if (equal "alt-model" (nle::effective-provider-config-model context.provider-config))
                (wire-message "assistant" :content "answered on the candidate")
@@ -2849,7 +2845,6 @@ lane function, so nothing dials."
          (nle::failover-candidate-config (provider model)
            (stub-effective-provider-config provider model))
          (nle::call-provider-streaming (context &key on-part)
-           (declare (ignorable on-part))
            (incf calls)
            (if (equal "alt-model" (nle::effective-provider-config-model context.provider-config))
                (wire-message "assistant" :content "OK")
@@ -2926,7 +2921,6 @@ refusal; NIL, an answer; past the list, an answer)."
              (nle::failover-candidate-config (provider model)
                (stub-effective-provider-config provider model))
              (nle::call-provider-streaming (context &key on-part)
-               (declare (ignore on-part))
                (push (and nle::*attempt-watch* (nle::attempt-watch-next nle::*attempt-watch*)) watched)
                (if (equal "alt-model" (nle::effective-provider-config-model context.provider-config))
                    (wire-message "assistant" :content "answered on the candidate")
@@ -2956,7 +2950,6 @@ refusal; NIL, an answer; past the list, an answer)."
         (with-stubbed-fdefinitions
             ((nle::failover-chain () '())
              (nle::call-provider-streaming (context &key on-part)
-               (declare (ignore context on-part))
                (setf seen nle::*attempt-watch*)
                (wire-message "assistant" :content "ok")))
           (nle::call-provider (user-context)))
@@ -2985,7 +2978,6 @@ refusal; NIL, an answer; past the list, an answer)."
              (nle::failover-candidate-config (provider model)
                (stub-effective-provider-config provider model))
              (nle::call-provider-streaming (context &key on-part)
-               (declare (ignore context on-part))
                (error 'nle::provider-error
                       :status 503 :scope :request
                       :detail "{\"error\":{\"message\":\"every lane is down\"}}")))
@@ -3029,7 +3021,6 @@ refusal; NIL, an answer; past the list, an answer)."
              (nle::failover-candidate-config (provider model)
                (stub-effective-provider-config provider model))
              (nle::call-provider-streaming (context &key on-part)
-               (declare (ignore on-part))
                (let ((model (nle::effective-provider-config-model context.provider-config)))
                  (cond ((equal model "ma")
                         (error 'nle::provider-error :status 400 :scope :request
@@ -3067,7 +3058,6 @@ refusal; NIL, an answer; past the list, an answer)."
              (nle::failover-candidate-config (provider model)
                (stub-effective-provider-config provider model))
              (nle::call-provider-streaming (context &key on-part)
-               (declare (ignore on-part))
                (let ((model (nle::effective-provider-config-model context.provider-config)))
                  (cond ((equal model answer-on)
                         (wire-message "assistant" :content "answered on the second candidate"))
@@ -3118,7 +3108,6 @@ refusal; NIL, an answer; past the list, an answer)."
            (nle::failover-candidate-config (provider model)
              (stub-effective-provider-config provider model))
            (nle::call-provider-streaming (context &key on-part)
-             (declare (ignorable on-part))
              (let ((model (nle::effective-provider-config-model context.provider-config)))
                (push model asked)
                (if (equal "alt-model" model)
@@ -3230,7 +3219,6 @@ refusal; NIL, an answer; past the list, an answer)."
                         :detail "provider broken names no sdk")
                  (stub-effective-provider-config provider model)))
            (nle::call-provider-streaming (context &key on-part)
-             (declare (ignore on-part))
              (if (equal "alt-model" (nle::effective-provider-config-model context.provider-config))
                  (wire-message "assistant" :content "the second candidate")
                  (error 'nle::provider-error
@@ -3250,7 +3238,6 @@ refusal; NIL, an answer; past the list, an answer)."
       (with-stubbed-fdefinitions
           ((nle::failover-chain () nil)
            (nle::call-provider-streaming (context &key on-part)
-             (declare (ignore context on-part))
              (error 'nle::provider-error
                     :status 503 :scope :request :detail "down")))
         (handler-case
@@ -3917,7 +3904,6 @@ ATTACH-VISIBLE-IMAGES puts in front of the round."
         (calls 0))
     (with-stubbed-fdefinitions
         ((nle::call-provider-streaming (context &key on-part)
-           (declare (ignore context on-part))
            (incf calls)
            (wire-message "assistant" :content "never reached")))
       (signals-error nle::provider-no-output-room (nle::call-provider context)))
@@ -3930,7 +3916,8 @@ ATTACH-VISIBLE-IMAGES puts in front of the round."
   ;; set it at 168x: every later request, at its own chars/4 a tenth of the
   ;; window, scaled past it and was refused before it was sent, so nothing
   ;; could ever measure the ratio again and the lane failed every turn, in
-  ;; every session, until the image restarted.
+  ;; every session, until the image restarted. An observation is clamped at
+  ;; four now, and four times a request a quarter of the window still fills it.
   (let ((nle::*context-estimate-calibration* (make-hash-table :test #'equal))
         (context (nle::context-with
                   (user-context (make-string 40000 :initial-element #\x))
@@ -3938,19 +3925,49 @@ ATTACH-VISIBLE-IMAGES puts in front of the round."
                                     :provider "p" :model "m" :api-key "k"
                                     :lane "openai-completions"
                                     :endpoint "http://stub.invalid"
-                                    :context-tokens 200000
+                                    :context-tokens 44000
                                     :context-tokens-operator-p t
                                     :output-limit 16000)))
         (calls 0))
     (nle::observe-context-estimate "p" "m" 1000 168000)
+    (is (= 4.0d0 (nle::context-estimate-ratio "p" "m")) "the 168x round stands at the bound")
     (with-stubbed-fdefinitions
         ((nle::call-provider-streaming (context &key on-part)
-           (declare (ignore context on-part))
            (incf calls)
            (wire-message "assistant" :content "answered")))
       (is (equal "answered" (gethash "content" (nle::call-provider context)))))
     (is (= 1 calls) "the round is sent, so the server's answer can measure the ratio again")
     (is (= 1.0d0 (nle::context-estimate-ratio "p" "m")) "the ratio that refused it is forgotten")))
+
+(deftest a-cache-write-round-measures-its-whole-prompt (with-temp-store ())
+  ;; An Anthropic round that writes the cache reports input 2, read 2012 and
+  ;; written 150000, the three disjoint. Input and read alone measured the
+  ;; 150k prompt at 2k, a ratio of 0.015 every later request of the model was
+  ;; scaled by, and the floor it proved was Anthropic's cache-exclusive total.
+  (let* ((nle::*context-estimate-calibration* (make-hash-table :test #'equal))
+         (context (nle::context-with
+                   (user-context (make-string 516000 :initial-element #\x))
+                   :provider-config (nle::make-effective-provider-config
+                                     :provider "cw-p" :model "cw-m" :api-key "k"
+                                     :lane "openai-completions"
+                                     :endpoint "http://stub.invalid"
+                                     :context-tokens 1000000
+                                     :output-limit 16000)))
+         (estimated (nle::compiled-context-estimated-tokens context)))
+    (with-streaming-provider-stub
+        (request-context on-part
+         (values (wire-message "assistant" :content "written")
+                 (nle::make-provider-usage :input-tokens 2 :cached-input-tokens 2012
+                                           :cache-write-tokens 150000 :output-tokens 300
+                                           :total-tokens 302)
+                 "stop"))
+      (is (equal "written" (gethash "content" (nle::call-provider context)))))
+    (is (< 125000 estimated 135000) estimated)
+    ;; the measured prompt is input, read and written: about 1.17, not 0.015
+    (is (= (/ 152014d0 estimated) (nle::context-estimate-ratio "cw-p" "cw-m")))
+    (is (< 1.12d0 (nle::context-estimate-ratio "cw-p" "cw-m") 1.22d0))
+    ;; the floor is the whole prompt and the answer, not the cache-exclusive total
+    (is (= 152314 (nlk:context-window-observation "cw-p" "cw-m")))))
 
 (deftest a-request-over-the-window-at-its-own-estimate-keeps-its-ratio-and-is-refused ()
   ;; Forgetting the ratio is for a request that fits without it: one whose
@@ -3970,7 +3987,6 @@ ATTACH-VISIBLE-IMAGES puts in front of the round."
     (nle::observe-context-estimate "p" "m" 1000 2000)
     (with-stubbed-fdefinitions
         ((nle::call-provider-streaming (context &key on-part)
-           (declare (ignore context on-part))
            (incf calls)
            (wire-message "assistant" :content "never reached")))
       (signals-error nle::provider-no-output-room (nle::call-provider context)))
@@ -4579,7 +4595,6 @@ every one of them."
   (flet ((headers-sent (endpoint &aux (captured nil))
            (let ((nle::*endpoint* endpoint))
              (with-stubbed-fdefinition (dex:post (url &rest args)
-                                        (declare (ignore url))
                                         (setf captured (getf args :headers))
                                         (values (make-sse-stream (chunk-json "ok")) 200))
                (nle::call-provider-streaming (user-context))))
@@ -5164,7 +5179,6 @@ next boot resume."
     (is (= 40000 (nle::context-window-belief "fl-p" "fl-m" 16000 nil)))
     (with-stubbed-fdefinitions
         ((nle::call-provider-streaming (context &key on-part)
-           (declare (ignore context on-part))
            (error 'nle::provider-error :status 413 :detail "context too large")))
       (ignore-errors (nle::call-provider context)))
     (is (= 16000 (nle::context-window-belief "fl-p" "fl-m" 16000 nil)) "the declared window stands")
@@ -9784,7 +9798,6 @@ as its PUTHASH does when it finds the table mid-write."
            (rounds 0))
       (with-streaming-provider-stub
           (context on-part
-           (declare (ignorable context on-part))
            (incf rounds)
            (if (= rounds 1)
                (values (wire-message "assistant" :content ""
@@ -9813,7 +9826,6 @@ as its PUTHASH does when it finds the table mid-write."
            (sent bodies))
       (with-streaming-provider-stub
           (context on-part
-           (declare (ignorable context on-part))
            (values (wire-message "assistant" :content "ok") nil "stop"
                    (sb-ext:string-to-octets (pop sent))))
         (nle:run "one" :session (nle:intern-session "prefix-turns") :command-id "prefix-turns-1")

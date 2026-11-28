@@ -92,7 +92,7 @@ a verb the organism grows for itself is pushed here to be found.")
 (defparameter *help-topics*
   '((:eval "evals, sh, strings, files" . "The snippet. A snippet is one or more forms, evaluated in order; several print one => line each, and a failing form names itself (ERROR in form i of n) while the forms before it stand - do not run them again. Only the last value prints in full: an earlier one gets one line, a multi-line value its first, and the cut names (nth K /). A multi-line string prints raw under a [text: N lines, M characters] header, no quotes and no escapes, the way a file reads. In your next snippet * is this snippet's last value, ** and *** the two snippets' before, / the list of this snippet's values one per form, // and /// the two snippets' before: a value a result cut is whole there, and each cut names the form that reads it. Parens a multi-line snippet leaves open are closed by its indentation, and the result's first line says what was closed; a one-line snippet left open is refused, since a closer at its end would move what follows inside - close it yourself, or write the snippet across lines with ordinary indentation. What SBCL's compiler sees before a form runs - a wrong argument count, an undefined name, a misused literal - leads the result as a [warning: ...] line; the form still ran.
 
-Background evaluations. A form still running when yield_time_ms closes (default 10000, at most 600000) keeps evaluating in the background, never killed: the call answers {\"status\":\"running\",\"eval_id\":N} with the output so far, and as shell_output what its (sh ...) child has written: a command's capture is otherwise its value, read at its exit. Do not wait for it: go on with anything else, or end your turn - when it exits, the harness reads it for you with an (eval-status N) call carrying the rest of its output and its value: in this turn, after the calls running then, or, once the turn has ended, in a turn that wakes this session. (eval-status N) is one non-blocking look at the output since the last look, :shell-output in it what its (sh ...) child wrote since then. (list-evals) lists this image's evaluations, those other sessions started included. (eval-interrupt N) aborts one, (eval-interrupt N :force t) if it traps the abort. (eval-await N) parks until new output or the exit ((eval-await N :until-exit t) the exit alone), at most the calling snippet's yield_time_ms (10000 when unset), and only when a short wait beats ending the turn - never park a long window, and never poll with a shell sleep.
+Background evaluations. A form still running when yield_time_ms closes (default 30000, at most 600000) keeps evaluating in the background, never killed: the call answers {\"status\":\"running\",\"eval_id\":N} with the output so far, and as shell_output what its (sh ...) child has written: a command's capture is otherwise its value, read at its exit. Do not wait for it: go on with anything else, or end your turn - when it exits, the harness reads it for you with an (eval-status N) call carrying the rest of its output and its value: in this turn, after the calls running then, or, once the turn has ended, in a turn that wakes this session. (eval-status N) is one non-blocking look at the output since the last look, :shell-output in it what its (sh ...) child wrote since then. (list-evals) lists this image's evaluations, those other sessions started included. (eval-interrupt N) aborts one, (eval-interrupt N :force t) if it traps the abort. (eval-await N) parks until new output or the exit ((eval-await N :until-exit t) the exit alone), at most the calling snippet's yield_time_ms (30000 when unset), and only when a short wait beats ending the turn - never park a long window, and never poll with a shell sleep.
 
 sh. (sh \"cmd\") runs a string through bash -c where the machine has bash - /bin/sh otherwise, Git's sh.exe on Windows - in the session's folder ((sh \"cmd\" :directory \"dir\") elsewhere); a list is argv with no shell: (sh (list \"git\" \"commit\" \"-m\" ($ \"msg\"))). Stdin is empty, so a program that reads it sees end of file; a heredoc in the command feeds it. stdout and stderr arrive merged, with a final [exit N] line when the status is not 0; output past the capture limit is cut and says so. Any other child process reaches you only through Lisp streams - (sh ...), or :output :string or *standard-output* to run-program; this process's own file descriptors 0-2 go to a log neither you nor the operator sees, so never write to one, as (make-fd-stream 1) would.
 
@@ -3309,21 +3309,28 @@ did not say."
                 ;; context-window floor, and the prompt as the server's own
                 ;; tokenizer counted it is what the next request's estimate is
                 ;; anchored on (OBSERVE-CONTEXT-ESTIMATE).
-                ;; Every lane normalizes INPUT to cache-exclusive with CACHED
-                ;; disjoint, so input+cached is the full prompt when input is
-                ;; reported; total-output is the fallback (a lane-derived
-                ;; total may be cache-exclusive, which only under-measures —
-                ;; safe for a floor, corrected here for the ratio).
+                ;; Every lane normalizes INPUT to cache-exclusive, with CACHED
+                ;; (read from the cache) and CACHE-WRITE (written to it)
+                ;; disjoint beside it, so their sum is the full prompt when
+                ;; input is reported: an Anthropic round that writes the
+                ;; cache reports input 2, read 2012, written 150000, and
+                ;; input+read alone measured a 150k prompt at 2k.
+                ;; Total-output is the fallback. A lane-derived total may be
+                ;; cache-exclusive (Anthropic's is input+output), so the
+                ;; floor is the larger of it and the full prompt plus the
+                ;; output: what the server processed in this one request.
                 (when (and (integerp total) (plusp total)
                            (nlk:store-open-p))
-                  (nlk:observe-context-window-floor provider-id model-id total)
-                  (let ((input usage.input-tokens) (cached usage.cached-input-tokens))
-                    (observe-context-estimate
-                     provider-id model-id
-                     (compiled-context-estimated-tokens context)
-                     (cond ((integerp input) (max 1 (+ input (or cached 0))))
-                           ((integerp output) (max 1 (- total output)))
-                           (t total)))))
+                  (let* ((input usage.input-tokens) (cached usage.cached-input-tokens)
+                         (written usage.cache-write-tokens)
+                         (prompt (cond ((integerp input) (max 1 (+ input (or cached 0) (or written 0))))
+                                       ((integerp output) (max 1 (- total output)))
+                                       (t total))))
+                    (nlk:observe-context-window-floor provider-id model-id
+                                                      (max total (+ prompt (or output 0))))
+                    (observe-context-estimate provider-id model-id
+                                              (compiled-context-estimated-tokens context)
+                                              prompt)))
                 ;; A context-edge length cut is a failed attempt, not durable
                 ;; history: the truncated message (and any half-written tool
                 ;; call in it) is discarded, its real spend bills as a voided
@@ -3427,11 +3434,13 @@ did not say."
                        (setf *previous-request-json* request-json)
                        ;; The cache entry this request wrote or read lives
                        ;; minutes: keep it alive until the next round comes.
+                       ;; Its lifetime runs from when the request went out.
                        (arm-cache-warming :session-id (nlk:durable-turn-session-id *current-durable-turn*)
                                           :turn *current-durable-turn*
                                           :lane lane.stream-symbol :context request-context
                                           :request-json request-json :usage usage
-                                          :provider provider-id :model model-id)))
+                                          :provider provider-id :model model-id
+                                          :sent-ms cadence.sent-ms)))
                     ;; The context rides out as a fifth value: a failover
                     ;; this call performed must hold for the turn's later
                     ;; rounds — the next turn re-snapshots the selection.

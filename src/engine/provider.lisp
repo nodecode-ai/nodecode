@@ -1071,28 +1071,51 @@ than the model's declared window and that this rejection falls beneath."
 ;;; --- the measured prompt -----------------------------------------------------
 ;;; ESTIMATE-JSON-TOKENS is chars/4, and characters are not what the server
 ;;; counts. Every round the server processes reports the prompt as it counted
-;;; it (the usage on the stream's completion: input + cached), and that count
-;;; is what the eviction trigger and the output cap ride: the newest round's
-;;; measured prompt over the chars/4 estimate of that same request is the
-;;; ratio every estimate of the next request is scaled by, so a request that
-;;; has not changed estimates at exactly what the server counted, and only
-;;; what was added since is sized from characters. The newest measurement
-;;; replaces the last, unsmoothed and unbounded: a reasoning item replayed by
-;;; reference is invisible to characters and grows the true ratio every round.
-;;; DeepSeek's encrypted_content is a ~38-character handle the server expands
-;;; to the reasoning it stands for; the EWMA clamped at 3.0 that stood here
-;;; held the trigger at three times the characters. In-image only,
-;;; deliberately: the ratio is measured again every round, and durable state
-;;; should carry the window (a fact), not the estimator's error (a parameter).
+;;; it (the usage on the stream's completion: input + cached + written to the
+;;; cache, the three disjoint), and that count is what the eviction trigger
+;;; and the output cap ride: a round's measured prompt over the chars/4
+;;; estimate of that same request is the ratio every estimate of the next
+;;; request is scaled by, so a request that has not changed estimates at about
+;;; what the server counted, and only what was added since is sized from
+;;; characters.
+;;;
+;;; One round is evidence, not the truth. A lane that reports a whole inner
+;;; loop's usage as one round's measured 168x its estimate, and a cache-write
+;;; round read without its written share measured 0.013x (input 2, read 2012,
+;;; written 150000): taken whole, either one sized every later request of the
+;;; model wrong by two orders of magnitude, the first refusing them before
+;;; they were sent (PROVIDER-NO-OUTPUT-ROOM), the second evicting nothing
+;;; until the server refused them. So each observation is clamped into
+;;; *CONTEXT-ESTIMATE-RATIO-BOUNDS* -- no tokenizer the lanes reach counts
+;;; under half or over four times chars/4 (Claude 1.19x p50, 1.62x p99;
+;;; Gemini 1.98x) -- and blended into the standing ratio by
+;;; *CONTEXT-ESTIMATE-BLEND*, so one odd round moves the ratio part of the way
+;;; and the next ordinary rounds pull it back. A model's first observation is
+;;; taken whole (clamped): there is nothing to blend it with, and a denser
+;;; tokenizer is matched from its first answer. A reasoning item replayed by
+;;; reference (DeepSeek's ~38-character encrypted_content, which the server
+;;; expands to the reasoning it stands for) grows the true ratio round by
+;;; round, and the blend follows it a round behind, up to the upper bound;
+;;; past it the window's own rejection takes over (the overflow arm in
+;;; CALL-PROVIDER, and the ceiling it records). In-image only, deliberately:
+;;; the ratio is measured again every round, and durable state should carry
+;;; the window (a fact), not the estimator's error (a parameter).
 
-;;; Every touch below is one GETHASH or one SETF of one entry -- never a
-;;; read-modify-write -- so the table's own synchronization is the whole mutual
-;;; exclusion this needs, and the turn threads that measure share it with the
-;;; render thread that reads without a lock of their own.
+(defparameter *context-estimate-ratio-bounds* '(0.5d0 . 4.0d0)
+  "The least and the most one round's measured/estimated ratio is believed:
+an observation outside them counts as the nearer bound.")
+
+(defparameter *context-estimate-blend* 0.5d0
+  "The weight a round's clamped ratio carries against the standing one.")
+
+;;; A read is one GETHASH, so the render thread reads without a lock of its
+;;; own; the blend reads the standing ratio and writes the new one under the
+;;; table's lock, so two turn threads measuring the same model at once never
+;;; lose one of the two rounds.
 (defvar *context-estimate-calibration*
   (make-hash-table :test #'equal :synchronized t)
-  "\"provider/model\" -> the newest round's measured prompt tokens over its
-estimated tokens.")
+  "\"provider/model\" -> the measured/estimated prompt ratio, the rounds'
+clamped observations blended.")
 
 (defun context-estimate-ratio (provider model)
   "The measured/estimated ratio for (PROVIDER, MODEL), 1.0 until observed."
@@ -1101,13 +1124,25 @@ estimated tokens.")
       1.0d0))
 
 (defun observe-context-estimate (provider model estimated measured)
-  "Take one round's MEASURED prompt tokens, the server's own count, over its
-ESTIMATED count as the (PROVIDER, MODEL) ratio, replacing the last."
+  "Fold one round's MEASURED prompt tokens, the server's own count, over its
+ESTIMATED count into the (PROVIDER, MODEL) ratio: clamped into
+*CONTEXT-ESTIMATE-RATIO-BOUNDS*, taken whole as the model's first, else
+blended into the standing ratio by *CONTEXT-ESTIMATE-BLEND*. => the ratio
+now standing, or NIL when the counts measure nothing."
   (when (and (stringp provider) (stringp model)
              (integerp estimated) (plusp estimated)
              (integerp measured) (plusp measured))
-    (setf (gethash (format nil "~a/~a" provider model) *context-estimate-calibration*)
-          (/ (float measured 1.0d0) estimated))))
+    (let* ((table *context-estimate-calibration*)
+           (key (format nil "~a/~a" provider model))
+           (bounds *context-estimate-ratio-bounds*)
+           (observed (max (car bounds) (min (cdr bounds) (/ (float measured 1.0d0) estimated))))
+           (weight *context-estimate-blend*))
+      (sb-ext:with-locked-hash-table (table)
+        (let ((standing (gethash key table)))
+          (setf (gethash key table)
+                (if standing
+                    (+ (* weight observed) (* (- 1 weight) standing))
+                    observed)))))))
 
 (defun forget-context-estimate (provider model)
   "Drop the (PROVIDER, MODEL) ratio: its estimates read chars/4 again until a
