@@ -533,6 +533,205 @@ its round's own line."
         (is (eviction-stub (nle::history-turn-messages (car (last turns))))))
       (is (= 2 (count-session-events "thin-step" "turn.context.evicted"))))))
 
+;;; --- the soft ceiling: thinning under the trigger --------------------------
+
+(defun soft-live-turn (count &key (result-chars 4000) (say-chars 0) (thinned 0))
+  "A live turn of COUNT rounds, each an assistant message saying SAY-CHARS
+characters and a RESULT-CHARS result, the oldest THINNED of them already
+thinned and its watermark saying so."
+  (let ((starts (loop for i below count collect (* 10 (1+ i)))))
+    (nle::make-history-turn
+     :turn-id "live" :start-sequence 1 :end-sequence (* 10 (1+ count))
+     :messages (cons (nle::message "user" "task")
+                     (loop for i below count
+                           for text = (format nil "result ~d ~a" i
+                                              (make-string result-chars :initial-element #\r))
+                           collect (nle::message "assistant"
+                                                 (format nil "r~d ~a" i
+                                                         (make-string say-chars :initial-element #\s)))
+                           collect (nle::message "tool" (if (< i thinned)
+                                                            (nle::thinned-result-text text 0)
+                                                            text)
+                                                 :name "eval" :tool-call-id (format nil "c~d" i))))
+     :round-starts starts
+     :thinned-through (if (plusp thinned) (1- (nth thinned starts)) 0)
+     :terminal-p nil)))
+
+(defun soft-plan (turns &key (budget 1000000) ceiling (ratio 0.6d0) (whole 4))
+  "CHOOSE-HISTORY-BOUNDARY's (BOUNDARY LIVE-PLAN OVER) over TURNS under
+BUDGET, the soft ceiling at CEILING and its floor at RATIO of it, the newest
+WHOLE rounds kept whole."
+  (let ((nle::*live-whole-rounds* whole))
+    (multiple-value-list
+     (nle::choose-history-boundary turns 0 :budget budget :tools #() :system-prompt "S"
+                                           :soft-ceiling ceiling :soft-floor-ratio ratio))))
+
+(defun soft-relieved-tokens (turn plan)
+  "The estimated tokens of live TURN's rounds once PLAN, a soft relief,
+left them: its oldest :THIN rounds thinned, every round without reasoning."
+  (loop for round in (nth-value 1 (nle::history-turn-round-split turn))
+        for i from 0
+        sum (nle::estimate-json-tokens (nle::relieved-round round :thin (< i (getf plan :thin))))))
+
+(deftest a-soft-ceiling-thins-nothing-below-it ()
+  ;; 20 rounds of about 1,000 tokens: a 30,000-token ceiling is far off
+  (destructuring-bind (boundary plan over) (soft-plan (list (soft-live-turn 20)) :ceiling 30000)
+    (is (zerop boundary))
+    (is (null plan) "no relief, so the cached prefix stays as it was")
+    (is (null over))))
+
+(deftest a-soft-ceiling-thins-settled-results-toward-its-floor ()
+  ;; A million-token window, its trigger at 850,000, and an 18,000 ceiling
+  ;; the turn's 20 rounds are past: the floor is 10,800.
+  (let ((live (soft-live-turn 20))
+        (old (list (nle::make-history-turn
+                    :turn-id "old" :start-sequence 0 :end-sequence 0
+                    :messages (list (nle::message "user" "before") (nle::message "assistant" "done"))
+                    :terminal-p t))))
+    (destructuring-bind (boundary plan over) (soft-plan (append old (list live)) :ceiling 18000)
+      (is (zerop boundary) "no turn leaves, not even a settled one")
+      (is (null over) "under the trigger: no warning and no eviction")
+      (is-shape plan (:drop = 0) (:reason "soft_ceiling"))
+      (let ((thin (getf plan :thin))
+            (after (soft-relieved-tokens live plan)))
+        (is (< 0 thin 16) "thinning stops at the floor, short of the newest four")
+        (is (<= 9000 after 10800) "the window lands at the floor, not under it by much")
+        ;; one round fewer would not have reached the floor
+        (is (> (soft-relieved-tokens live (list :thin (1- thin))) 10800))))
+    ;; the plan is the fact's: the thinned watermark moves and no round leaves
+    (multiple-value-bind (watermark fields)
+        (nle::live-relief-fields live (getf (second (soft-plan (list live) :ceiling 18000)) :thin) 0)
+      (is (zerop watermark))
+      (is (plusp (getf fields :thinned)))
+      (is-shape fields (:evicted-round-count = 0) (:evicted-message-count = 0)))))
+
+(deftest a-soft-relief-gives-back-a-band-or-waits ()
+  ;; Ceiling 6,000 and floor 3,600: a relief must give back the 2,400 between.
+  ;; Fifteen of the sixteen rounds it may thin are thinned already, and the
+  ;; one left gives back about 900: no relief, and no rewritten prefix.
+  (is (null (second (soft-plan (list (soft-live-turn 20 :thinned 15)) :ceiling 6000))))
+  ;; Ten thinned, six left, about 5,400 to give back: a relief, as far as it may go.
+  (is-shape (second (soft-plan (list (soft-live-turn 20 :thinned 10)) :ceiling 6000))
+    (:thin = 16) (:drop = 0))
+  ;; A window that is mostly conversation has nothing to thin.
+  (is (null (second (soft-plan (list (soft-live-turn 20 :result-chars 200 :say-chars 4000))
+                               :ceiling 6000)))))
+
+(deftest a-soft-ceiling-of-zero-or-at-the-trigger-leaves-the-trigger-alone ()
+  (let ((turns (list (soft-live-turn 20))))
+    ;; 0 and NIL turn it off, far past any ceiling and far under the trigger
+    (is (null (second (soft-plan turns :ceiling 0))))
+    (is (null (second (soft-plan turns :ceiling nil))))
+    ;; a 30,000-token window: its trigger, 25,500, under a 26,000 ceiling
+    (is (null (second (soft-plan turns :budget 30000 :ceiling 26000))))
+    (is (second (soft-plan turns :budget 30000 :ceiling 18000)) "and over an 18,000 one")
+    ;; a 20,000-token window past its trigger: the trigger's own plan, the
+    ;; same with the ceiling or without it
+    (is (third (soft-plan turns :budget 20000 :ceiling 18000)))
+    (is (equal (soft-plan turns :budget 20000 :ceiling nil)
+               (soft-plan turns :budget 20000 :ceiling 18000)))
+    ;; an unknown window has no trigger, so no ceiling under it
+    (is (null (second (soft-plan turns :budget nil :ceiling 6000))))))
+
+(deftest a-soft-relief-is-one-fact-and-the-turn-grows-a-band-before-the-next ()
+  ;; End to end through HYDRATE-SESSION, the round's own seam: 30 thick
+  ;; rounds, the newest 4 kept whole, a million-token window.
+  (with-live-turn (turn session "soft-thin" "soft-thin-command" :thick 30 :whole 4)
+    (let* ((full (let ((nle::*context-soft-ceiling-tokens* nil))
+                   (hydrate-thin session 1000000)
+                   (nle::estimate-json-tokens session.messages)))
+           (ceiling (round (* 9/10 full)))
+           (floor (* ceiling 4/10))
+           (nle::*context-soft-ceiling-tokens* ceiling)
+           (nle::*context-soft-floor-ratio* 0.4d0)
+           (whole (make-string 2000 :initial-element #\r)))
+      ;; counted in the store: a page of the session's events would stop
+      ;; short of a long turn's newest facts
+      (flet ((facts () (nlk:events :session-id "soft-thin" :kind "turn.context.evicted" :as :count))
+             (window () (nle::estimate-json-tokens session.messages)))
+        (is (zerop (facts)) "with no ceiling, a window under the trigger stands whole")
+        (hydrate-thin session 1000000)
+        (let ((texts (tool-texts session.messages))
+              (fact (nlk:events :session-id "soft-thin" :kind "turn.context.evicted" :as :instance)))
+          (is (= 1 (facts)))
+          (is (zerop (nlk:turn-context-evicted-watermark fact)) "no round left")
+          (is (not (eviction-stub session.messages)))
+          (is (= 30 (length texts)) "every round's result still stands")
+          (is (search "(getf (recall-entry" (first texts)) "the oldest names its way back")
+          (is (every (lambda (text) (search whole text)) (subseq texts 26)) "the newest four whole")
+          ;; thinned toward the floor, not every round it may
+          (is (< 0 (count-if (lambda (text) (search "[thinned from" text)) texts) 26))
+          (is (<= (window) (* 11/10 floor))))
+        ;; the fact alone reproduces the window, byte for byte, and under the
+        ;; ceiling nothing new is planned
+        (let ((before (mapcar #'nle::encode-json-object session.messages)))
+          (hydrate-thin session 1000000 :refold t)
+          (is (equal before (mapcar #'nle::encode-json-object session.messages)))
+          (is (= 1 (facts))))
+        ;; Conversation the relief cannot thin carries the window back past
+        ;; the ceiling: still one fact, every prefix sent again unchanged.
+        (loop for round from 30
+              while (<= (window) ceiling)
+              do (let ((before (mapcar #'nle::encode-json-object session.messages)))
+                   (record-tool-round turn (format nil "say-~d" round)
+                                      (format nil "{\"form\": \"~a\"}" (make-string 2000 :initial-element #\a))
+                                      "ok")
+                   (hydrate-thin session 1000000)
+                   (is (equal before (subseq (mapcar #'nle::encode-json-object session.messages)
+                                             0 (length before))))))
+        (is (> (window) ceiling))
+        (is (= 1 (facts)) "past the ceiling with less than a band to give back: no relief")
+        ;; Thick rounds bring back what there is to thin, one round at a
+        ;; time: the next relief waits for a band of it, and comes once.
+        (let ((rounds (loop for round from 100 below 160
+                            while (= 1 (facts))
+                            do (seed-thick-round turn round)
+                               (hydrate-thin session 1000000)
+                            count t)))
+          (is (= 2 (facts)))
+          (is (<= 10 rounds) "no relief a round: about a band of growth first"))
+        ;; and still no round left
+        (is (zerop (nlk:turn-context-evicted-watermark
+                    (nlk:events :session-id "soft-thin" :kind "turn.context.evicted"
+                                :order :newest :as :instance))))))))
+
+(deftest the-context-section-refuses-what-it-cannot-run-on ()
+  (flet ((settings (json)
+           (nlk:section-settings (nlk:find-section '("context")) (nlk:decode-json json))))
+    (is-shape (settings "{}") (:soft-ceiling-tokens = 160000) (:soft-floor-ratio = 0.6d0))
+    (is-shape (settings "{\"soft_ceiling_tokens\": 0, \"soft_floor_ratio\": 0.75}")
+      (:soft-ceiling-tokens = 0) (:soft-floor-ratio = 0.75d0))
+    (is (search "soft_ceiling_tokens must be >= 0"
+                (refusal-text nlk:config-refusal (settings "{\"soft_ceiling_tokens\": -1}"))))
+    (is (search "soft_ceiling_tokens must be an integer"
+                (refusal-text nlk:config-refusal (settings "{\"soft_ceiling_tokens\": 1.5}"))))
+    (dolist (ratio '("0.05" "0.1" "0.9" "1.5" "-0.5" "\"0.6\""))
+      (is (search "soft_floor_ratio must be a number above 0.1 and below 0.9"
+                  (refusal-text nlk:config-refusal
+                    (settings (format nil "{\"soft_floor_ratio\": ~a}" ratio))))
+          ratio))))
+
+(deftest the-soft-ceiling-reads-the-config-unless-bound ()
+  (flet ((config (json) (nlk:decode-json json)))
+    (with-stubbed-fdefinitions ((nle::read-shared-config () nil))
+      (is (= 160000 (nle::context-soft-ceiling :config)) "unset, the default")
+      (is (= 0.6d0 (nle::context-soft-floor-ratio :config))))
+    (with-stubbed-fdefinitions
+        ((nle::read-shared-config ()
+           (config "{\"context\": {\"soft_ceiling_tokens\": 200000, \"soft_floor_ratio\": 0.5}}")))
+      (is (= 200000 (nle::context-soft-ceiling :config)))
+      (is (= 0.5d0 (nle::context-soft-floor-ratio :config))))
+    (with-stubbed-fdefinitions
+        ((nle::read-shared-config () (config "{\"context\": {\"soft_ceiling_tokens\": 0}}")))
+      (is (null (nle::context-soft-ceiling :config)) "0 turns it off"))
+    (with-stubbed-fdefinitions
+        ((nle::read-shared-config () (config "{\"context\": {\"soft_floor_ratio\": 2}}")))
+      (is (= 160000 (nle::context-soft-ceiling :config)) "a refused section runs on its defaults")
+      (is (= 0.6d0 (nle::context-soft-floor-ratio :config)))))
+  (is (null (nle::context-soft-ceiling nil)))
+  (is (null (nle::context-soft-ceiling 0)))
+  (is (= 5000 (nle::context-soft-ceiling 5000))))
+
 (deftest messages-at-boundary-re-splices-a-user-anchor ()
   ;; Defense in depth for the Qwen no-user-query 500: a retained tail that
   ;; carries no user message gets the newest evicted one back behind the

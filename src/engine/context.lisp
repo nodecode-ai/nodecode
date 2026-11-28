@@ -16,8 +16,9 @@
 ;;;; provider config, tool payloads, base prompt, harness sections — rides in
 ;;;; an explicit CONTEXT-REQUEST built by the caller (turn.lisp's
 ;;;; SNAPSHOT-CONTEXT-REQUEST is the one seam that reads the specials). The
-;;;; two eviction ratios and the operator default below are this module's own
-;;;; policy knobs, not caller state.
+;;;; two eviction ratios, the soft ceiling (the config's context section) and
+;;;; the operator default below are this module's own policy knobs, not
+;;;; caller state.
 ;;;;
 ;;;; Eviction, not compaction: history is dropped whole-turn with an
 ;;;; addressable stub, never summarized. The durable floor
@@ -50,6 +51,77 @@ up to this many characters. A result no longer than twice this stays whole.")
 ;;; for "operator default" rather than restating the value.
 (defparameter *default-evict-percent* 50
   "The bare-/evict share of retained history to drop.")
+
+;;; --- the soft ceiling -------------------------------------------------------
+;;; The trigger is a share of the window, so on a million-token window it
+;;; waits for 850,000 tokens, and a long turn carries every bulky result it
+;;; ever read, at full price each round, long before anything relieves it.
+;;; The soft ceiling is a fixed line under the trigger: past it the live
+;;; turn's settled rounds, all but the newest *LIVE-WHOLE-ROUNDS*, have their
+;;; long tool results thinned to a head and the entry that reads them whole,
+;;; oldest first, toward the floor its ratio sets. No round leaves and no turn
+;;; does (SOFT-RELIEF-PLAN). A thinning rewrites the prompt cache from its
+;;; first thinned round on, so a soft relief is made only when it gives back
+;;; the whole band between the ceiling and its floor: one rewrite per that
+;;; much growth at most, and none for a window that is mostly conversation.
+;;; Where the trigger is at or under the ceiling, the trigger alone acts.
+
+(defparameter +context-soft-floor-ratio+ 0.6d0
+  "The soft floor's share of the soft ceiling when context.soft_floor_ratio
+is unset.")
+
+(defvar *context-soft-ceiling-tokens* :config
+  "The estimated tokens past which a live turn's settled tool results are
+thinned under the eviction trigger: :CONFIG reads context.soft_ceiling_tokens,
+a number is the ceiling itself, and NIL or 0 thins nothing before the trigger.")
+
+(defvar *context-soft-floor-ratio* :config
+  "The share of the soft ceiling a soft relief thins toward: :CONFIG reads
+context.soft_floor_ratio, a number is the share itself.")
+
+(defun context-section-settings (values table)
+  "The context section's settings: VALUES, its declared fields read, and
+soft_floor_ratio out of TABLE, a number above 0.1 and below 0.9."
+  ;; No declared field type reads a fraction, so the ratio is read here, and
+  ;; refused here like a declared field of the wrong shape. The bounds are
+  ;; met in millionths: the JSON reader's 0.1 may land a bit past 0.1.
+  (multiple-value-bind (ratio present) (nlk:section-value table "soft_floor_ratio")
+    (unless (or (not present)
+                (and (realp ratio) (< 100000 (round (* ratio 1000000)) 900000)))
+      (nlk:config-error "soft_floor_ratio must be a number above 0.1 and below 0.9, got ~s"
+                        ratio))
+    (append values (list :soft-floor-ratio (if present
+                                               (float ratio 1d0)
+                                               +context-soft-floor-ratio+)))))
+
+(nlk:define-section ("context")
+  (:guide "Thins a long turn before its window fills: past soft_ceiling_tokens, the long tool results of its older rounds are cut to their head and the entry that reads them whole, down toward soft_floor_ratio of the ceiling. No round and no turn leaves; the newest rounds stay whole.")
+  ("soft_ceiling_tokens" :integer :default 160000 :min 0
+                         :doc "estimated tokens past which older tool results are thinned, when that is under the eviction line; 0 thins nothing before it")
+  (:reader #'context-section-settings))
+
+(defun context-settings ()
+  "The shared config's context section as its settings, the defaults when
+the section is absent or refused."
+  (let ((section (nlk:find-section '("context"))))
+    (handler-case (nlk:section-settings section (json-value (read-shared-config)
+                                                            :object "context"))
+      (nlk:config-refusal () (nlk:section-settings section nil)))))
+
+(defun context-soft-ceiling (&optional (ceiling *context-soft-ceiling-tokens*))
+  "The soft ceiling in estimated tokens CEILING names (:CONFIG, a number or
+NIL), or NIL when it names none."
+  (let ((tokens (if (eq ceiling :config)
+                    (getf (context-settings) :soft-ceiling-tokens)
+                    ceiling)))
+    (and (realp tokens) (plusp tokens) tokens)))
+
+(defun context-soft-floor-ratio (&optional (ratio *context-soft-floor-ratio*))
+  "The soft floor's share of the soft ceiling RATIO names (:CONFIG or a
+number)."
+  (if (eq ratio :config)
+      (getf (context-settings) :soft-floor-ratio)
+      ratio))
 
 (defun context-pressure-decision (estimated budget &aux (estimate (max 0 (or estimated 0))))
   "Classify one request estimate without inventing a provider window."
@@ -1330,6 +1402,39 @@ aligned to their boundaries."
               (setf drop 1))
             (list :thin thin-to :drop drop)))))))
 
+(defun soft-relief-plan (turn over least calibration)
+  "How live TURN gives back OVER estimated tokens with no round leaving,
+CALIBRATION the measured to estimated ratio: (:THIN N :DROP 0 :REASON
+\"soft_ceiling\"), its oldest N rounds thinned, or NIL when the rounds it may
+thin, all but the newest *LIVE-WHOLE-ROUNDS*, give back less than LEAST, or
+the rounds are not aligned to their boundaries."
+  ;; Thinning goes oldest first and stops once OVER is given back, the
+  ;; reasoning every standing round sheds counted first (LIVE-RELIEF-PLAN):
+  ;; rounds the relief need not touch keep their bytes and the cache their
+  ;; prefix. LEAST is the guard that keeps the cache: a relief rewrites the
+  ;; prompt from its first thinned round on, so one that cannot give back
+  ;; LEAST is no relief, and the window grows on to where one can, or to the
+  ;; trigger. Rounds already thinned give back nothing and are not measured.
+  (let* ((rounds (coerce (nth-value 1 (history-turn-round-split turn)) 'vector))
+         (count (length rounds))
+         (starts turn.round-starts)
+         (cap (- count (max 1 *live-whole-rounds*))))
+    (when (and (plusp cap) (= count (length starts)))
+      (flet ((tokens (messages) (* calibration (estimate-json-tokens messages))))
+        (let* ((thinned (count-if (lambda (start) (<= start turn.thinned-through)) starts))
+               (thin-to thinned)
+               (recovered (loop for i from thinned below count
+                                for round = (aref rounds i)
+                                sum (- (tokens round) (tokens (relieved-round round))))))
+          ;; one round at the least, so the relief is a fact
+          (loop while (and (< thin-to cap) (or (= thin-to thinned) (< recovered over)))
+                do (let ((round (aref rounds thin-to)))
+                     (incf recovered (- (tokens (relieved-round round))
+                                        (tokens (relieved-round round :thin t))))
+                     (incf thin-to)))
+          (when (and (> thin-to thinned) (>= recovered least))
+            (list :thin thin-to :drop 0 :reason "soft_ceiling")))))))
+
 (defun live-relief-fields (turn thin drop)
   "The turn.context.evicted fact that leaves live TURN with its oldest THIN
 retained rounds thinned and its oldest DROP gone: (values WATERMARK FIELDS),
@@ -1361,14 +1466,16 @@ NIL when that moves neither watermark or the rounds do not align."
 (defun choose-history-boundary (turns durable-floor
                                 &key (budget (model-context-tokens *model*))
                                 tools system-prompt head (calibration 1.0d0)
-                                floors)
+                                floors (soft-ceiling *context-soft-ceiling-tokens*)
+                                (soft-floor-ratio *context-soft-floor-ratio*))
   "Apply durable floor, then replay hysteresis to a stable whole-turn
 boundary."
   ;; Returns (values BOUNDARY LIVE-PLAN OVER): LIVE-PLAN, when non-NIL, is how
   ;; the live turn relieves itself WITHIN the turn (LIVE-RELIEF-PLAN, (:THIN N
-  ;; :DROP D)) — terminal turns exhausted with the estimate still over the
-  ;; trigger — and OVER the estimate at the durable floor when it is past the
-  ;; trigger, NIL under it: what HYDRATE-SESSION warns the model with before
+  ;; :DROP D)) -- terminal turns exhausted with the estimate still over the
+  ;; trigger -- or how it thins under the trigger, past the soft ceiling
+  ;; (SOFT-RELIEF-PLAN, (:THIN N :DROP 0 ...)); and OVER the estimate at the
+  ;; durable floor when it is past the trigger, NIL under it: what HYDRATE-SESSION warns the model with before
   ;; it lets either move. The live turn is never evicted whole (the userless-request /
   ;; resurrection class); when it cannot be relieved either, the request goes
   ;; out as-is and the provider's own verdict drives the recovery arm.
@@ -1377,7 +1484,10 @@ boundary."
   ;; the request will actually carry, and FLOORS the recorded floors the
   ;; stub it will carry lists its blocks by; HYDRATE-SESSION (turn.lisp) owns the
   ;; live-global default for round zero and external callers — this policy
-  ;; function reads no ambient state beyond the capability budget default.
+  ;; function reads no ambient state beyond the capability budget default
+  ;; and the soft ceiling's: SOFT-CEILING and SOFT-FLOOR-RATIO are :CONFIG or
+  ;; a number each, and a NIL or 0 SOFT-CEILING thins nothing under the
+  ;; trigger.
   ;; CALIBRATION is the measured/estimated token ratio for the turn's
   ;; (provider, model); estimates below are compared to the budget in the
   ;; server's own token scale.
@@ -1423,6 +1533,18 @@ boundary."
               (unless (history-turn-terminal-p live)
                 (setf live-plan (live-relief-plan live (- (estimate boundary) floor)
                                                   calibration))))))
+        ;; Under the trigger and past a soft ceiling under it: the live turn
+        ;; thins its settled rounds toward the soft floor, and no round
+        ;; leaves (SOFT-RELIEF-PLAN). Past the trigger it stays the trigger's.
+        (when (and trigger (not over) (< boundary (length units)))
+          (let ((live (aref units (1- (length units))))
+                (size (estimate boundary)))
+            (unless (history-turn-terminal-p live)
+              (when-let (ceiling (context-soft-ceiling soft-ceiling))
+                (when (< ceiling size trigger)
+                  (let ((soft-floor (* ceiling (context-soft-floor-ratio soft-floor-ratio))))
+                    (setf live-plan (soft-relief-plan live (- size soft-floor)
+                                                      (- ceiling soft-floor) calibration))))))))
         (values boundary live-plan over)))))
 
 (defun turn-token-sums (units)
