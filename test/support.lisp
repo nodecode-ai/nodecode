@@ -761,10 +761,12 @@ exit woke, which ran a model round of its own."
 TYPE."
   ;; :CREATED NIL drops the session.created fact every fixture starts with —
   ;; what a test asserting on a turn's own events wants, and the reason the
-  ;; whole list is rarely the right answer.
-  (loop for event in (nlk:page-events :session-id session-id)
-        when (and (or (null kind) (equal kind event.kind))
-                  (or (null type) (typep event type))
+  ;; whole list is rarely the right answer. The read is NLK:EVENTS with no
+  ;; limit, the session's whole log: PAGE-EVENTS answers one page of
+  ;; *DEFAULT-PAGE-SIZE*, and a helper reading one page loses every fact past
+  ;; it without a word - a second write past event 100 counted as none.
+  (loop for event in (nlk:events :session-id session-id :kind kind)
+        when (and (or (null type) (typep event type))
                   (or created (not (equal "session.created" event.kind))))
           collect event))
 
@@ -777,7 +779,8 @@ TYPE."
 (defun count-session-events (session-id kind)
   "How many of SESSION-ID's events carry wire KIND — the idempotence read,
 where the count is the claim and the events themselves are not."
-  (length (session-events session-id :kind kind)))
+  ;; Counted in the store, over the whole log, no event hydrated.
+  (nlk:events :session-id session-id :kind kind :as :count))
 
 (defun event-kinds-for (session-id)
   "The wire kinds of SESSION-ID's events, in log order."

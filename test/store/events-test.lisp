@@ -32,6 +32,18 @@ N; KEYS reach RECORD-EVENT, whose answer this is."
 
 ;;; --- lifecycle and ordering ---------------------------------------------
 
+(deftest the-test-reads-of-a-session-reach-past-its-first-page (with-session-store ("s-1"))
+  ;; The idempotence and ordering helpers read the session's whole log: a
+  ;; fact written past the first page of events is counted, listed and found.
+  (let ((n (+ 50 nlk::*default-page-size*)))
+    (loop for i from 1 to n do (record-probe "s-1" i))
+    (nlk:record-event "s-1" "late" (list :turn (1+ n)))
+    (is (= n (count-session-events "s-1" "probe")) "every probe is counted, past the first page too")
+    (is (= (+ n 2) (length (session-events "s-1")) (length (event-kinds-for "s-1"))) "the created fact, every probe and the late fact")
+    (is (equal "late" (car (last (event-kinds-for "s-1")))) "the newest fact ends the listing")
+    (is (session-event "s-1" :kind "late") "a kind first written past the first page is found")
+    (is (= 1 (length (session-events "s-1" :kind "late"))))))
+
 (deftest events-append-and-read-back-in-seq-order (with-session-store ("s-1"))
   (let ((seqs (loop for n from 1 to 3 collect (record-probe "s-1" n))))
     (is (apply #'< seqs) "seq is monotonic")
