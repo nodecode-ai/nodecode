@@ -839,13 +839,44 @@ WAKE-EXEC-SESSION, or — when CURSOR is given — output arrives past it, or it
   ;; guard, since wait-observable state only ever changes under this lock.
   (exec-wait registry (/ yield-ms 1000) 0.025
              (lambda (&aux (process (exec-find-locked registry id)))
-               (or (null process)
-                   (eq :exited process.status)
-                   (and cursor
-                        (or (> (exec-total-len process) cursor)
-                            (> process.shell-total process.shell-model-cursor)))
+               (or (exec-park-ready-locked process cursor)
                    ;; a wake is one-shot: taken as it is read
                    (shiftf process.wake-pending nil)))))
+
+(defun exec-park-ready-locked (process cursor)
+  "Whether a park on PROCESS has what it waits for: PROCESS gone or exited,
+or, when CURSOR is given, output past it or what its (sh ...) child wrote
+that no look has shown the model. The caller holds the registry lock."
+  (or (null process)
+      (eq :exited process.status)
+      (and cursor
+           (or (> (exec-total-len process) cursor)
+               (> process.shell-total process.shell-model-cursor)))))
+
+(defun exec-park-until-many (registry ids yield-ms &key any cursors turn)
+  "EXEC-PARK-UNTIL over IDS in one park: block until YIELD-MS elapses, every
+one of IDS is ready (EXEC-PARK-READY-LOCKED, against its own of CURSORS when
+they are given) or, with ANY, one of them is, a wait on one of them is woken
+via WAKE-EXEC-SESSION, or TURN's cancellation is requested."
+  ;; One lock hold judges every id and parks: the missed-wake guard of
+  ;; EXEC-PARK-UNTIL. The cancel needs no lock of its own, since it is one
+  ;; read of the turn's signal, and the gateway's cancel broadcasts the change
+  ;; (WAKE-EXEC-SESSION), so a cut turn's park wakes inside a tick even when
+  ;; none of IDS is its session's.
+  (exec-wait registry (/ yield-ms 1000) 0.025
+             (lambda (&aux (ready 0) (woken nil))
+               (loop for id in ids
+                     for rest = cursors then (rest rest)
+                     for process = (exec-find-locked registry id)
+                     do (when (exec-park-ready-locked process (first rest))
+                          (incf ready))
+                        ;; every pending wake of the set is taken, so none is
+                        ;; left behind to cut a later park short
+                        (when (and process (shiftf process.wake-pending nil))
+                          (setf woken t)))
+               (or woken
+                   (and turn (nlk:turn-cancellation-requested-p turn))
+                   (if any (plusp ready) (= ready (length ids)))))))
 
 (defun wake-exec-session (registry session-id)
   "Wake every parked wait on SESSION-ID's processes (turn cancellation must
@@ -1120,6 +1151,8 @@ wait thread and must not hold the lock)."
         (bt2:with-lock-held ((exec-registry-lock registry))
           (prog1 registry.processes
             (setf registry.processes '()))))
+  ;; a held wake waits on exits that are gone with them
+  (drop-exit-wake-holds)
   (exec-notify-change registry)
   t)
 
@@ -1424,10 +1457,13 @@ operator dispatch.")
 
 (defun eval-await (id &key (yield-ms (or *exec-tool-yield-ms*
                                          +exec-default-poll-yield-ms+))
-                        until-exit)
+                        (until-exit nil until-exit-p) any)
   "Park until eval ID prints new output, its (sh ...) child writes, or it
 exits — or, with UNTIL-EXIT, until it exits — then return what EVAL-STATUS
-returns."
+returns. ID may be a list of ids, waited on in one park: until every one of
+them has exited, or with ANY until one of them prints, writes or exits (with
+:UNTIL-EXIT T as well, until one exits); the answer is then EVAL-STATUS's
+plist for each distinct id, in the order given (AWAIT-BACKGROUND-EVALS)."
   ;; The park is server-side wall-clock, wakes the moment there is something
   ;; to report, and wakes on turn cancellation. Park only when a short wait
   ;; beats ending the turn: an exited evaluation is read to the model on its
@@ -1436,6 +1472,14 @@ returns."
   ;; yield_time_ms, that window bounds the park unless :YIELD-MS says
   ;; otherwise.
   (receipt-call "eval-await" id)
+  ;; A list of ids is one park for them all, where a park per id would be a
+  ;; call each, read and answered at a round's price.
+  (when (listp id)
+    (return-from eval-await
+      (await-background-evals (exec-registry-instance) id
+                              (clamp-exec-yield yield-ms +exec-default-poll-yield-ms+)
+                              :any any
+                              :until-exit (if until-exit-p until-exit (not any)))))
   (let* ((registry (exec-registry-instance))
          (process (find-background-eval registry id)))
     ;; an unknown id parks nothing: the snapshot names the ids that do exist
@@ -1445,6 +1489,47 @@ returns."
                        :cursor (unless until-exit
                                  process.model-cursor)))
     (note-background-read (eval-snapshot-plist registry id) process)))
+
+(defun await-background-evals (registry ids yield-ms &key any until-exit)
+  "EVAL-AWAIT's park over IDS, a list, at most YIELD-MS: until every one of
+IDS has exited, or printed, written or exited when UNTIL-EXIT is NIL -- with
+ANY, until one of them has. => EVAL-STATUS's plist for each distinct id of
+IDS, in the order given."
+  ;; An id no evaluation holds parks nothing and answers the :UNKNOWN plist
+  ;; that names the ids that do exist; with none known nothing parks. Each
+  ;; read advances its cursors as EVAL-STATUS does, so an exit read here is
+  ;; observed and owes the session no exit wake. A cut turn wakes the park
+  ;; unless the form it runs in was handed to the background, which runs on
+  ;; past its turn.
+  (let* ((ids (remove-duplicates ids :from-end t))
+         (processes (mapcar (lambda (id) (find-background-eval registry id)) ids))
+         (known (remove nil processes)))
+    (when known
+      (exec-park-until-many registry (mapcar #'exec-process-id known) yield-ms
+                            :any any
+                            :cursors (unless until-exit
+                                       (mapcar #'exec-process-model-cursor known))
+                            :turn (and (not (snippet-backgrounded-p)) *current-durable-turn*)))
+    ;; Several reads are no one job's card: the snippet's result shows them.
+    (let ((*read-is-the-snippet* nil))
+      (loop for id in ids
+            for process in processes
+            collect (note-background-read (eval-snapshot-plist registry id) process)))))
+
+(defun eval-await-all (ids &rest keys &key yield-ms)
+  "Park until every background eval of IDS has exited, then return
+EVAL-STATUS's plist for each, in order: (eval-await IDS), at most YIELD-MS,
+the calling eval's yield_time_ms when unset."
+  (declare (ignore yield-ms))
+  (apply #'eval-await (alexandria:ensure-list ids) :until-exit t keys))
+
+(defun eval-await-any (ids &rest keys &key yield-ms until-exit)
+  "Park until one background eval of IDS prints new output, its (sh ...)
+child writes, or it exits -- with UNTIL-EXIT, until one exits -- then return
+EVAL-STATUS's plist for each, in order: (eval-await IDS :any t), at most
+YIELD-MS, the calling eval's yield_time_ms when unset."
+  (declare (ignore yield-ms until-exit))
+  (apply #'eval-await (alexandria:ensure-list ids) :any t keys))
 
 (defun eval-interrupt (id &key force &aux (registry (exec-registry-instance))
                                           (process (find-background-eval registry id)))
@@ -1501,18 +1586,95 @@ model cursor, marks the exit observed, and reaps."
     (when-let (settle (shiftf process.snippet-capture nil)) (funcall settle))
     t))
 
+;;; Exits that land close together wake one turn. A session's idle wake is
+;;; claimed on the watcher's tick that projects an exit, so three parallel
+;;; builds finishing a second apart woke three turns, each opening a whole
+;;; prompt to read one exit. While another of the session's background
+;;; evaluations still runs, the idle claim waits for it, at most
+;;; *EXIT-WAKE-COALESCE-MS* from the first claim it held: a sibling's exit
+;;; inside the window rides the same wake, and the window's timer wakes the
+;;; session with what landed by then. An exit with no sibling running wakes
+;;; at once, as it always did; a running turn reads its exits at its next
+;;; boundary and never waits.
+
+(defparameter *exit-wake-coalesce-ms* 2000
+  "How long an idle session's exit wake waits for the session's background
+evaluations still running, so that exits landing together wake one turn. 0
+wakes at once.")
+
+(defvar *exit-wake-holds* (make-hash-table :test #'equal :synchronized t)
+  "Session id -> (DEADLINE . TIMER): the idle wake HOLD-EXIT-WAKE-P is
+holding, until DEADLINE (internal real time), when TIMER wakes it.")
+
+(defvar *exit-wake-retry* 'wake-idle-session
+  "What a held wake's timer calls with the session id when its window closes:
+the idle wake edge (gateway.lisp WAKE-IDLE-SESSION), which claims again.")
+
+(defun drop-exit-wake-hold (session-id)
+  "Forget SESSION-ID's held wake, its timer unscheduled. => NIL."
+  (when-let (hold (sb-ext:with-locked-hash-table (*exit-wake-holds*)
+                    (prog1 (gethash session-id *exit-wake-holds*)
+                      (remhash session-id *exit-wake-holds*))))
+    (ignore-errors (sb-ext:unschedule-timer (cdr hold))))
+  nil)
+
+(defun drop-exit-wake-holds ()
+  "Forget every held wake, each timer unscheduled: the registry is emptied."
+  (mapc #'drop-exit-wake-hold
+        (sb-ext:with-locked-hash-table (*exit-wake-holds*)
+          (alexandria:hash-table-keys *exit-wake-holds*))))
+
+(defun session-evals-running-p (registry session-id)
+  "Whether a background evaluation of SESSION-ID is still running."
+  (do-registry (process registry)
+    thereis (and (equal session-id process.session-id)
+                 process.backgrounded
+                 (eq :running process.status))))
+
+(defun hold-exit-wake-p (registry session-id &aux (now (get-internal-real-time)))
+  "Whether SESSION-ID's idle wake waits for its evaluations still running:
+one of them runs and the window opened by the first claim held has not
+closed. The first hold arms the timer that wakes the session when the window
+closes (*EXIT-WAKE-RETRY*); a claim that does not wait drops the hold."
+  (if (or (not (plusp *exit-wake-coalesce-ms*))
+          (not (session-evals-running-p registry session-id)))
+      (drop-exit-wake-hold session-id)
+      (let ((seconds (/ *exit-wake-coalesce-ms* 1000)))
+        (case (sb-ext:with-locked-hash-table (*exit-wake-holds*)
+                (let ((hold (gethash session-id *exit-wake-holds*)))
+                  (cond ((null hold)
+                         (let ((timer (sb-ext:make-timer
+                                       (lambda ()
+                                         (ignore-errors (funcall *exit-wake-retry* session-id)))
+                                       :thread t :name "exit-wake-hold")))
+                           (setf (gethash session-id *exit-wake-holds*)
+                                 (cons (deadline-after seconds) timer))
+                           (sb-ext:schedule-timer timer seconds)
+                           :held))
+                        ((< now (car hold)) :held)
+                        (t :closed))))
+          (:held t)
+          (t (drop-exit-wake-hold session-id))))))
+
 (defun claim-exit-wakes (registry session-id &optional turn-id)
   "Claim every exit SESSION-ID still owes a read (EXIT-WAKE-DUE-P) whose
 spawning turn completed, or is TURN-ID, the session's running turn. => the
 ids won, in spawn order. A cancelled or failed spawner's exits are never
-claimed: a stopped turn does not come back through the work it left."
-  (loop for entry in (unobserved-exited-evals registry session-id)
-        for spawner = (getf entry :turn-id)
-        when (and (stringp spawner)
-                  (or (equal spawner turn-id)
-                      (equal nlk::+kind-turn-completed+ (nlk::turn-terminal-kind spawner)))
-                  (claim-exit-wake registry (getf entry :id)))
-          collect (getf entry :id)))
+claimed: a stopped turn does not come back through the work it left. The
+idle wake's claim, with no TURN-ID, waits while another of the session's
+background evaluations runs, at most *EXIT-WAKE-COALESCE-MS*
+(HOLD-EXIT-WAKE-P): it answers NIL until the window closes or the last of
+them exits, so exits that land together wake one turn."
+  (let ((ids (loop for entry in (unobserved-exited-evals registry session-id)
+                   for spawner = (getf entry :turn-id)
+                   when (and (stringp spawner)
+                             (or (equal spawner turn-id)
+                                 (equal nlk::+kind-turn-completed+ (nlk::turn-terminal-kind spawner))))
+                     collect (getf entry :id))))
+    (cond ((or turn-id (null ids)) (drop-exit-wake-hold session-id))
+          ((hold-exit-wake-p registry session-id) (setf ids '())))
+    (loop for id in ids
+          when (claim-exit-wake registry id) collect id)))
 
 (defun release-exit-wakes (registry ids)
   "Give back the claimed wakes of IDS that were never read: a turn admitted
@@ -1641,7 +1803,7 @@ each of IDS, as a provider's assistant message would carry them."
 ;;; Mutable material: a form that must outwait the yield window without
 ;;; detaching pushes its operator here in its own quick call first.
 (defparameter *inline-eval-operators*
-  '(eval-await eval-status eval-interrupt list-evals)
+  '(eval-await eval-await-all eval-await-any eval-status eval-interrupt list-evals)
   "Operators whose forms run inline, never backgrounded.")
 
 (defun inline-eval-form-p (form-string)
@@ -1651,7 +1813,7 @@ symbols), and a deliberate park must stay inline regardless."
   ;; Every form of the text is judged, read as the eval tool reads it
   ;; (SNIPPET-FORMS: the parens completed, then READ-SNIPPET-FORMS): a text is
   ;; inline only when all of it is, so no second form rides in behind a
-  ;; first. A form that is not a proper list is none of the four.
+  ;; first. A form that is not a proper list is none of them.
   (when-let (forms (snippet-forms form-string))
     (every (lambda (form)
              (and (typep form '(cons symbol))
@@ -2146,6 +2308,71 @@ after N s] line."
                         answer
                         (format nil "~a~&[exit ~a]" answer status))
                     status))))))))
+
+;;; --- waiting on a condition -------------------------------------------------
+;;; A model waiting on the world -- a deploy to land, a port to open, a file to
+;;; appear -- spent a provider round per look: `sleep 10 && check' as one
+;;; (sh ...) a call, each read and answered at a whole prompt's price, twenty
+;;; to fifty times over. EVAL-WAIT-UNTIL keeps the loop in the image: the
+;;; probes run one after another on the evaluating thread, and the pause
+;;; between two is a condition wait, which an interrupt or a cancel's
+;;; broadcast breaks at once where a shell's sleep would hold its child to the
+;;; end. The form is an ordinary one: inside its call's yield_time_ms its
+;;; answer is the call's, and past it the wait goes on in the background, its
+;;; answer read to the model by the exit wake once the condition holds.
+
+(defconstant +wait-until-max-timeout-ms+ (* 24 60 60 1000)
+  "The longest an EVAL-WAIT-UNTIL probes: a day.")
+
+(defun eval-wait-until (command &key (interval-ms 2000) (timeout-ms 240000) directory)
+  "Run COMMAND as SH runs it, in DIRECTORY when given, every INTERVAL-MS (held
+to 100..60000) until it exits 0, TIMEOUT-MS (held to a day) passes, or the
+turn it waits in is cancelled: one call, and no model round between probes.
+=> (:STATUS S :ATTEMPTS N :ELAPSED-MS MS :EXIT-CODE C :OUTPUT TEXT), S one
+of :MATCHED, :TIMEOUT and :INTERRUPTED, C and TEXT the last probe's status
+and output, its last 4,000 characters."
+  ;; An interrupt (eval-interrupt, a cut call, shutdown) unwinds the wait as
+  ;; it does any form, killing a probe mid-run with SH's own cleanup; on a
+  ;; background evaluation's thread that is the only stop, so the cancel
+  ;; check below reads a turn only where no evaluation is running the wait.
+  ;; Each probe bounds itself to what the timeout has left, so a probe that
+  ;; hangs cannot outlast the wait.
+  (check-type command (or string cons))
+  (check-type interval-ms real)
+  (check-type timeout-ms real)
+  (receipt-call "eval-wait-until" command)
+  (let* ((registry (exec-registry-instance))
+         (interval (max 100 (min 60000 (round interval-ms))))
+         (timeout (max 0 (min +wait-until-max-timeout-ms+ (round timeout-ms))))
+         (started (get-internal-real-time))
+         (deadline (deadline-after (/ timeout 1000)))
+         (turn (and (null *current-exec-process*) *current-durable-turn*))
+         (attempts 0)
+         (output "")
+         (status nil))
+    (labels ((left-seconds ()
+               (/ (max 0 (- deadline (get-internal-real-time))) internal-time-units-per-second))
+             (cancelled-p ()
+               (and turn (nlk:turn-cancellation-requested-p turn)))
+             (answer (verdict &aux (cut (- (length output) 4000)))
+               (list :status verdict
+                     :attempts attempts
+                     :elapsed-ms (elapsed-ms started)
+                     :exit-code status
+                     :output (if (plusp cut)
+                                 (format nil "[~:d earlier character~:p cut]~%~a" cut (subseq output cut))
+                                 output))))
+      (loop
+        (when (cancelled-p) (return (answer :interrupted)))
+        (multiple-value-setq (output status)
+          ;; the call's card names the wait, not each of its probes
+          (let ((*executing-tool-call-id* nil))
+            (sh command :directory directory :timeout (max 1 (ceiling (left-seconds))))))
+        (incf attempts)
+        (when (eql 0 status) (return (answer :matched)))
+        (let ((pause (min (/ interval 1000) (left-seconds))))
+          (unless (plusp pause) (return (answer :timeout)))
+          (exec-wait registry pause 0.025 #'cancelled-p))))))
 
 ;;; --- the strings side-channel and the file verbs -------------------------
 ;;; Literal text used to reach a file only by tunneling JSON -> Lisp string
