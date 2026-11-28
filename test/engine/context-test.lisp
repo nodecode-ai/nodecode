@@ -564,17 +564,62 @@ its round's own line."
   (nlk:observe-context-window-ceiling "belief-p2" "belief-m2" 8000)
   (is (= 8000 (nle::context-window-belief "belief-p2" "belief-m2" 16000 nil))))
 
-(deftest context-estimate-ratio-is-the-newest-measured-prompt ()
+(deftest context-estimate-ratio-takes-a-model-s-first-round-whole ()
   (let ((nle::*context-estimate-calibration* (make-hash-table :test #'equal)))
     (is (= 1.0d0 (nle::context-estimate-ratio "cal-p" "cal-m")))
-    (nle::observe-context-estimate "cal-p" "cal-m" 1000 2000)
+    ;; a denser tokenizer is matched from its first answer
+    (is (= 2.0d0 (nle::observe-context-estimate "cal-p" "cal-m" 1000 2000)))
     (is (= 2.0d0 (nle::context-estimate-ratio "cal-p" "cal-m")))
+    ;; the next blends halfway
     (nle::observe-context-estimate "cal-p" "cal-m" 1000 1000)
-    (is (= 1.0d0 (nle::context-estimate-ratio "cal-p" "cal-m")))
-    ;; the reasoning replayed by
-    ;; a 38-character reference is invisible to chars/4.
-    (nle::observe-context-estimate "cal-p" "cal-m" 22286 92863)
-    (is (= 92863 (round (* 22286 (nle::context-estimate-ratio "cal-p" "cal-m")))))))
+    (is (= 1.5d0 (nle::context-estimate-ratio "cal-p" "cal-m")))
+    ;; counts that measure nothing leave it
+    (is (null (nle::observe-context-estimate "cal-p" "cal-m" 0 1000)))
+    (is (null (nle::observe-context-estimate "cal-p" "cal-m" 1000 nil)))
+    (is (= 1.5d0 (nle::context-estimate-ratio "cal-p" "cal-m")))))
+
+;; An Anthropic round that writes the cache reports input 2, read 2012 and
+;; written 150000; the three together are the prompt (CALL-PROVIDER).
+(deftest context-estimate-ratio-counts-a-cache-write-round-s-whole-prompt ()
+  (let ((nle::*context-estimate-calibration* (make-hash-table :test #'equal)))
+    (nle::observe-context-estimate "cw-p" "cw-m" 130000 (+ 2 2012 150000))
+    (is (< 1.16d0 (nle::context-estimate-ratio "cw-p" "cw-m") 1.18d0)
+        (nle::context-estimate-ratio "cw-p" "cw-m"))))
+
+;; One odd round moves the ratio part of the way, never to what it measured,
+;; and the ordinary rounds after pull it back: a lane's whole inner loop read
+;; as one round's (168x), a cache-write round read without its written share
+;; (0.013x).
+(deftest context-estimate-ratio-resists-a-single-round-s-spike ()
+  (let ((nle::*context-estimate-calibration* (make-hash-table :test #'equal)))
+    (flet ((ratio () (nle::context-estimate-ratio "sp-p" "sp-m"))
+           (observe (estimated measured) (nle::observe-context-estimate "sp-p" "sp-m" estimated measured)))
+      (observe 130000 152014)
+      (observe 1000 168000)
+      (is (< (ratio) 2.6d0) (ratio))
+      (dotimes (i 3) (observe 130000 152014))
+      (is (< (ratio) 1.4d0) (ratio))
+      (observe 130000 2014)
+      (is (> (ratio) 0.75d0) (ratio))
+      (dotimes (i 3) (observe 130000 152014))
+      (is (> (ratio) 1.1d0) (ratio))
+      ;; a first round past the bounds stands at the bound
+      (nle::observe-context-estimate "sp-p2" "sp-m2" 1000 168000)
+      (is (= 4.0d0 (nle::context-estimate-ratio "sp-p2" "sp-m2")))
+      (nle::observe-context-estimate "sp-p3" "sp-m3" 130000 2014)
+      (is (= 0.5d0 (nle::context-estimate-ratio "sp-p3" "sp-m3"))))))
+
+;; A ratio that truly moves is followed: a reasoning item replayed by a
+;; 38-character reference grows it round by round, and the blend is within a
+;; round's growth of it; a sustained one is reached in a few rounds.
+(deftest context-estimate-ratio-follows-a-ratio-that-truly-moves ()
+  (let ((nle::*context-estimate-calibration* (make-hash-table :test #'equal)))
+    (flet ((ratio () (nle::context-estimate-ratio "mv-p" "mv-m")))
+      (loop for true from 2.0d0 to 3.0d0 by 0.25d0
+            do (nle::observe-context-estimate "mv-p" "mv-m" 10000 (round (* 10000 true))))
+      (is (< (abs (- (ratio) 3.0d0)) 0.25d0) (ratio))
+      (dotimes (i 4) (nle::observe-context-estimate "mv-p" "mv-m" 10000 35000))
+      (is (< (abs (- (ratio) 3.5d0)) 0.05d0) (ratio)))))
 
 (deftest context-window-belief-unknown-needs-a-ceiling (with-temp-store ())
   (is (null (nle::context-window-belief "unk-p" "unk-m" nil nil)))

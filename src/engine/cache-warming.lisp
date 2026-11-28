@@ -14,7 +14,10 @@
 ;;;; session. At nine tenths of the lifetime the warmer sends the round's own
 ;;;; request again, byte for byte, with max_tokens 1: the provider reads the
 ;;;; cached prefix, which refreshes it, and answers one token. The next round
-;;;; replaces the warmer, so a session never holds more than one.
+;;;; replaces the warmer, so a session never holds more than one. The
+;;;; lifetime runs from when the request went out, not from when its answer
+;;;; ended: the server reads the prefix as the request arrives, and a round
+;;;; that streamed for two minutes left the entry three to live, not five.
 ;;;;
 ;;;; A refresh is sent only when it pays: its price is a cache read of the
 ;;;; prompt and one output token, against the write the next round saves,
@@ -27,7 +30,12 @@
 ;;;; reads the prefix itself, so a warmer that comes due then waits.
 ;;;;
 ;;;; What a refresh cost is a side call of its session, purpose
-;;;; cache_warming: the usage rollup counts it beside the rounds.
+;;;; cache_warming: the usage rollup counts it beside the rounds. What the
+;;;; warmers met -- armed, refreshed, waited, stopped and why, failed -- is
+;;;; counted in the image (CACHE-WARMING-STATS), and a refresh that fails says
+;;;; so on the serve log: a warmer works on a timer thread, out of every
+;;;; transcript's sight, and one that stood down in silence looked exactly
+;;;; like one that was never armed.
 
 (in-package #:nodecode.evolved)
 
@@ -52,6 +60,9 @@
 (defparameter *cache-warming-minimum-saving* 0.05
   "US dollars a refresh must be expected to save to be sent.")
 
+(defparameter *cache-warming-wait-seconds* 30
+  "How soon a warmer that came due while a round was on the wire looks again.")
+
 (defstruct (cache-warmer (:conc-name warmer-))
   "One session's armed refresh: the round it repeats and when it went."
   session-id
@@ -62,6 +73,10 @@
   ;; the round's exact request octets, max_tokens already 1
   body
   provider model
+  ;; the session's own pick, (PROVIDER MODEL), as it stood when the round went
+  ;; out: a round a failover or an alias sent under another name is still the
+  ;; session's, and only a pick that changed since moved it
+  selection
   ;; seconds the shortest cache entry the request wrote lives
   ttl
   ;; prompt tokens the round reported: fresh, read and written
@@ -78,6 +93,33 @@
   "Session id -> how many of its provider rounds are on the wire.")
 
 (defvar *cache-warming-lock* (bt2:make-lock :name "nodecode-cache-warming"))
+
+;;; --- what the warmers met ---------------------------------------------------
+;;; Nothing in either is the prompt: an outcome is a keyword, a failure its
+;;; condition's type and, for a provider's refusal, the status and the
+;;; provider's own clipped words. In-image, like the warmers themselves.
+
+(defvar *cache-warming-tally* (make-hash-table :test #'eq :synchronized t)
+  "Outcome keyword -> how many times this image's warmers met it.")
+
+(defvar *cache-warming-last-failure* nil
+  "The newest refresh that failed, (:AT UNIVERSAL-TIME :SESSION-ID ID
+:PROVIDER P :MODEL M :ERROR TEXT), or NIL.")
+
+(defun tally-cache-warming (outcome)
+  "Count one OUTCOME a warmer met. => the count now."
+  (sb-ext:with-locked-hash-table (*cache-warming-tally*)
+    (incf (gethash outcome *cache-warming-tally* 0))))
+
+(defun cache-warming-stats ()
+  "What this image's warmers met: (:COUNTS ((OUTCOME . COUNT) ...) :LAST-FAILURE
+PLIST), the counts most frequent first. Arming reads :ARMED or :UNARMED-*,
+a warmer that came due :REFRESHED, :WAITED, :FAILED or the :STOP-* that
+ended it."
+  (list :counts (sort (sb-ext:with-locked-hash-table (*cache-warming-tally*)
+                        (alexandria:hash-table-alist *cache-warming-tally*))
+                      #'> :key #'cdr)
+        :last-failure *cache-warming-last-failure*))
 
 ;;; --- the request ----------------------------------------------------------
 
@@ -169,12 +211,13 @@ max_tokens, or thinking on a token budget."
              :mode))
       "idle"))
 
-(defun cache-warming-delay (ttl)
-  "Seconds after a read that a cache entry living TTL seconds is refreshed, or
-NIL when it lives too briefly to."
-  (when (> ttl *cache-warming-margin-seconds*)
-    (max 1 (floor (min (* ttl *cache-warming-delay-fraction*)
-                       (- ttl *cache-warming-margin-seconds*))))))
+(defun cache-warming-delay (ttl &optional (age 0))
+  "Seconds from now that a cache entry living TTL seconds, read AGE seconds
+ago, is refreshed, or NIL when what it has left is too brief to."
+  (when (> (- ttl age) *cache-warming-margin-seconds*)
+    (max 1 (floor (- (min (* ttl *cache-warming-delay-fraction*)
+                          (- ttl *cache-warming-margin-seconds*))
+                     age)))))
 
 (defun cache-warming-saving (price prompt-tokens phase)
   "The US dollars a refresh of a PROMPT-TOKENS prompt is expected to save in
@@ -206,11 +249,13 @@ session's -- its timer unscheduled."
     (setf (warmer-timer warmer) timer)
     (sb-ext:schedule-timer timer seconds)))
 
-(defun arm-cache-warming (&key session-id turn lane context request-json usage provider model)
+(defun arm-cache-warming (&key session-id turn lane context request-json usage provider model sent-ms)
   "After a round's request went out and answered: arm SESSION-ID's warmer to
 repeat REQUEST-JSON on LANE with CONTEXT before its cache entry expires,
-replacing the one an earlier round armed. A request that placed no
-breakpoint, or that cannot be repeated (WARMING-REQUEST), leaves the session
+replacing the one an earlier round armed. SENT-MS, the internal real time in
+milliseconds the request went out (ELAPSED-MS 0), is when the entry was read;
+without it, now. A request that placed no breakpoint, that cannot be repeated
+(WARMING-REQUEST), or whose round outlived its entry leaves the session
 unarmed."
   (when session-id
     (let* ((body (and (typep request-json 'nlk:octets) usage lane (warming-request request-json)))
@@ -218,17 +263,29 @@ unarmed."
            (prompt (and usage (+ (or (provider-usage-input-tokens usage) 0)
                                  (or (provider-usage-cached-input-tokens usage) 0)
                                  (or (provider-usage-cache-write-tokens usage) 0))))
-           (delay (and ttl (cache-warming-delay ttl))))
+           (age (if (integerp sent-ms) (/ (max 0 (- (elapsed-ms 0) sent-ms)) 1000) 0))
+           (delay (and ttl (cache-warming-delay ttl age))))
       (disarm-cache-warmer session-id)
-      (when (and body delay (plusp prompt))
-        (let ((now (get-universal-time)))
-          (bt2:with-lock-held (*cache-warming-lock*)
-            (let ((warmer (make-cache-warmer :session-id session-id :turn turn :lane lane :context context
-                                             :body body :provider provider :model model :ttl ttl
-                                             :prompt-tokens prompt :armed-at now :refreshed-at now)))
-              (setf (gethash session-id *cache-warmers*) warmer)
-              (schedule-cache-warmer warmer delay)
-              warmer)))))))
+      (if (and body delay (plusp prompt))
+          (let ((now (get-universal-time))
+                ;; read before the lock: the store answers on its own
+                (selection (ignore-errors
+                            (multiple-value-list (nlk:session-model-selection session-id)))))
+            (tally-cache-warming :armed)
+            (bt2:with-lock-held (*cache-warming-lock*)
+              (let ((warmer (make-cache-warmer :session-id session-id :turn turn :lane lane :context context
+                                               :body body :provider provider :model model
+                                               :selection selection :ttl ttl
+                                               :prompt-tokens prompt :armed-at now :refreshed-at now)))
+                (setf (gethash session-id *cache-warmers*) warmer)
+                (schedule-cache-warmer warmer delay)
+                warmer)))
+          (progn
+            (tally-cache-warming (cond ((not (typep request-json 'nlk:octets)) :unarmed-no-request)
+                                       ((not (and usage (plusp prompt))) :unarmed-no-usage)
+                                       ((null body) :unarmed-unrepeatable)
+                                       (t :unarmed-outlived)))
+            nil)))))
 
 (defmacro with-round-in-flight ((session-id) &body body)
   "Run BODY counted as one of SESSION-ID's rounds on the wire: a warmer that
@@ -248,32 +305,49 @@ comes due meanwhile waits, since the round reads the cached prefix itself."
   ":STREAMING while the turn that sent WARMER's round is still open, else :IDLE."
   (if (ignore-errors (turn-still-open-p (warmer-turn warmer))) :streaming :idle))
 
+(defun cache-warming-moved-p (warmer)
+  "True when WARMER's session picked a model since its round went out: its
+pick names one that is neither the round's own nor the pick it had then."
+  (multiple-value-bind (provider model)
+      (ignore-errors (nlk:session-model-selection (warmer-session-id warmer)))
+    (and model
+         (not (and (equal provider (warmer-provider warmer))
+                   (equal model (warmer-model warmer))))
+         (not (equal (list provider model) (warmer-selection warmer))))))
+
 (defun cache-warming-verdict (warmer &optional (now (get-universal-time)))
-  "=> (values ACTION PHASE SAVING): what WARMER does now -- :WARM, :WAIT (a
-round is on the wire) or :STOP -- in PHASE, expecting SAVING dollars."
+  "=> (values ACTION PHASE SAVING REASON): what WARMER does now -- :WARM, :WAIT
+(a round is on the wire) or :STOP -- in PHASE, expecting SAVING dollars;
+REASON names a :STOP's cause: :STOP-OFF, :STOP-SETTLED (streaming mode, the
+turn ended), :STOP-AGED, :STOP-MOVED (the session picked another model) or
+:STOP-UNPROFITABLE."
   (let* ((phase (cache-warming-phase warmer))
          (mode (cache-warming-mode))
          (saving (cache-warming-saving (ignore-errors (model-price (warmer-model warmer) (warmer-provider warmer)))
-                                       (warmer-prompt-tokens warmer) phase)))
-    (values
-     (cond ((or (equal mode "off") (and (equal mode "streaming") (eq phase :idle))) :stop)
-           ((> (- now (warmer-armed-at warmer)) (getf *cache-warming-max-age-seconds* phase)) :stop)
-           ((plusp (gethash (warmer-session-id warmer) *rounds-in-flight* 0)) :wait)
-           ((multiple-value-bind (provider model)
-                (ignore-errors (nlk:session-model-selection (warmer-session-id warmer)))
-              (and model (not (and (equal provider (warmer-provider warmer))
-                                   (equal model (warmer-model warmer))))))
-            :stop)
-           ((or (null saving) (< saving *cache-warming-minimum-saving*)) :stop)
-           (t :warm))
-     phase saving)))
+                                       (warmer-prompt-tokens warmer) phase))
+         (reason (cond ((equal mode "off") :stop-off)
+                       ((and (equal mode "streaming") (eq phase :idle)) :stop-settled)
+                       ((> (- now (warmer-armed-at warmer)) (getf *cache-warming-max-age-seconds* phase))
+                        :stop-aged)
+                       ((plusp (gethash (warmer-session-id warmer) *rounds-in-flight* 0)) nil)
+                       ((cache-warming-moved-p warmer) :stop-moved)
+                       ((or (null saving) (< saving *cache-warming-minimum-saving*)) :stop-unprofitable))))
+    (values (cond (reason :stop)
+                  ((plusp (gethash (warmer-session-id warmer) *rounds-in-flight* 0)) :wait)
+                  (t :warm))
+            phase saving reason)))
 
 (defun refresh-prompt-cache (warmer)
   "Send WARMER's request once, max_tokens 1, on its own lane and context, and
 record what it cost as a side call of its session, purpose cache_warming.
 => (values USAGE FINISH-REASON)."
+  ;; On a timer thread, whose bindings are the image's: the target rebound to
+  ;; the round's, as CALL-PROVIDER bound it around the lane. Never the round's
+  ;; turn: a refresh is no round of it, and records nothing in its transcript.
   (multiple-value-bind (message usage finish-reason)
-      (let ((*replay-request-json* (warmer-body warmer)))
+      (let ((*replay-request-json* (warmer-body warmer))
+            (*provider* (warmer-provider warmer))
+            (*model* (warmer-model warmer)))
         (funcall (warmer-lane warmer) (warmer-context warmer) :on-part nil))
     (declare (ignore message))
     (record-side-call "cache_warming" (warmer-session-id warmer)
@@ -281,24 +355,66 @@ record what it cost as a side call of its session, purpose cache_warming.
                       usage finish-reason nil)
     (values usage finish-reason)))
 
-(defun fire-cache-warmer (warmer)
+(defun cache-warming-failure-text (condition)
+  "CONDITION as the serve log reads a failed refresh: its type, and for a
+provider's refusal its status and the provider's own words, clipped. Never
+the condition printed whole: a Lisp error can print the context it was handed."
+  (if (typep condition 'provider-error)
+      (format nil "~(~a~)~@[ ~d~]: ~a" (type-of condition) (ignore-errors (provider-error-status condition))
+              (nlk:clip (substitute #\Space #\Newline (or (ignore-errors (provider-error-detail condition)) ""))
+                        200))
+      (format nil "~(~a~)" (type-of condition))))
+
+(defun cache-warming-failed (warmer condition)
+  "Stand WARMER down after its refresh signalled CONDITION, and say so: the
+tally, the newest failure, a line on the serve log."
+  ;; Not retried: the next real round arms again. Nothing here may signal: a
+  ;; timer thread has no handler above this one.
+  (ignore-errors
+   (let ((text (cache-warming-failure-text condition)))
+     (tally-cache-warming :failed)
+     (setf *cache-warming-last-failure*
+           (list :at (get-universal-time) :session-id (warmer-session-id warmer)
+                 :provider (warmer-provider warmer) :model (warmer-model warmer) :error text))
+     (format *error-output* "~&;; cache warming: the refresh of session ~a on ~a/~a failed, ~
+                             its warmer stands down until the next round (~a)~%"
+             (warmer-session-id warmer) (warmer-provider warmer) (warmer-model warmer) text)
+     (note-phase "cache-warming failed session=~a ~a" (warmer-session-id warmer) text)))
+  (ignore-errors (disarm-cache-warmer (warmer-session-id warmer) warmer)))
+
+(defun fire-cache-warmer (warmer &aux (session-id (warmer-session-id warmer)))
   "WARMER's timer: refresh its session's prompt cache when that pays, then
 schedule the next refresh; stop when it no longer does."
   (handler-case
-      (when (eq warmer (gethash (warmer-session-id warmer) *cache-warmers*))
-        (let ((action (cache-warming-verdict warmer)))
+      (when (eq warmer (gethash session-id *cache-warmers*))
+        (multiple-value-bind (action phase saving reason) (cache-warming-verdict warmer)
+          (declare (ignore saving))
           (ecase action
-            (:stop (disarm-cache-warmer (warmer-session-id warmer) warmer))
-            ;; the round on the wire reads the prefix; look again a lifetime's
-            ;; refresh later, unless that round arms a warmer of its own first
-            (:wait (schedule-cache-warmer warmer (cache-warming-delay (warmer-ttl warmer))))
+            (:stop
+             (tally-cache-warming reason)
+             (note-phase "cache-warming stop session=~a ~(~a~) phase=~(~a~)" session-id reason phase)
+             (disarm-cache-warmer session-id warmer))
+            ;; The round on the wire reads the prefix itself; look again
+            ;; soon. When it lands it arms a warmer of its own, and this one
+            ;; is no longer the session's; when it fails, the entry it read
+            ;; at its start is still fresh enough to refresh.
+            (:wait
+             (tally-cache-warming :waited)
+             (schedule-cache-warmer warmer (min *cache-warming-wait-seconds*
+                                                (cache-warming-delay (warmer-ttl warmer)))))
             (:warm
-             (progn
+             (let ((started (get-internal-real-time)))
                (refresh-prompt-cache warmer)
+               (tally-cache-warming :refreshed)
                (incf (warmer-refreshes warmer))
                (setf (warmer-refreshed-at warmer) (get-universal-time))
-               (bt2:with-lock-held (*cache-warming-lock*)
-                 (when (eq warmer (gethash (warmer-session-id warmer) *cache-warmers*))
-                   (schedule-cache-warmer warmer (cache-warming-delay (warmer-ttl warmer))))))))))
-    ;; a refresh that fails is not retried: the next real round arms again
-    (error () (disarm-cache-warmer (warmer-session-id warmer) warmer))))
+               (note-phase "cache-warming refreshed session=~a phase=~(~a~) n=~d"
+                           session-id phase (warmer-refreshes warmer))
+               ;; the refresh read the entry as it went out, not as it ended
+               (let ((next (cache-warming-delay (warmer-ttl warmer) (/ (elapsed-ms started) 1000))))
+                 (unless (bt2:with-lock-held (*cache-warming-lock*)
+                           (when (and next (eq warmer (gethash session-id *cache-warmers*)))
+                             (schedule-cache-warmer warmer next)
+                             t))
+                   (disarm-cache-warmer session-id warmer))))))))
+    (error (condition) (cache-warming-failed warmer condition))))

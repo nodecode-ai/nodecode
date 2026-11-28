@@ -11,7 +11,7 @@ summary: "The eval tool, its helpers, and how a definition is kept, held, skippe
 | Argument | Type | Does |
 | --- | --- | --- |
 | `form` | string, required | One or more forms, evaluated in order. |
-| `yield_time_ms` | integer | Milliseconds to wait before the form continues in the background. Default 10000. Maximum 600000. |
+| `yield_time_ms` | integer | Milliseconds to wait before the form continues in the background. Default 30000. Maximum 600000. |
 | `strings` | object of strings | Named literal texts. Read one inside the form with `($ "name")`. |
 
 A multi-line cell may leave parens open. Its indentation closes them. A one-line cell must close its own.
@@ -82,7 +82,7 @@ The harness reads the exit for the model. It does so in the same turn, or in a n
 | --- | --- |
 | `(list-evals)` | Lists this image's background evals. |
 | `(eval-status N)` | Returns the output since the last look. Adds the value and exit code once exited. |
-| `(eval-await N)` | Waits for new output or the exit. Waits at most the calling cell's `yield_time_ms`. |
+| `(eval-await N)` | Waits for new output or the exit. Waits at most the calling cell's `yield_time_ms` when the wait is the whole cell, and at most 4 minutes inside a longer form. |
 | `(eval-await N :until-exit t)` | Waits for the exit only. |
 | `(eval-interrupt N)` | Aborts the eval. |
 | `(eval-interrupt N :force t)` | Terminates its thread. Use when the form traps the abort. |

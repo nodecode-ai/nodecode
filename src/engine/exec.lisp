@@ -26,7 +26,21 @@
 
 (defconstant +exec-max-output-bytes+ (* 1024 1024)
   "Total retained output bytes per process; older bytes drop from the front.")
-(defconstant +exec-default-poll-yield-ms+ 600000)
+;;; The two default waits are set against what a wait costs. A form still
+;;; running when its call's window closes answers "running", and the model
+;;; spends a round reading that and another reading the exit: most forms that
+;;; outlive ten seconds are done inside thirty, so thirty is the call's window.
+;;; A park that outlives Anthropic's five-minute prompt cache sends the next
+;;; round into an expired entry, the whole prompt written again at 1.25x input:
+;;; so a park no caller bounded wakes inside four minutes, and only a window a
+;;; caller names reaches the ten-minute ceiling (CLAMP-EXEC-YIELD).
+(defconstant +exec-default-yield-ms+ 30000
+  "The eval call's yield window when the call names no yield_time_ms.")
+(defconstant +exec-default-poll-yield-ms+ 240000
+  "The window a park no caller bounded honours: under the prompt cache's five
+minutes.")
+(defconstant +exec-max-yield-ms+ 600000
+  "The longest window any park honours, a caller's own included.")
 
 ;;; --- octet and text plumbing ----------------------------------------------
 
@@ -1127,12 +1141,12 @@ wait thread and must not hold the lock)."
 
 (defun clamp-exec-yield (requested default)
   "The window a park honours: REQUESTED when the call named one, else
-DEFAULT, never past ten minutes, past what the running turn's budget has
-left (meter.lisp BUDGET-REMAINING-MS), nor under 50 ms."
+DEFAULT, never past ten minutes (+EXEC-MAX-YIELD-MS+), past what the running
+turn's budget has left (meter.lisp BUDGET-REMAINING-MS), nor under 50 ms."
   ;; Every park in this file measures against it, so no wait outlasts the
   ;; turn's budget.
-  (max 50 (min 600000
-               (or (budget-remaining-ms) 600000)
+  (max 50 (min +exec-max-yield-ms+
+               (or (budget-remaining-ms) +exec-max-yield-ms+)
                (if (integerp requested) requested default))))
 
 (defun running-shell-metadata (id command)
@@ -1415,9 +1429,10 @@ the last lines its (sh ...) child had written."
 
 ;;; A deliberate park (EVAL-AWAIT) adopts it as the default bound, so an await
 ;;; honors the same yield window the tool schema promises for every other form
-;;; instead of silently parking to the ten-minute default — 10000 when the
-;;; call left yield_time_ms unset, as the schema says. NIL outside a tool
-;;; call — the operators then keep their own defaults.
+;;; instead of silently parking to the poll default (+EXEC-DEFAULT-POLL-YIELD-MS+)
+;;; - +EXEC-DEFAULT-YIELD-MS+ when the call left yield_time_ms unset, as the
+;;; schema says. NIL outside a tool call - the operators then keep their own
+;;; defaults.
 (defvar *exec-tool-yield-ms* nil
   "The executing eval call's effective yield_time_ms, bound around inline
 operator dispatch.")
@@ -1728,7 +1743,7 @@ yield-and-background lifecycle."
   ;; left for the session's tables (its capture), NIL for a snippet still
   ;; running — its wake files it — and for one that captured nothing.
   (if (inline-eval-form-p form)
-      (let ((*exec-tool-yield-ms* (if (integerp yield-ms) yield-ms 10000))
+      (let ((*exec-tool-yield-ms* (if (integerp yield-ms) yield-ms +exec-default-yield-ms+))
             (*eval-strings* strings)
             (*read-is-the-snippet* (= 1 (length (snippet-forms form)))))
         (bind (((capture text error-p) (call-snippet-captured (lambda () (eval-string form))))
@@ -1779,7 +1794,7 @@ yield-and-background lifecycle."
              :tool-call-id (or *executing-tool-call-id* ""))
           (unwind-protect
                (progn
-                 (exec-park-until registry id (clamp-exec-yield yield-ms 10000))
+                 (exec-park-until registry id (clamp-exec-yield yield-ms +exec-default-yield-ms+))
                  (let ((snapshot (exec-snapshot-since registry id 0)))
                    (if (null snapshot)
                        (failure "ERROR: background evaluation vanished")
@@ -1833,7 +1848,7 @@ yield-and-background lifecycle."
                             ;; what its (sh ...) child wrote so far: a
                             ;; command's capture is its value, read at exit
                             :opt "shell_output" (getf snapshot :shell-output)
-                            "message" "Form is still evaluating in the background. Do not wait for it: go on with anything else, or end your turn — when the evaluation exits, the harness reads it for you with an (eval-status ID) call whose result carries its remaining output and value: in this turn, after the calls running then, or, once the turn has ended, in a turn that wakes this session. Meanwhile (eval-status ID) is one non-blocking look, :SHELL-OUTPUT in it what its (sh ...) child wrote since the last; (list-evals) lists evaluations; (eval-interrupt ID) aborts one ((eval-interrupt ID :force t) if it traps the soft abort). (eval-await ID) parks at most the yield_time_ms of the call it runs in (10000 when unset), and only when a short wait beats ending the turn — never park a long window.")))))))
+                            "message" "Form is still evaluating in the background. Do not wait for it: go on with anything else, or end your turn - when the evaluation exits, the harness reads it for you with an (eval-status ID) call whose result carries its remaining output and value: in this turn, after the calls running then, or, once the turn has ended, in a turn that wakes this session. Meanwhile (eval-status ID) is one non-blocking look, :SHELL-OUTPUT in it what its (sh ...) child wrote since the last; (list-evals) lists evaluations; (eval-interrupt ID) aborts one ((eval-interrupt ID :force t) if it traps the soft abort). (eval-await ID) parks at most the yield_time_ms of the call it runs in (30000 when unset), and only when a short wait beats ending the turn - never park a long window.")))))))
             ;; A cancel that cut this call takes its evaluation with it.
             ;; The cancel reaches a parked call as the worker's unwind
             ;; (WITH-CANCELLABLE-WAIT's throw) or as the park's wake, and
@@ -1912,6 +1927,8 @@ children files on Linux, through one process table elsewhere."
                                                    (ppcre:all-matches-as-strings "\\d+" out))
                           by #'cddr collect (cons id ppid)))))
          (frontier (list pid)) (found '()))
+    ;; read only where no children files answer (#-linux below)
+    (declare (ignorable table))
     (flet ((children (parent)
              ;; a parent's direct children: the union over its threads' children files
              #+linux (ignore-errors
@@ -2783,7 +2800,7 @@ nothing, which is no fence's to repeat."
                               "description" "One or more Common Lisp forms, evaluated in order. Multi-line welcome: parens a multi-line snippet leaves open are closed by its indentation; a one-line snippet must close its own.")
                       "yield_time_ms" (make-json-object
                                        "type" "integer"
-                                       "description" "Milliseconds to wait before the form continues in the background (never killed; the harness reads its exit to you when it lands). Default 10000, max 600000; also bounds an (eval-await N) park.")
+                                       "description" "Milliseconds to wait before the form continues in the background (never killed; the harness reads its exit to you when it lands). Default 30000, max 600000; also bounds an (eval-await N) park.")
                       "strings" (make-json-object
                                  "type" "object"
                                  "additionalProperties" (make-json-object

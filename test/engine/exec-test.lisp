@@ -676,17 +676,58 @@ completed. BODY runs with SID bound."
       ;; An explicit :yield-ms in the form still outranks the tool window.
       (await "(eval-await ~d :yield-ms 100 :until-exit t)" 600000))))
 
-;; With no yield_time_ms the call's window is the schema's 10000, and a bare
-;; (eval-await N) inside it parks that long at most, never the ten-minute
-;; operator default.
+;; With no yield_time_ms the call's window is the schema's 30000: a bare
+;; (eval-await N) inside it waits out a form that takes twelve seconds, which
+;; the old ten-second default answered "running" and left to a second round.
 (deftest inline-eval-await-parks-the-default-window-when-the-call-names-none (with-exec-registry (registry))
   (shadowing-import 'nle::eval-await '#:nodecode.evolved)
-  (let* ((id (spawn-test-eval registry :linger 30))
+  (let* ((id (spawn-test-eval registry :linger 12))
          (start (get-internal-real-time))
          (result (nle::background-capable-eval (format nil "(eval-await ~d :until-exit t)" id) nil))
          (elapsed-ms (round (* 1000 (- (get-internal-real-time) start)) internal-time-units-per-second)))
-    (is (< 8000 elapsed-ms 15000) elapsed-ms)
-    (is (search ":RUNNING" (string-upcase result)))))
+    (is (< 11000 elapsed-ms 25000) elapsed-ms)
+    (is (search ":EXITED" (string-upcase result)) result)))
+
+;; The windows every park is given, read at the park itself: thirty seconds for
+;; a call that names none, inline or backgrounded; four minutes, under the
+;; prompt cache's five, for an await no caller bounded; a caller's own window
+;; as it asked, up to the ten-minute ceiling.
+(deftest every-park-gets-its-default-window-and-a-named-one-is-honoured (with-exec-registry (registry))
+  (shadowing-import 'nle::eval-await '#:nodecode.evolved)
+  (is (= 30000 nle::+exec-default-yield-ms+))
+  (is (= 240000 nle::+exec-default-poll-yield-ms+))
+  (is (= 600000 nle::+exec-max-yield-ms+))
+  (let ((id (spawn-test-eval registry :linger 30))
+        (windows '()))
+    (with-stubbed-fdefinition (nle::exec-park-until (registry id window &key cursor)
+                                (push window windows)
+                                nil)
+      (flet ((window-of (thunk)
+               (setf windows '())
+               (funcall thunk)
+               ;; the call's own park, the first it made
+               (car (last windows))))
+        ;; a call that names no window, an inline await in it and a form's own
+        (is (= 30000 (window-of (lambda () (nle::background-capable-eval (format nil "(eval-await ~d)" id) nil)))))
+        (is (= 30000 (window-of (lambda () (nle::background-capable-eval "(progn (sleep 0.05) 1)" nil)))))
+        ;; the window a call names
+        (is (= 45000 (window-of (lambda () (nle::background-capable-eval "(progn (sleep 0.05) 1)" 45000)))))
+        ;; an await no call bounds wakes under the five-minute prompt cache
+        (is (= 240000 (window-of (lambda () (nle::eval-await id)))))
+        ;; a named window up to the ceiling, and no further
+        (is (= 600000 (window-of (lambda () (nle::eval-await id :yield-ms 600000)))))
+        (is (= 600000 (window-of (lambda () (nle::eval-await id :yield-ms 900000)))))))))
+
+;; The model reads the windows in the eval tool's schema and in (help :eval):
+;; both say what the constants are.
+(deftest the-eval-schema-and-help-say-the-default-windows ()
+  (let ((yield (gethash "description"
+                        (gethash "yield_time_ms"
+                                 (gethash "properties" (getf (second (nle::find-tool "eval")) :parameters)))))
+        (help (cddr (assoc :eval nle::*help-topics*))))
+    (is (search (format nil "Default ~d, max ~d" nle::+exec-default-yield-ms+ nle::+exec-max-yield-ms+) yield) yield)
+    (is (search (format nil "(default ~d, at most ~d)" nle::+exec-default-yield-ms+ nle::+exec-max-yield-ms+) help))
+    (is (search (format nil "(~d when unset)" nle::+exec-default-yield-ms+) help))))
 
 ;; The look from the turn that backgrounded an evaluation says to end the
 ;; turn; a later turn's look — a wake's opener — is no poll.
