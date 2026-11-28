@@ -211,7 +211,7 @@ renderer, the program loop.")
    #:open-store #:close-store #:store-path #:store-open-p #:after-commit
    ;; --- durable session-state KV + harness sections (C1) ---
    #:session-state-put #:session-state-get
-   #:session-state-delete
+   #:session-state-delete #:prune-session-state-events #:reclaim-store-pages
    #:set-harness-section #:get-harness-section #:clear-harness-section
    #:list-harness-sections #:harness-section-block
    #:session-state-quota-exceeded #:state-value-too-large
