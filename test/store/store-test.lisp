@@ -372,7 +372,7 @@ must leave the image as found."
                         (sb-ext:generation-minimum-age-before-gc g) age))))))
 
 (defun stop-idle-collection (&aux (timer nlk::*idle-timer*))
-  (when timer (sb-ext:unschedule-timer timer) (setf nlk::*idle-timer* nil)))
+  (when timer (nlk:cancel-timer timer) (setf nlk::*idle-timer* nil)))
 
 (defmacro with-idle-collection ((interval) &body body)
   "Run BODY with the idle collector running at INTERVAL, stopped on the way
@@ -600,8 +600,48 @@ nursery collections on. => that generation's size while they were live."
   ;; launch ever collects while idle.
   (nlk:with-cleanup ((stop-idle-collection))
     (nlk:collect-while-idle 60)
-    (sb-ext:unschedule-timer nlk::*idle-timer*)
-    (is (sb-ext:timer-scheduled-p (nlk:collect-while-idle 60)) "armed again")))
+    (nlk:cancel-timer nlk::*idle-timer*)
+    (is (nlk:timer-armed-p (nlk:collect-while-idle 60)) "armed again")))
+
+(deftest thread-timer-fires-without-arming-sigalrm ()
+  ;; Organism timers run from a dedicated scheduler thread so SIGALRM never
+  ;; interrupts foreign code holding libmalloc's lock (OpenSSL, SQLite).
+  (let ((fired (bt2:make-semaphore :name "test-thread-timer-fired"))
+        (seen-name nil)
+        (timer nil))
+    (nlk:with-cleanup ((nlk:cancel-timer timer))
+      (setf timer (nlk:thread-timer (lambda ()
+                                      (setf seen-name (sb-thread:thread-name sb-thread:*current-thread*))
+                                      (bt2:signal-semaphore fired))
+                                    "test-no-sigalrm" 0.02))
+      (is (nlk:timer-armed-p timer) "timer reports armed before firing")
+      (is (null (sb-ext:list-all-timers)) "no SBCL SIGALRM timer is scheduled")
+      #-win32 (is (equal '(t 0 0 0 0) (multiple-value-list (sb-unix:unix-getitimer :real))) "ITIMER_REAL stays zero")
+      (is (bt2:wait-on-semaphore fired :timeout 5) "callback fires on its own thread")
+      (is (equal "Timer test-no-sigalrm" seen-name) "callback thread carries Timer prefix")
+      (is (not (nlk:timer-armed-p timer)) "one-shot timer disarms after firing"))))
+
+(deftest thread-timer-cancel-and-repeat ()
+  ;; Cancelling a one-shot prevents it from running; repeating timers fire
+  ;; repeatedly and stop cleanly once cancelled.
+  (let ((cancelled-fired nil)
+        (count 0)
+        (enough (bt2:make-semaphore :name "test-repeat-enough"))
+        (one-shot nil)
+        (repeating nil))
+    (nlk:with-cleanup ((nlk:cancel-timer one-shot) (nlk:cancel-timer repeating))
+      (setf one-shot (nlk:thread-timer (lambda () (setf cancelled-fired t)) "test-cancelled" 0.05))
+      (nlk:cancel-timer one-shot)
+      (is (not (nlk:timer-armed-p one-shot)) "cancelled timer is unarmed")
+      (setf repeating (nlk:thread-timer (lambda ()
+                                          (when (= (incf count) 2)
+                                            (bt2:signal-semaphore enough)))
+                                        "test-repeating" 0.01 :repeat-interval 0.02))
+      (is (bt2:wait-on-semaphore enough :timeout 5) "repeating timer fires twice")
+      (nlk:cancel-timer repeating)
+      (is (not (nlk:timer-armed-p repeating)) "cancelled repeating timer is unarmed")
+      (sleep 0.08)
+      (is (null cancelled-fired) "cancelled one-shot never ran"))))
 
 (deftest a-long-quiet-empties-the-nursery-to-a-collection-that-returns-its-pages
     (with-saved-globals ((nlk::*idle-checks* 4) nlk::*idle-consed-at* (nlk::*idle-input-at* nil)

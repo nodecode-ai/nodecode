@@ -239,15 +239,14 @@ session's -- its timer unscheduled."
     (let ((armed (gethash session-id *cache-warmers*)))
       (when (and armed (or (null warmer) (eq armed warmer)))
         (when (warmer-timer armed)
-          (ignore-errors (sb-ext:unschedule-timer (warmer-timer armed))))
+          (cancel-timer (warmer-timer armed)))
         (remhash session-id *cache-warmers*)))))
 
 (defun schedule-cache-warmer (warmer seconds)
   "Fire WARMER SECONDS from now, on a thread of its own."
-  (let ((timer (sb-ext:make-timer (lambda () (fire-cache-warmer warmer))
-                                  :thread t :name "nodecode-cache-warming")))
-    (setf (warmer-timer warmer) timer)
-    (sb-ext:schedule-timer timer seconds)))
+  (setf (warmer-timer warmer)
+        (thread-timer (lambda () (fire-cache-warmer warmer))
+                      "nodecode-cache-warming" seconds)))
 
 (defun arm-cache-warming (&key session-id turn lane context request-json usage provider model sent-ms)
   "After a round's request went out and answered: arm SESSION-ID's warmer to

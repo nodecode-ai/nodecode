@@ -271,6 +271,7 @@ renderer, the program loop.")
    ;; Full GC is forced where a pause is invisible: after a provider request is
    ;; dispatched, before the response lands.
    #:cap-nursery #:with-nursery #:*shell-nursery* #:cap-garbage #:release-card-marks #:trim-memory #:collect-while-idle
+   #:thread-timer #:cancel-timer #:timer-armed-p
    #:note-operator-input
    ;; One line per boot landmark when NODECODE_PHASE_LOG names a file.
    #:note-boot-phase #:note-phase #:await-warm-verification
