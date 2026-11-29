@@ -247,10 +247,9 @@ LISTEN-HOST took, both closed on the way out."
   ;; them on top of the default location; a release that carries none loads
   ;; nothing more, and a file OpenSSL refuses leaves no error queued for the
   ;; next call on the thread to read as its own.
-  (is-present (bundle (find-if #'probe-file '("/etc/ssl/certs/ca-certificates.crt"
-                                              "/etc/pki/tls/certs/ca-bundle.crt"
-                                              "/etc/ssl/ca-bundle.pem" "/etc/ssl/cert.pem")))
-    "a CA bundle to carry"
+  ;; The bundle is the suite's own one-certificate CA (test/engine), so the
+  ;; test needs no system bundle, which Windows has none of.
+  (let ((bundle (asdf:system-relative-pathname :nodecode "test/engine/loopback-ca.pem")))
     (with-temp-trees ((release "release"))
       (is (null (nlk::carried-roots release)) "a release without lib/cert.pem carries no roots")
       (let ((carried (merge-pathnames "lib/cert.pem" release)))
@@ -263,7 +262,7 @@ LISTEN-HOST took, both closed on the way out."
                (is (null (nlk::add-carried-roots context nil)) "no bundle, nothing loaded")
                (is (zerop (context-root-count context)) "an empty store stays empty")
                (is (eq t (nlk::add-carried-roots context (nlk::carried-roots release))) "the carried bundle loads")
-               (is (< 100 (context-root-count context)) "its roots are in the store")
+               (is (= 1 (context-root-count context)) "its root is in the store")
                (let ((junk (merge-pathnames "junk.pem" release)))
                  (with-open-file (out junk :direction :output :if-exists :supersede)
                    (write-string "no certificate here" out))
