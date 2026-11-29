@@ -231,6 +231,46 @@ LISTEN-HOST took, both closed on the way out."
             (two (cl+ssl:make-context :verify-location bundle)))
         (is (not (cffi:pointer-eq one two)) "a named location is fresh: its file may change")))))
 
+(defun context-root-count (context)
+  "How many certificates and CRLs CONTEXT's store holds."
+  (cffi:foreign-funcall "OPENSSL_sk_num"
+                        :pointer (cffi:foreign-funcall "X509_STORE_get0_objects"
+                                                       :pointer (cffi:foreign-funcall "SSL_CTX_get_cert_store"
+                                                                                      :pointer context :pointer)
+                                                       :pointer)
+                        :int))
+
+(deftest a-shared-context-takes-the-roots-the-release-carries ()
+  ;; A Mac release opens an OpenSSL of its own, which has no Homebrew
+  ;; cert.pem to read, so it carries Mozilla's roots as lib/cert.pem beside
+  ;; the executable (tools/build/openssl/build.sh). Each shared context loads
+  ;; them on top of the default location; a release that carries none loads
+  ;; nothing more, and a file OpenSSL refuses leaves no error queued for the
+  ;; next call on the thread to read as its own.
+  (is-present (bundle (find-if #'probe-file '("/etc/ssl/certs/ca-certificates.crt"
+                                              "/etc/pki/tls/certs/ca-bundle.crt"
+                                              "/etc/ssl/ca-bundle.pem" "/etc/ssl/cert.pem")))
+    "a CA bundle to carry"
+    (with-temp-trees ((release "release"))
+      (is (null (nlk::carried-roots release)) "a release without lib/cert.pem carries no roots")
+      (let ((carried (merge-pathnames "lib/cert.pem" release)))
+        (ensure-directories-exist carried)
+        (uiop:copy-file bundle carried)
+        (is (equal (truename carried) (nlk::carried-roots release)) "lib/cert.pem beside the executable"))
+      (let ((context (cl+ssl::ssl-ctx-new (cl+ssl::tls-method))))
+        (unwind-protect
+             (progn
+               (is (null (nlk::add-carried-roots context nil)) "no bundle, nothing loaded")
+               (is (zerop (context-root-count context)) "an empty store stays empty")
+               (is (eq t (nlk::add-carried-roots context (nlk::carried-roots release))) "the carried bundle loads")
+               (is (< 100 (context-root-count context)) "its roots are in the store")
+               (let ((junk (merge-pathnames "junk.pem" release)))
+                 (with-open-file (out junk :direction :output :if-exists :supersede)
+                   (write-string "no certificate here" out))
+                 (is (null (nlk::add-carried-roots context junk)) "a file that is no bundle is refused")
+                 (is (zerop (cffi:foreign-funcall "ERR_peek_error" :unsigned-long)) "and leaves no error queued")))
+          (cl+ssl::ssl-ctx-free context))))))
+
 (deftest http-caller-can-refuse-redirects-without-changing-the-default ()
   (let (limits)
     (with-stubbed-fdefinition (dex:request (url &rest keys)

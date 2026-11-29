@@ -2175,8 +2175,8 @@ through the plugins nsswitch.conf lists."
       :get0)))
 
 ;;; The shared objects a saved image opens again. The image opens libcrypto,
-;;; libssl and libsqlite3 (on a Mac openssl@3 and zstd by their Homebrew
-;;; paths, on Windows the DLLs the release carries beside nodecode.exe), and
+;;; libssl and libsqlite3 (on a Mac the OpenSSL 3 the release carries in its
+;;; lib/ folder, on Windows the DLLs it carries beside nodecode.exe), and
 ;;; SBCL opens each one again at the start of a saved image, before any of the
 ;;; image's own code runs. A machine that lacked one stopped right there in
 ;;; SBCL's error and a full backtrace, `--version' included: "Error opening
@@ -2220,8 +2220,8 @@ OPEN-IMAGE-LIBRARIES, the first init hook."
              ((named "libssl" "libcrypto")
               "apt install openssl (Debian, Ubuntu) or dnf install openssl-libs (Fedora, RHEL)")))
       (:darwin
-       (cond ((named "libssl" "libcrypto") "brew install openssl@3")
-             ((named "libzstd") "brew install zstd")))
+       (when (named "libssl" "libcrypto")
+         "install the release again, which carries it in the lib folder beside nodecode"))
       (:windows
        (when (named "libsqlite3" "libssl" "libcrypto")
          "install the release again, which carries it beside nodecode.exe")))))
@@ -2243,13 +2243,32 @@ and how to install it here."
     (format nil "nodecode: cannot start: ~@[~a: ~]~a.~@[ Install it: ~a.~]"
             (unless (search name said) name) said hint)))
 
+;;; A Mac release carries the OpenSSL 3 it opens in a lib/ folder beside the
+;;; executable (tools/build/openssl/build.sh, pack.sh), so no Mac needs
+;;; Homebrew to start it: the build recorded the path of the OpenSSL it was
+;;; built against, on the box that built it, and a start opens the file of
+;;; that name in lib/ instead. Builds through 0.1.18 opened Homebrew's
+;;; openssl@3 and zstd by their Homebrew paths, and a fresh Intel Mac, which
+;;; Homebrew no longer installs on, could not start them at all.
+
+(defun carried-library (pathname &optional (folder (ignore-errors (runtime-directory))))
+  "PATHNAME, a shared object the image opens, or the file of its name the
+release carries in the lib/ folder of FOLDER (the executable's), when there
+is one."
+  (or (and folder
+           (probe-file (merge-pathnames (make-pathname :directory '(:relative "lib")
+                                                       :name (pathname-name pathname)
+                                                       :type (pathname-type pathname))
+                                        folder)))
+      pathname))
+
 (defun open-image-libraries (&key (exit (lambda (code) (sb-ext:exit :code code :abort t))))
   "Init hook: open *IMAGE-LIBRARIES* again, in order. => T when every one
 opened; else one line each for the ones this machine lacks, and EXIT gets 1."
   ;; Every one is tried, so one start names all a person must install.
   (let ((lines (loop for pathname in *image-libraries*
                      for line = (handler-case
-                                    (progn (sb-alien:load-shared-object pathname) nil)
+                                    (progn (sb-alien:load-shared-object (carried-library pathname)) nil)
                                   (error (condition)
                                     (missing-library-line pathname condition)))
                      when line collect line)))

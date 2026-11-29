@@ -24,9 +24,9 @@
 # The preflight is not decoration. Every check here is a failure someone
 # actually hit: glibc below 2.34 cannot run the image at all, and a missing CA
 # bundle makes the setup wizard's provider list come up EMPTY WITH NO ERROR,
-# which reads as a broken build. On a Mac the hard gates are Homebrew's
-# openssl@3 and zstd: the image opens both by their Homebrew paths at every
-# start, and without either the executable does not answer at all.
+# which reads as a broken build. On a Mac the hard gate is the macOS floor:
+# the release carries the OpenSSL and the roots it opens, so no Mac needs
+# Homebrew.
 #
 #   NODECODE_VERSION   install this version instead of the one the channel names
 #   NODECODE_CHANNEL   the channel whose pointer to read (default: stable)
@@ -96,13 +96,11 @@ case "$os" in
     ;;
   Darwin)
     platform=darwin
-    # Homebrew's own prefix for the CPU, where the image opens openssl@3 and
-    # zstd (src/lib/openssl.lisp), and the oldest macOS the build starts on,
-    # as major.minor: Apple Silicon builds are made for macOS 15, Intel ones
-    # for 10.15.
+    # The oldest macOS the build starts on, as major.minor: Apple Silicon
+    # builds are made for macOS 15, Intel ones for 10.15.
     case "$arch" in
-      arm64) brew_prefix=/opt/homebrew macos_floor=15.0 macos_floor_name='15 (Sequoia)' ;;
-      x86_64) brew_prefix=/usr/local macos_floor=10.15 macos_floor_name='10.15 (Catalina)' ;;
+      arm64) macos_floor=15.0 macos_floor_name='15 (Sequoia)' ;;
+      x86_64) macos_floor=10.15 macos_floor_name='10.15 (Catalina)' ;;
       *) die "no build for $arch" ;;
     esac
     ;;
@@ -178,50 +176,15 @@ done
   provider list on first run will be EMPTY with no error on screen."
 fi
 
-if [ "$platform" = darwin ]; then
-  # The executable opens two libraries by Homebrew's path at every start:
-  # OpenSSL 3, which cl+ssl reopens by the path it had on the box that built
-  # the image, and zstd, which the SBCL runtime itself links (its core
-  # compression). Either one missing and dyld aborts before a line of Lisp
-  # runs, so openssl@3 alone -- which does not pull zstd in -- was a Mac the
-  # installer passed and the executable never answered on. sqlite3 is the
-  # system's own. The CA bundle comes with openssl@3 (its ca-certificates
-  # dependency), so the quiet failure Linux has is not this platform's —
-  # unless the bundle is gone. Everything missing is named in one command,
-  # and Homebrew itself when a fresh Mac has none.
-  #
-  # OpenSSL's path is openssl@3's own, its versioned files
-  # (src/lib/openssl.lisp). Homebrew's unversioned `openssl' names OpenSSL 4
-  # now, which removed ASN1_STRING_data: a build that opened it started, then
-  # failed every TLS call, sign-in included, with `The alien function
-  # "ASN1_STRING_data" is undefined'. And `brew install openssl@3' no longer
-  # makes /opt/homebrew/opt/openssl at all. So whatever that path holds, or
-  # whether it is there, is not asked.
-  #
-  # Both live under Homebrew's prefix for the CPU: /opt/homebrew on Apple
-  # Silicon, /usr/local on Intel. An Intel Mac on a macOS Homebrew no longer
-  # supports (10.15) needs the same files there, built for that prefix.
-  formulae=''
-  { [ -e "$brew_prefix/opt/openssl@3/lib/libssl.3.dylib" ] &&
-    [ -e "$brew_prefix/opt/openssl@3/lib/libcrypto.3.dylib" ]; } || formulae="$formulae openssl@3"
-  [ -e "$brew_prefix/opt/zstd/lib/libzstd.1.dylib" ] || formulae="$formulae zstd"
-  old_macos=''
-  [ "$arch" = x86_64 ] && old_macos="
-  On a macOS Homebrew no longer supports, put the same files under $brew_prefix/opt."
-  if [ -n "$formulae" ] && [ -x "$brew_prefix/bin/brew" ]; then
-    die "nodecode needs Homebrew's$formulae —
-  brew install$formulae
-  then run this installer again."
-  elif [ -n "$formulae" ]; then
-    die "nodecode needs Homebrew (https://brew.sh) and its$formulae —
-  /bin/bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\"
-  $brew_prefix/bin/brew install$formulae
-  then run this installer again.$old_macos"
-  fi
-  [ -e "$brew_prefix/etc/openssl@3/cert.pem" ] || say "WARNING: no CA bundle at $brew_prefix/etc/openssl@3/cert.pem -
-  brew reinstall ca-certificates, or the provider list on first run will be
-  EMPTY with no error on screen."
-fi
+# A Mac needs no library of its own. The release carries the OpenSSL 3 it
+# opens and Mozilla's roots in its lib/ folder (tools/build/openssl/build.sh),
+# its runtime links only the system's libraries, and sqlite3 is the system's.
+# Releases through 0.1.18 opened Homebrew's openssl@3 and zstd by their
+# Homebrew paths, and this installer stopped a Mac without them to have
+# Homebrew install them -- which a fresh Intel Mac cannot: Homebrew's installer
+# refuses every Intel Mac since
+# https://github.com/Homebrew/install/pull/1140, and Homebrew ships no Intel
+# macOS bottle of either.
 
 have git || say "WARNING: git is not installed — nodecode commits its layers,
   its memory and its checkpoint history through it.$([ "$platform" = darwin ] && printf '\n  xcode-select --install puts it on a Mac.')"

@@ -56,13 +56,14 @@ if [ "$(uname -s)" = Darwin ]; then
   esac
   export SBCL_MACOSX_VERSION_MIN MACOSX_DEPLOYMENT_TARGET
 fi
-# Core compression is Homebrew's flag and links the runtime against libzstd.
-# The Linux runtime links nothing but libc and libm, so every box with a new
-# enough glibc runs it without one more library to install.
-compression=
-if [ "$(uname -s)" = Darwin ]; then
-  compression=--with-sb-core-compression
-fi
-sh make.sh --prefix="$prefix" $compression --with-sb-ldb --with-sb-thread
+# No core compression, on any platform: it links the runtime against libzstd,
+# and no image is saved compressed. The Linux runtime links nothing but libc
+# and libm, so every box with a new enough glibc runs it without one more
+# library to install, and the Mac runtime links only the system's: Mac
+# releases through 0.1.18 were built with Homebrew's flag, their runtime
+# linked /usr/local/opt/zstd (or /opt/homebrew/opt/zstd), and dyld refused
+# to start them on a Mac without it -- every fresh Intel Mac, which
+# Homebrew no longer installs on.
+sh make.sh --prefix="$prefix" --with-sb-ldb --with-sb-thread
 INSTALL_ROOT="$prefix" sh install.sh
 echo "sbcl: $version with $(ls "$here"/patches | wc -l | tr -d ' ') patches installed in $prefix"

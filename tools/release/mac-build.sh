@@ -12,10 +12,11 @@
 #
 # One script for both Macs: the CPU it runs on names the build and what the
 # build stands on. An Apple Silicon Mac builds nodecode-LABEL-arm64-darwin
-# for macOS 15 and later against Homebrew's /opt/homebrew; an Intel Mac
-# builds nodecode-LABEL-x86_64-darwin for macOS 10.15 and later against
-# /usr/local, Homebrew's Intel prefix (a Mac on a macOS Homebrew no longer
-# supports holds the same zstd and openssl@3 files there).
+# for macOS 15 and later; an Intel Mac builds nodecode-LABEL-x86_64-darwin
+# for macOS 10.15 and later. Each builds the OpenSSL 3 its release carries in
+# lib/ (tools/build/openssl/build.sh), so the release needs nothing from
+# Homebrew; Homebrew, when the Mac has it (/opt/homebrew, or /usr/local on
+# Intel), only lends the bootstrap SBCL.
 #
 # macOS's own bash (3.2): no mapfile, no associative arrays. Every path it
 # writes is under B.
@@ -24,7 +25,8 @@ label="$1"
 B="$2"
 run="$B/run"
 repo="$run/repo"
-# prefix: where zstd and openssl@3 are, and Homebrew if it is there; floor:
+# prefix: where Homebrew is, if it is there (its SBCL bottle hosts the SBCL
+# build); floor:
 # the oldest macOS the release starts on (minos, major.minor); cpu: what
 # nlk:architecture answers on this Mac.
 arch="$(uname -m)"
@@ -98,15 +100,18 @@ cd "$repo"
 if [ -f src/nodecode.asd ]; then sys=src; else sys=.; fi
 [ "$(git rev-parse --short=9 HEAD)" = "$label" ] || { echo "mac: the tree is not $label" >&2; exit 1; }
 
-# The image opens openssl@3's versioned files by this path on every Mac it
-# runs on (src/lib/openssl.lisp), so they are the ones that must be here.
-step "Homebrew zstd and openssl@3 under $prefix, present (nothing is installed)"
-for f in "$prefix/opt/zstd/include/zstd.h" "$prefix/opt/zstd/lib/libzstd.1.dylib" \
-         "$prefix/opt/openssl@3/lib/libssl.3.dylib" "$prefix/opt/openssl@3/lib/libcrypto.3.dylib" \
-         "$prefix/opt/openssl@3/bin/openssl"; do
-  [ -e "$f" ] || { echo "mac: $f is missing; this arm needs Homebrew's zstd and openssl@3 and installs nothing outside $B" >&2; exit 1; }
-done
-export CPATH="$prefix/opt/zstd/include" LIBRARY_PATH="$prefix/opt/zstd/lib"
+# The OpenSSL 3 the release carries in lib/ and opens there on every Mac
+# (src/lib/openssl.lisp, pack.sh), built for the floor from OpenSSL's own
+# tarball and kept under $B until its build script changes.
+step 'the OpenSSL the release carries'
+openssl_key="$(shasum -a 256 "$sys"/tools/build/openssl/build.sh | cut -d' ' -f1)"
+if [ "$(cat "$B/openssl/.key" 2>/dev/null || true)" != "$openssl_key" ] || [ ! -x "$B/openssl/bin/openssl" ]; then
+  rm -rf "$B/openssl"
+  sh "$sys"/tools/build/openssl/build.sh "$B/openssl" "$run/openssl-build"
+  printf '%s\n' "$openssl_key" > "$B/openssl/.key"
+fi
+"$B/openssl/bin/openssl" version
+export NODECODE_BUILD_MAC_OPENSSL="$B/openssl"
 
 step 'just'
 just_version=1.59.0
@@ -156,6 +161,12 @@ host_wrapper() {
 # unpacked under $B/host, its runtime pointed at the zstd under $prefix.
 brew_host() {
   local brewenv bottle host
+  # The bottle's runtime is Homebrew's, built with core compression: it opens
+  # Homebrew's zstd (the release's own runtime links no zstd, build.sh).
+  [ -e "$prefix/opt/zstd/lib/libzstd.1.dylib" ] || {
+    echo "mac: Homebrew's SBCL bottle, the bootstrap host, needs Homebrew's zstd: brew install zstd" >&2
+    return 1
+  }
   brewenv="HOMEBREW_CACHE=$run/brew-cache HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ENV_HINTS=1"
   env $brewenv "$prefix/bin/brew" fetch --formula sbcl || return 1
   bottle="$(env $brewenv "$prefix/bin/brew" --cache --formula sbcl)" || return 1
@@ -265,7 +276,7 @@ case "$version" in *"+$label"*) ;; *) echo "mac: the binary says '$version', not
 # stops it on the way out.
 step 'the release feed leaves a silent connection (beside the steps below)'
 feed_log="$run/feed-proof.log"
-OPENSSL="$prefix/opt/openssl@3/bin/openssl" python3 "$sys"/tools/check/feed-proof.py "$dir/nodecode" >"$feed_log" 2>&1 &
+OPENSSL="$B/openssl/bin/openssl" python3 "$sys"/tools/check/feed-proof.py "$dir/nodecode" >"$feed_log" 2>&1 &
 feed_pid=$!
 stop_feed() {
   if [ -n "$feed_pid" ] && kill -0 "$feed_pid" 2>/dev/null; then
@@ -319,6 +330,21 @@ linked="$(printf '%s\n' '(if (and nlk:*source-root* (nlk:runtime-directory)) 1 0
 printf '%s\n' "$linked" | grep -q 'nodecode-trial-score 1' || { echo "$linked"; echo 'FAIL: the source is not found through the link' >&2; exit 1; }
 echo 'ok: the source is found through the link'
 expect 1 '(if (plusp (length (nlk::shipped-cells))) 1 0)' 'shipped cells travel'
+
+# A Mac without Homebrew, as every fresh Intel Mac is now: the release starts
+# and speaks TLS with Homebrew's prefixes and this build's OpenSSL hidden from
+# it, on the OpenSSL and the roots it carries. Releases through 0.1.18 linked
+# Homebrew's zstd and opened Homebrew's openssl@3, and dyld refused to start
+# them on such a Mac.
+step 'the release on a Mac without Homebrew (its prefixes hidden)'
+bare_mac="(version 1)(allow default)(deny file-read* (subpath \"/opt/homebrew\") (subpath \"/usr/local\") (subpath \"$B/openssl\"))"
+bare_version="$(sandbox-exec -p "$bare_mac" "$dir/nodecode" --version 2>&1 | tail -n 1)"
+[ "$bare_version" = "$version" ] || { echo "mac: with Homebrew hidden the binary says '$bare_version'" >&2; exit 1; }
+echo "ok: --version with Homebrew hidden: $bare_version"
+bare_tls="(if (and (nlk::carried-roots) (find-if (lambda (o) (search \"$name/lib/libssl.3.dylib\" (sb-alien::shared-object-namestring o))) sb-sys:*shared-objects*) (eql 200 (nth-value 1 (dex:get \"https://github.com/\")))) 1 0)"
+bare_out="$(printf '%s\n' "$bare_tls" | NODECODE_HOME="$HOME_SCRATCH" sandbox-exec -p "$bare_mac" "$dir/nodecode" trial 2>&1 || true)"
+printf '%s\n' "$bare_out" | grep -q 'nodecode-trial-score 1' || { echo "$bare_out"; echo 'FAIL: with Homebrew hidden, the carried OpenSSL and roots do not verify https://github.com/' >&2; exit 1; }
+echo 'ok: the carried OpenSSL and roots verify https://github.com/ with Homebrew hidden'
 
 step 'a headless serve'
 store="$run/smoke/history.db"

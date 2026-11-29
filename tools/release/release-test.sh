@@ -51,14 +51,12 @@ grep -qF "[ \"\$minor\" -lt ${pack_floor#*.} ]" "$repo/tools/install/install.sh"
   || fail "install.sh's gate compares against another minor than ${pack_floor#*.}"
 say "README.txt, install.sh and pack.sh name one glibc floor, $pack_floor"
 
-# --- one macOS floor and one prefix per Mac --------------------------------------
+# --- one macOS floor per Mac -----------------------------------------------------
 # A Mac build starts on its floor and later -- macOS 15 on Apple Silicon, 10.15
-# on Intel -- and opens zstd and openssl@3 under Homebrew's prefix for its
-# CPU. build.sh builds the SBCL runtime for that floor, pack.sh and
-# mac-build.sh refuse a binary needing more, install.sh refuses a Mac below
-# it, and README.txt tells the reader: every one of them names the same two
-# numbers. The prefix mac-build.sh builds against is the one install.sh asks
-# for and openssl.lisp pins.
+# on Intel. sbcl/build.sh builds the SBCL runtime and openssl/build.sh the
+# OpenSSL the release carries for that floor, pack.sh and mac-build.sh refuse
+# a binary needing more, install.sh refuses a Mac below it, and README.txt
+# tells the reader: every one of them names the same two numbers.
 # floor_in FILE ARM VAR: what VAR is set to in FILE's `case' arm ARM.
 floor_in() {
   awk -v arm="$2)" -v var="$3" '$1 == arm { on = 1 }
@@ -70,7 +68,8 @@ for cpu in arm64 x86_64; do
   case "$cpu" in arm64) build_arm='*' ;; *) build_arm=x86_64 ;; esac
   floors=''
   for spec in "tools/release/pack.sh $cpu floor" "tools/release/mac-build.sh $cpu floor" \
-              "tools/build/sbcl/build.sh $build_arm floor" "tools/install/install.sh $cpu macos_floor"; do
+              "tools/build/sbcl/build.sh $build_arm floor" "tools/build/openssl/build.sh $cpu floor" \
+              "tools/install/install.sh $cpu macos_floor"; do
     read -r file arm var <<<"$spec"
     value="$(floor_in "$repo/$file" "$arm" "$var")"
     [ -n "$value" ] || fail "$file names no macOS floor for $cpu"
@@ -78,22 +77,31 @@ for cpu in arm64 x86_64; do
   done
   # shellcheck disable=SC2086 # one word per file
   set -- $floors
-  for f; do [ "$f" = "$1" ] || fail "the $cpu macOS floor is not one number:$floors (pack.sh, mac-build.sh, build.sh, install.sh)"; done
+  for f; do [ "$f" = "$1" ] || fail "the $cpu macOS floor is not one number:$floors (pack.sh, mac-build.sh, sbcl/build.sh, openssl/build.sh, install.sh)"; done
   floor="$1"
   readme_floor="${floor%.0}"
   case "$cpu" in
     arm64) grep -qF "Apple Silicon, macOS $readme_floor or newer" "$repo/tools/release/README.alpha.txt" ;;
     x86_64) grep -qF "Intel, macOS $readme_floor or newer" "$repo/tools/release/README.alpha.txt" ;;
   esac || fail "README.alpha.txt does not name the $cpu floor, macOS $readme_floor"
-  prefix="$(floor_in "$repo/tools/release/mac-build.sh" "$cpu" prefix)"
-  [ "$prefix" = "$(floor_in "$repo/tools/install/install.sh" "$cpu" brew_prefix)" ] \
-    || fail "mac-build.sh builds a $cpu Mac against ${prefix:-no prefix}, which install.sh does not ask for"
-  for lib in libssl.3.dylib libcrypto.3.dylib; do
-    grep -qF "\"$prefix/opt/openssl@3/lib/$lib\"" "$repo/src/lib/openssl.lisp" \
-      || fail "src/lib/openssl.lisp does not pin $prefix/opt/openssl@3/lib/$lib for a $cpu Mac"
-  done
-  say "the $cpu Mac build starts on macOS $floor and opens openssl@3 under $prefix, in every file that says so"
+  say "the $cpu Mac build starts on macOS $floor, in every file that says so"
 done
+
+# The OpenSSL a Mac release carries: the image is built against the prefix
+# mac-build.sh exports, pack.sh refuses a Mac build without it and copies what
+# tools/build/openssl/build.sh installs into lib/, and install.sh asks a Mac
+# for no Homebrew library.
+setting=NODECODE_BUILD_MAC_OPENSSL
+grep -qF "\"$setting\"" "$repo/src/lib/openssl.lisp" || fail "src/lib/openssl.lisp does not read $setting"
+grep -q "^export $setting=" "$repo/tools/release/mac-build.sh" || fail "mac-build.sh does not export $setting"
+grep -qF "\${$setting:-}" "$repo/tools/release/pack.sh" || fail "pack.sh does not read $setting"
+for file in lib/libcrypto.3.dylib lib/libssl.3.dylib cert.pem; do
+  grep -qF "$file" "$repo/tools/release/pack.sh" || fail "pack.sh does not carry $file"
+done
+if grep -n -E '(^|[^[:alnum:]])brew (re)?install|opt/(openssl@3|zstd)' "$repo/tools/install/install.sh"; then
+  fail 'install.sh still asks a Mac for a Homebrew library'
+fi
+say "a Mac release carries the OpenSSL the image was built against, and install.sh asks for no Homebrew library"
 
 # The deployment target clang is handed is that floor as major.minor: 15.0 on
 # Apple Silicon, 10.15 on Intel (a floor that names its minor is one already;
