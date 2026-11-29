@@ -32,6 +32,16 @@ nodecode 0.1.17+121590a33
 The version comes first and the build label, the commit the release was built from, follows the `+`. An installed build moves to a new release by itself, between turns. `nodecode update` moves it now. See [Updates](updates.mdx).
 
 {/* source: tools/release/publish.sh */}
+## 0.1.19
+
+Linux, macOS (Apple Silicon and Intel) and Windows. Changes since 0.1.18 (`76c40b3e2`).
+
+- macOS releases (Apple Silicon and Intel) are now self-contained and require no Homebrew: each tarball carries OpenSSL 3.5.9 (`lib/libssl.3.dylib`, `lib/libcrypto.3.dylib`, `lib/OPENSSL-LICENSE.txt`) and Mozilla CA roots (`lib/cert.pem`), and the macOS SBCL runtime no longer links `libzstd`. Fixes fresh Intel Mac installs where Homebrew's installer refuses non-Apple Silicon processors (#595).
+- `install.sh` now detects Apple Silicon Macs running under Rosetta (`sysctl.proc_translated=1`) and installs the native `arm64` build automatically (#596).
+- Apple Silicon builds now target macOS 11 (Big Sur) and newer instead of macOS 15 (Sequoia), covering every Apple Silicon Mac out of the box (#596).
+- macOS CI and release verification now runs `install.sh` end-to-end inside a Homebrew-hidden `sandbox-exec` clean room, verifying `--version`, SQLite read/write, and HTTPS with the carried OpenSSL and CA roots (#595, #596).
+
+{/* source: tools/release/publish.sh */}
 ## 0.1.18
 
 Linux, macOS (Apple Silicon and Intel) and Windows. Changes since 0.1.17 (`121590a33`).
