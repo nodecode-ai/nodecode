@@ -12,7 +12,7 @@
 #
 # One script for both Macs: the CPU it runs on names the build and what the
 # build stands on. An Apple Silicon Mac builds nodecode-LABEL-arm64-darwin
-# for macOS 15 and later; an Intel Mac builds nodecode-LABEL-x86_64-darwin
+# for macOS 11 and later; an Intel Mac builds nodecode-LABEL-x86_64-darwin
 # for macOS 10.15 and later. Each builds the OpenSSL 3 its release carries in
 # lib/ (tools/build/openssl/build.sh), so the release needs nothing from
 # Homebrew; Homebrew, when the Mac has it (/opt/homebrew, or /usr/local on
@@ -35,7 +35,7 @@ case "$arch" in
     prefix=/opt/homebrew
     just_target=aarch64-apple-darwin
     just_sha=6574cea774ed4cae12e24b6aa11857de33e80dab4667cf628fd5840df96a2a9d
-    floor=15
+    floor=11
     cpu=:arm64
     ;;
   x86_64)
@@ -49,8 +49,8 @@ case "$arch" in
 esac
 name="nodecode-$label-$arch-darwin"
 # minos_within MINOS FLOOR: whether a Mach-O's minos (vtool's LC_BUILD_VERSION,
-# 10.15 or 15.0) is at or below FLOOR, read as major.minor: 10.15 within 10.15
-# and 15.0 within 15, 11.0 above 10.15 and 16.0 above 15. Anything that is not
+# 10.15 or 11.0) is at or below FLOOR, read as major.minor: 10.15 within 10.15
+# and 11.0 within 11, 11.0 above 10.15 and 12.0 above 11. Anything that is not
 # a version, an empty read included, is not within. pack.sh holds the same
 # text (release-test.sh compares the two).
 minos_within() {
@@ -258,7 +258,7 @@ tar -xzf "dist/$name.tar.gz" -C "$run/unpacked"
 dir="$run/unpacked/$name"
 ln -sfn "$dir/nodecode" "$run/bin/nodecode"
 minos=''
-for bin in nodecode nodecode-launcher; do
+for bin in nodecode nodecode-launcher lib/libcrypto.3.dylib lib/libssl.3.dylib; do
   m="$(vtool -show-build "$dir/$bin" | awk '$1 == "minos" { print $2; exit }')"
   echo "minos $bin $m"
   minos_within "$m" "$floor" || { echo "mac: $bin needs macOS ${m:-unknown}; the floor is $floor" >&2; exit 1; }
@@ -345,6 +345,31 @@ bare_tls="(if (and (nlk::carried-roots) (find-if (lambda (o) (search \"$name/lib
 bare_out="$(printf '%s\n' "$bare_tls" | NODECODE_HOME="$HOME_SCRATCH" sandbox-exec -p "$bare_mac" "$dir/nodecode" trial 2>&1 || true)"
 printf '%s\n' "$bare_out" | grep -q 'nodecode-trial-score 1' || { echo "$bare_out"; echo 'FAIL: with Homebrew hidden, the carried OpenSSL and roots do not verify https://github.com/' >&2; exit 1; }
 echo 'ok: the carried OpenSSL and roots verify https://github.com/ with Homebrew hidden'
+
+# Clean-room customer install gate: run install.sh itself against a local mirror
+# of the just-built tarball with Homebrew prefixes hidden and a stock macOS PATH,
+# then prove the installed binary reports --version, writes SQLite, and verifies
+# HTTPS using the carried OpenSSL and roots.
+bare_mirror="$run/bare-mirror"
+bare_home="$run/bare-home"
+bare_install="$run/bare-install"
+bare_state="$run/bare-state"
+mkdir -p "$bare_mirror" "$bare_home" "$bare_state"
+printf '%s\n' "$label" > "$bare_mirror/stable-$arch-darwin"
+cp "dist/$name.tar.gz" "dist/$name.tar.gz.sha256" "$bare_mirror/"
+PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$bare_home" NODECODE_HOME="$bare_install" \
+  NODECODE_BASE_URL="file://$bare_mirror" \
+  sandbox-exec -p "$bare_mac" /bin/sh "$sys/tools/install/install.sh" --no-modify-path \
+  || { echo 'FAIL: install.sh failed with Homebrew hidden' >&2; exit 1; }
+bare_installed="$bare_install/current/nodecode"
+bare_installed_version="$(PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$bare_home" sandbox-exec -p "$bare_mac" "$bare_installed" --version 2>&1 | tail -n 1)"
+[ "$bare_installed_version" = "$version" ] || { echo "mac: installed binary with Homebrew hidden says '$bare_installed_version'" >&2; exit 1; }
+echo "ok: install.sh laid out and ran $bare_installed_version with Homebrew hidden"
+bare_db="$bare_state/bare.db"
+bare_e2e="(let ((db (sqlite:connect \"$bare_db\"))) (unwind-protect (progn (sqlite:execute-non-query db \"create table t(x int)\") (sqlite:execute-non-query db \"insert into t values (42)\") (if (and (eql 42 (sqlite:execute-single db \"select x from t\")) (nlk::carried-roots) (find-if (lambda (o) (search \"$label/lib/libssl.3.dylib\" (sb-alien::shared-object-namestring o))) sb-sys:*shared-objects*) (eql 200 (nth-value 1 (dex:get \"https://github.com/\")))) 1 0)) (sqlite:disconnect db)))"
+bare_e2e_out="$(printf '%s\n' "$bare_e2e" | PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$bare_home" NODECODE_HOME="$bare_state" sandbox-exec -p "$bare_mac" "$bare_installed" trial 2>&1 || true)"
+printf '%s\n' "$bare_e2e_out" | grep -q 'nodecode-trial-score 1' || { echo "$bare_e2e_out"; echo 'FAIL: installed binary with Homebrew hidden failed SQLite + carried TLS check' >&2; exit 1; }
+echo 'ok: install.sh binary writes SQLite and verifies https://github.com/ with Homebrew hidden'
 
 step 'a headless serve'
 store="$run/smoke/history.db"

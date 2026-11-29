@@ -16,7 +16,7 @@ Linux x86_64. glibc 2.34 or newer: Ubuntu 22.04+, Debian 12+, RHEL 9+, Fedora 35
 
 <For os="macos">
 
-Apple Silicon with macOS 15 or newer, or Intel with macOS 10.15 or newer. Homebrew is not needed: the build carries its own OpenSSL 3 and CA certificates.
+Apple Silicon with macOS 11 or newer, or Intel with macOS 10.15 or newer. Homebrew is not needed: the build carries its own OpenSSL 3 and CA certificates (and a Rosetta terminal on Apple Silicon installs the native arm64 build automatically).
 
 </For>
 
@@ -189,7 +189,7 @@ Run `nodecode` to start. Next: [Quickstart](quickstart.mdx).
 
 | Needs | Without it | It prints |
 | --- | --- | --- |
-| macOS 15 or newer on Apple Silicon | Stops | `nodecode needs 15 (Sequoia) or newer` |
+| macOS 11 or newer on Apple Silicon | Stops | `nodecode needs 11 (Big Sur) or newer` |
 | macOS 10.15 or newer on Intel | Stops | `nodecode needs 10.15 (Catalina) or newer` |
 | `curl` or `wget`, and `tar` | Stops | `need curl or wget to download` |
 | `git` | Warns | `WARNING: git is not installed` |

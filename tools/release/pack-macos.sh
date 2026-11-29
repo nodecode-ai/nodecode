@@ -10,7 +10,7 @@
 # x86_64). The arm is --arch, else NODECODE_MACOS_ARCH, else arm64, so a call
 # with just REV and OUT is the Apple Silicon arm it always was:
 #
-#   arm64   NODECODE_MACOS_HOST, an Apple Silicon Mac (macOS 15 and later):
+#   arm64   NODECODE_MACOS_HOST, an Apple Silicon Mac (macOS 11 and later):
 #           nodecode-<label>-arm64-darwin, its log macos-<label>.log
 #   x86_64  NODECODE_MACOS_INTEL_HOST, an Intel Mac (macOS 10.15 and later):
 #           nodecode-<label>-x86_64-darwin, its log macos-intel-<label>.log

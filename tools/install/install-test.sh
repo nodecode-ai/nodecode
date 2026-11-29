@@ -261,49 +261,62 @@ grep -q 'glibc 2.31 is too old .* needs 2.34 or newer' "$root/output-glibc-focal
 grep -q 'downloading' "$root/output-glibc-focal" && fail 'glibc 2.31 downloaded before the refusal'
 printf '%s\n' 'install-test: glibc 2.35 installs, 2.31 is refused before the download'
 
-# --- the macOS floor, by CPU, and no Homebrew -----------------------------------
-# A Mac build runs on its floor and later: macOS 15 on Apple Silicon, 10.15 on
-# Intel, compared as major and minor numbers -- 10.9 is older than 10.15, not
-# newer. Past the floor, a Mac without Homebrew goes on to the download: the
-# release carries its OpenSSL and roots. Through 0.1.18 the installer stopped
-# it to install Homebrew, whose installer refuses every Intel Mac. uname and
-# sw_vers are fakes; this box has neither Homebrew prefix, and the fake
+# --- the macOS floor, Rosetta detection, and no Homebrew ---------------------
+# A Mac build runs on its floor and later: macOS 11 (Big Sur) on Apple Silicon,
+# 10.15 (Catalina) on Intel, compared as major and minor numbers -- 10.9 is
+# older than 10.15, not newer. On Apple Silicon running under Rosetta, uname -m
+# says x86_64 while sysctl.proc_translated answers 1; the installer switches to
+# the native arm64 build before checking the floor and downloading. Past the
+# floor, a Mac without Homebrew goes on to the download: the release carries
+# its OpenSSL and roots. uname, sw_vers and sysctl are fakes, and the fake
 # release has no Mac tarball, so a Mac that passes stops at the download.
 # shellcheck disable=SC2016 # the fakes' own $1
-mac() { # NAME ARCH MACOS
+mac() { # NAME ARCH MACOS [TRANSLATED: 0|1|missing]
+  translated="${4:-0}"
   mkdir -p "$root/mac-$1"
   printf '#!/bin/sh\ncase "$1" in -s) echo Darwin ;; -m) echo %s ;; *) exit 1 ;; esac\n' "$2" > "$root/mac-$1/uname"
   printf '#!/bin/sh\n[ "$1" = -productVersion ] && echo %s\n' "$3" > "$root/mac-$1/sw_vers"
-  chmod +x "$root/mac-$1/uname" "$root/mac-$1/sw_vers"
+  if [ "$translated" = missing ]; then
+    printf '#!/bin/sh\necho "sysctl: unknown oid" >&2; exit 1\n' > "$root/mac-$1/sysctl"
+  else
+    printf '#!/bin/sh\n[ "$1" = -n ] && [ "$2" = sysctl.proc_translated ] && echo %s\n' "$translated" > "$root/mac-$1/sysctl"
+  fi
+  chmod +x "$root/mac-$1/uname" "$root/mac-$1/sw_vers" "$root/mac-$1/sysctl"
   PATH="$root/mac-$1:$PATH" HOME="$bare" NODECODE_HOME="$root/install-mac-$1" NODECODE_VERSION=test \
   NODECODE_BASE_URL="file://$root/release" sh "$(dirname "$0")/install.sh" --no-modify-path > "$root/output-mac-$1" 2>&1
 }
 mfail() { printf 'install-test: %s\n' "$1" >&2; cat "$root/output-mac-$2" >&2; exit 1; }
-if [ -e /opt/homebrew ] || [ -e /usr/local/opt/openssl@3 ] || [ -e /usr/local/opt/zstd ]; then
-  printf '%s\n' 'install-test: SKIP the macOS checks: this box has a Homebrew prefix of its own'
-else
-  # shellcheck disable=SC2086 # CASE is its words
-  for case in 'intel-mojave x86_64 10.14.6' 'intel-mavericks x86_64 10.9.5' 'arm-sonoma arm64 14.7.1'; do
-    set -- $case
-    if mac "$1" "$2" "$3"; then mfail "macOS $3 on $2 installed" "$1"; fi
-    case "$2" in x86_64) floor='10.15 (Catalina)' ;; *) floor='15 (Sequoia)' ;; esac
-    grep -q "macOS $3 is too old - nodecode needs $floor or newer" "$root/output-mac-$1" || mfail "macOS $3 on $2 was not refused naming $floor" "$1"
-    grep -q 'downloading' "$root/output-mac-$1" && mfail "macOS $3 on $2 downloaded before the refusal" "$1"
-  done
-  # shellcheck disable=SC2086 # CASE is its words
-  for case in 'intel-catalina x86_64 10.15.7' 'intel-catalina-0 x86_64 10.15' 'intel-bigsur x86_64 11.7.10' \
-              'intel-sequoia x86_64 15.7' 'arm-sequoia arm64 15.0' 'arm-tahoe arm64 26.1'; do
-    set -- $case
-    if mac "$1" "$2" "$3"; then mfail "macOS $3 on $2 installed from a release with no Mac tarball" "$1"; fi
-    grep -q 'too old' "$root/output-mac-$1" && mfail "macOS $3 on $2 was refused as too old" "$1"
-    grep -q -i 'brew' "$root/output-mac-$1" && mfail "macOS $3 on $2 was sent to Homebrew" "$1"
-    grep -q "nodecode-test-$2-darwin.tar.gz" "$root/output-mac-$1" \
-      || mfail "macOS $3 on $2 without Homebrew did not go on to its own tarball" "$1"
-  done
-  if mac ppc ppc 10.5; then mfail 'a PowerPC Mac installed' ppc; fi
-  grep -q 'no build for ppc' "$root/output-mac-ppc" || mfail 'a PowerPC Mac was not refused by name' ppc
-  printf '%s\n' 'install-test: a Mac is held to its own floor (15 on Apple Silicon, 10.15 on Intel) and needs no Homebrew past it'
-fi
+# shellcheck disable=SC2086 # CASE is its words
+for case in 'intel-mojave x86_64 10.14.6 0' 'intel-mavericks x86_64 10.9.5 0' \
+            'arm-catalina arm64 10.15.7 0' 'rosetta-catalina x86_64 10.15.7 1'; do
+  set -- $case
+  if mac "$1" "$2" "$3" "$4"; then mfail "macOS $3 on $2 (translated=$4) installed" "$1"; fi
+  case "$2:$4" in arm64:*|x86_64:1) floor='11 (Big Sur)' ;; *) floor='10.15 (Catalina)' ;; esac
+  grep -q "macOS $3 is too old - nodecode needs $floor or newer" "$root/output-mac-$1" \
+    || mfail "macOS $3 on $2 (translated=$4) was not refused naming $floor" "$1"
+  grep -q 'downloading' "$root/output-mac-$1" && mfail "macOS $3 on $2 downloaded before the refusal" "$1"
+done
+# shellcheck disable=SC2086 # CASE is its words
+for case in 'intel-catalina x86_64 10.15.7 0 x86_64' 'intel-catalina-0 x86_64 10.15 0 x86_64' \
+            'intel-no-oid x86_64 10.15.7 missing x86_64' 'intel-bigsur x86_64 11.7.10 0 x86_64' \
+            'intel-sequoia x86_64 15.7 0 x86_64' 'arm-bigsur arm64 11.0 0 arm64' \
+            'arm-sonoma arm64 14.7.1 0 arm64' 'arm-sequoia arm64 15.0 0 arm64' \
+            'arm-tahoe arm64 26.1 0 arm64' 'rosetta-bigsur x86_64 11.0 1 arm64' \
+            'rosetta-sequoia x86_64 15.7 1 arm64'; do
+  set -- $case
+  if mac "$1" "$2" "$3" "$4"; then mfail "macOS $3 on $2 (translated=$4) installed from a release with no Mac tarball" "$1"; fi
+  grep -q 'too old' "$root/output-mac-$1" && mfail "macOS $3 on $2 (translated=$4) was refused as too old" "$1"
+  grep -q -i 'brew' "$root/output-mac-$1" && mfail "macOS $3 on $2 (translated=$4) was sent to Homebrew" "$1"
+  if [ "$4" = 1 ]; then
+    grep -q 'Apple Silicon under Rosetta detected' "$root/output-mac-$1" \
+      || mfail "Rosetta on macOS $3 did not announce native arm64 selection" "$1"
+  fi
+  grep -q "nodecode-test-$5-darwin.tar.gz" "$root/output-mac-$1" \
+    || mfail "macOS $3 on $2 (translated=$4) did not go on to $5-darwin tarball" "$1"
+done
+if mac ppc ppc 10.5 0; then mfail 'a PowerPC Mac installed' ppc; fi
+grep -q 'no build for ppc' "$root/output-mac-ppc" || mfail 'a PowerPC Mac was not refused by name' ppc
+printf '%s\n' 'install-test: a Mac is held to its floor (11 on Apple Silicon, 10.15 on Intel), Rosetta picks arm64, and no Homebrew is needed'
 
 # --- a release is installed only as its host vouches for it ------------------
 # The sha256 sidecar was optional: a host that served none had its tarball

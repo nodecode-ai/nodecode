@@ -36,7 +36,7 @@ CHECK YOUR BOX FIRST — LINUX
     sudo apt install -y ca-certificates git libsqlite3-0 openssl
 
 CHECK YOUR BOX FIRST - MACOS
-  Apple Silicon, macOS 15 or newer; or Intel, macOS 10.15 or newer.
+  Apple Silicon, macOS 11 or newer; or Intel, macOS 10.15 or newer.
   Paste this:
 
     sw_vers -productVersion

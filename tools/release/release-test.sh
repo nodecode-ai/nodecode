@@ -52,7 +52,7 @@ grep -qF "[ \"\$minor\" -lt ${pack_floor#*.} ]" "$repo/tools/install/install.sh"
 say "README.txt, install.sh and pack.sh name one glibc floor, $pack_floor"
 
 # --- one macOS floor per Mac -----------------------------------------------------
-# A Mac build starts on its floor and later -- macOS 15 on Apple Silicon, 10.15
+# A Mac build starts on its floor and later -- macOS 11 on Apple Silicon, 10.15
 # on Intel. sbcl/build.sh builds the SBCL runtime and openssl/build.sh the
 # OpenSSL the release carries for that floor, pack.sh and mac-build.sh refuse
 # a binary needing more, install.sh refuses a Mac below it, and README.txt
@@ -101,9 +101,12 @@ done
 if grep -n -E '(^|[^[:alnum:]])brew (re)?install|opt/(openssl@3|zstd)' "$repo/tools/install/install.sh"; then
   fail 'install.sh still asks a Mac for a Homebrew library'
 fi
-say "a Mac release carries the OpenSSL the image was built against, and install.sh asks for no Homebrew library"
+# shellcheck disable=SC2016 # literal text in mac-build.sh
+grep -qF 'sandbox-exec -p "$bare_mac" /bin/sh "$sys/tools/install/install.sh"' "$repo/tools/release/mac-build.sh" \
+  || fail 'mac-build.sh does not run install.sh inside the Homebrew-hidden sandbox'
+say "a Mac release carries the OpenSSL the image was built against, install.sh asks for no Homebrew library, and mac-build.sh gates install.sh with Homebrew hidden"
 
-# The deployment target clang is handed is that floor as major.minor: 15.0 on
+# The deployment target clang is handed is that floor as major.minor: 11.0 on
 # Apple Silicon, 10.15 on Intel (a floor that names its minor is one already;
 # a bare major gains .0). build.sh's and pack.sh's own Darwin blocks, run with
 # a fake uname. (Their text is matched and run as it is written: its $ is
@@ -120,8 +123,8 @@ mkdir -p "$root/uname-bin"
 printf '#!/bin/sh\ncase "$1" in -s) echo Darwin ;; -m) echo "$RELEASE_TEST_CPU" ;; esac\n' > "$root/uname-bin/uname"
 chmod 0755 "$root/uname-bin/uname"
 # shellcheck disable=SC2016
-for want in 'sbcl arm64 - 15 15.0' 'sbcl x86_64 - 10.15 10.15' 'sbcl arm64 14 14 14.0' 'sbcl x86_64 10.13 10.13 10.13' \
-            'pack arm64 - 15 15.0' 'pack x86_64 - 10.15 10.15'; do
+for want in 'sbcl arm64 - 11 11.0' 'sbcl x86_64 - 10.15 10.15' 'sbcl arm64 14 14 14.0' 'sbcl x86_64 10.13 10.13 10.13' \
+            'pack arm64 - 11 11.0' 'pack x86_64 - 10.15 10.15'; do
   read -r script cpu preset min target <<<"$want"
   if [ "$script" = sbcl ]; then
     got="$(env -i PATH="$root/uname-bin:/usr/bin:/bin" RELEASE_TEST_CPU="$cpu" \
@@ -133,7 +136,7 @@ for want in 'sbcl arm64 - 15 15.0' 'sbcl x86_64 - 10.15 10.15' 'sbcl arm64 14 14
   fi
   [ "$got" = "$min $target" ] || fail "$script on $cpu (SBCL_MACOSX_VERSION_MIN $preset): floor and target are '$got', not '$min $target'"
 done
-say 'build.sh and pack.sh hand clang 15.0 on Apple Silicon and 10.15 on Intel'
+say 'build.sh and pack.sh hand clang 11.0 on Apple Silicon and 10.15 on Intel'
 
 # minos is read as major.minor: the major alone took an Intel floor of 10.15
 # for 10, and would pass a binary that needs 10.16 or refuse 10.15 itself.
@@ -143,16 +146,16 @@ minos_fn="$(sed -n '/^minos_within() {$/,/^}$/p' "$repo/tools/release/pack.sh")"
 [ "$minos_fn" = "$(sed -n '/^minos_within() {$/,/^}$/p' "$repo/tools/release/mac-build.sh")" ] \
   || fail 'pack.sh and mac-build.sh read a minos two ways'
 eval "$minos_fn"
-for pair in '10.15 10.15' '15.0 15' '15 15' '10.14 10.15' '10.15.7 10.15' '14.6 15' '9.0 10.15'; do
+for pair in '10.15 10.15' '11.0 11' '11 11' '10.14 10.15' '10.15.7 10.15' '10.15 11' '9.0 10.15'; do
   read -r m f <<<"$pair"
   minos_within "$m" "$f" || fail "minos $m is refused under a floor of $f"
 done
-for pair in '11.0 10.15' '10.16 10.15' '16.0 15' '26.0 15' 'x 15' '15.x 15'; do
+for pair in '11.0 10.15' '10.16 10.15' '12.0 11' '15.0 11' '26.0 11' 'x 11' '11.x 11'; do
   read -r m f <<<"$pair"
   if minos_within "$m" "$f"; then fail "minos $m passes a floor of $f"; fi
 done
-if minos_within '' 15; then fail 'a minos vtool never printed passes the floor'; fi
-say 'a minos is held to its floor as major.minor: 10.15 within 10.15 and 15.0 within 15, 11.0 and 16.0 not'
+if minos_within '' 11; then fail 'a minos vtool never printed passes the floor'; fi
+say 'a minos is held to its floor as major.minor: 10.15 within 10.15 and 11.0 within 11, 11.0 on Intel and 12.0 on arm64 not'
 
 # --- pack-macos.sh: which Mac an arm asks, and what that Mac must be -------------
 # A call with REV and OUT alone is the Apple Silicon arm it always was; --arch
