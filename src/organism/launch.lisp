@@ -1328,6 +1328,7 @@ its dump."
   ;; would refuse to save beside -- a repeating timer mid-callback is not
   ;; even on the list, and schedules itself again as the callback ends.
   ;; The scheduler's lock is held, so no thread re-arms the alarm in between.
+  (stop-timer-scheduler)
   (flet ((unschedule-all ()
            (dolist (timer (sb-ext:list-all-timers))
              (ignore-errors (sb-ext:unschedule-timer timer)))))
