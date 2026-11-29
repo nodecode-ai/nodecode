@@ -6,7 +6,7 @@ summary: "The release each platform runs on the stable channel, how to see your 
 {/* source: tools/release/publish.sh */}
 ## Stable today
 
-Linux x86_64, macOS Apple Silicon and Windows x86_64 run the newest release below. macOS Intel joins them with the first release after 0.1.17, under a pointer of its own, `stable-x86_64-darwin`. The installer and the updater read it from a pointer at `https://nodecode.ai/dl/`, one for each platform, and the pointer names the build it serves:
+Linux x86_64, macOS Apple Silicon, macOS Intel and Windows x86_64 run the newest release below. The installer and the updater read it from a pointer at `https://nodecode.ai/dl/`, one for each platform, and the pointer names the build it serves:
 
 ```sh
 curl -fsSL https://nodecode.ai/dl/stable-x86_64-linux
@@ -16,7 +16,7 @@ curl -fsSL https://nodecode.ai/dl/stable-x86_64-linux
 121590a33
 ```
 
-The other two are `stable-x86_64-windows` and `stable-arm64-darwin`. Every release is also a version on [GitHub's releases page](https://github.com/nodecode-ai/nodecode/releases), with its commits listed.
+The other three are `stable-x86_64-windows`, `stable-arm64-darwin` and `stable-x86_64-darwin`. Every release is also a version on [GitHub's releases page](https://github.com/nodecode-ai/nodecode/releases), with its commits listed.
 
 {/* source: nodecode.asd */}
 ## Your build
@@ -30,6 +30,31 @@ nodecode 0.1.17+121590a33
 ```
 
 The version comes first and the build label, the commit the release was built from, follows the `+`. An installed build moves to a new release by itself, between turns. `nodecode update` moves it now. See [Updates](updates.mdx).
+
+{/* source: tools/release/publish.sh */}
+## 0.1.18
+
+Linux, macOS (Apple Silicon and Intel) and Windows. Changes since 0.1.17 (`121590a33`).
+
+- macOS Intel (`x86_64-darwin`, macOS 10.15 Catalina and later) now ships as a full release platform beside Apple Silicon, Linux and Windows. `install.sh` picks Intel automatically, checks for Homebrew `openssl@3` and `zstd` under `/usr/local`, and older system SQLite (`3.28+`) falls back cleanly where `INSERT ... RETURNING` is unavailable.
+- A round with two or more overlapping independent tool calls (such as parallel `eval` snippets) now runs them concurrently across worker threads while keeping preflight, workspace diffs, cancellation and result order deterministic.
+- Anthropic prompt caching now stays hot across turn boundaries (even after earlier turns shed images or signed thinking) and adds the `anthropic_cache` config section (`static_ttl`, `conversation_ttl`, `room_ttl`: `5m` or `1h`).
+- Long turns automatically thin settled bulky tool results past `context.soft_ceiling_tokens` (default `160000`, `0` turns it off) toward `context.soft_floor_ratio` (default `0.6`), keeping the newest live rounds intact instead of growing unchecked until hard eviction.
+- Context-window token estimates calibrate across the whole prompt (clamped and blended so an outlier round never locks a lane), default `eval` yield increases from `10s` to `30s` (`240s` for polls), and cache-warming refreshes and failures log visibly instead of disarming silently.
+- Faster cold boot, generation manifests, JSON decoding and gateway model listing, with settled-stamp disk caches, 64 MiB boot nursery tuning and zero-alloc JSONC passes.
+- Stops `session_state_events` database bloat with historyless working-state writes (`:history nil`), incremental page reclamation (`auto_vacuum = incremental` + bounded vacuum and WAL checkpoint), and skipping no-op workspace captures.
+- `eval-await` now accepts a list of eval IDs (`eval-await-all` / `eval-await-any`), `eval-wait-until` polls a shell command server-side without burning model rounds, and background evals finishing together coalesce into one wake turn.
+- When failover moves a round to another model, the shell keeps showing which model took the turn, and chat-room cards show both failover moves and when earlier turns left context.
+- File verbs and `~/` paths treat `[`, `*` and `?` as literal filename characters instead of Lisp wildcards, and bare `~` resolves to the home directory.
+- A round waits out a lost network path to a host that already answered instead of failing at once.
+- On Windows, two serves starting together serialize shared cell-cache loads so no layer file is lost, headless serves restart by starting their successor, and image dumps retire the Win32 timer thread cleanly.
+- A serve's folder load holds its systemd unit's start open until ready, the floor's hand-on trims to the newest generations, only the store's holder mints the operator token, cell-drift separates struct names and `:hook` clauses from floor evals, and the update feed's TLS socket verifies its host regardless of `cl+ssl` defaults.
+- The obsolete `just loc` line-count ceiling leaves `just check`, and pricing docs reflect no per-account top-up cap.
+- The stock cells move to cells `b8c5dcc`:
+  - cron: adds `(cron:list)` beside `(cron:jobs)` and splits job definitions from runtime tick state, writing without history to avoid event-log bloat.
+  - channel kit: bare `@mention` messages reach their lane cleanly (`[a mention with no words]`), cards keep showing failover models and context trims, and lane hand-off stores start times without history bloat.
+  - claude-code: cache-warming refreshes replay the round's accepted request directly without spawning a fresh CLI process.
+  - context: edits context at mid-turn checkpoints while work remains rather than rewriting the cache right as a turn ends.
 
 {/* source: tools/release/publish.sh */}
 ## 0.1.17
