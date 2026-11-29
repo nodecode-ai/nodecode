@@ -307,7 +307,7 @@ with tarfile.open(archive) as t:
         if m is None or not m.isfile() or m.size == 0 or not (m.mode & 0o111):
             sys.exit('pack-macos: the tarball carries no executable %s' % required)
     # the OpenSSL and the roots the image opens (pack.sh): no Mac has them
-    for required in ('lib/libssl.3.dylib', 'lib/libcrypto.3.dylib', 'lib/cert.pem'):
+    for required in ('lib/libssl.3.dylib', 'lib/libcrypto.3.dylib', 'lib/cert.pem', 'lib/OPENSSL-LICENSE.txt'):
         m = members.get('%s/%s' % (name, required))
         if m is None or not m.isfile() or m.size == 0:
             sys.exit('pack-macos: the tarball carries no %s' % required)

@@ -97,7 +97,7 @@ if [ "$os" = darwin ]; then
     echo "pack: refusing, a Mac build needs NODECODE_BUILD_MAC_OPENSSL, the prefix tools/build/openssl/build.sh installed (mac-build.sh sets it)" >&2
     exit 1
   }
-  for f in lib/libcrypto.3.dylib lib/libssl.3.dylib cert.pem; do
+  for f in lib/libcrypto.3.dylib lib/libssl.3.dylib cert.pem OPENSSL-LICENSE.txt; do
     [ -s "$carried/$f" ] || { echo "pack: refusing, $carried/$f is missing (tools/build/openssl/build.sh)" >&2; exit 1; }
   done
 fi
@@ -262,7 +262,8 @@ if [ "$os" = darwin ]; then
   [ -x "$work/nodecode-launcher" ] || { echo "pack: refusing, the build left no nodecode-launcher" >&2; exit 1; }
   cp "$work/nodecode-launcher" "$stage/nodecode-launcher"
   mkdir -p "$stage/lib"
-  cp "$carried/lib/libcrypto.3.dylib" "$carried/lib/libssl.3.dylib" "$carried/cert.pem" "$stage/lib/"
+  cp "$carried/lib/libcrypto.3.dylib" "$carried/lib/libssl.3.dylib" "$carried/cert.pem" \
+    "$carried/OPENSSL-LICENSE.txt" "$stage/lib/"
   for bin in nodecode nodecode-launcher lib/libcrypto.3.dylib lib/libssl.3.dylib; do
     minos="$(vtool -show-build "$stage/$bin" 2>/dev/null | awk '$1 == "minos" { print $2; exit }')"
     minos_within "$minos" "$floor" || {

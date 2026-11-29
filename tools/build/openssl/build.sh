@@ -10,7 +10,9 @@
 #   tools/build/openssl/build.sh PREFIX [WORKDIR]
 #
 # Installs into PREFIX: lib/libssl.3.dylib, lib/libcrypto.3.dylib, bin/openssl
-# (the feed proof makes its certificate with it) and cert.pem. The built tree
+# (the feed proof makes its certificate with it), cert.pem, and
+# OPENSSL-LICENSE.txt, OpenSSL's Apache 2.0 license, which travels with the
+# libraries it covers. The built tree
 # stays in WORKDIR (a fresh temp directory by default).
 #
 # A release that opened Homebrew's openssl@3 and zstd by their Homebrew paths
@@ -80,5 +82,6 @@ if otool -L libcrypto.3.dylib libssl.3.dylib | tail -n +2 | grep -F "$prefix"; t
   exit 1
 fi
 cp "$bundle" "$prefix/cert.pem"
+cp "$work/openssl-$version/LICENSE.txt" "$prefix/OPENSSL-LICENSE.txt"
 "$prefix/bin/openssl" version
 echo "openssl: $version for macOS $floor and Mozilla's roots of $roots installed in $prefix"
