@@ -34,7 +34,7 @@ nodecode: open a new shell, then run 'nodecode' to start; the first launch opens
 
 <For os="macos">
 
-Apple Silicon with macOS 15 or newer, or Intel with macOS 10.15 or newer, with Homebrew `openssl@3` and `zstd`. An Intel Mac reads `stable-x86_64-darwin` and opens both under `/usr/local`.
+Apple Silicon with macOS 15 or newer, or Intel with macOS 10.15 or newer. No Homebrew: the build carries its own OpenSSL 3 and CA certificates. An Intel Mac reads `stable-x86_64-darwin`.
 
 ```sh
 curl -fsSL https://nodecode.ai/install.sh | sh
@@ -77,9 +77,9 @@ Requirements and flags: [Install](install.mdx).
 <Instead>Move to Ubuntu 22.04+, Debian 12+, RHEL 9+, Fedora 35+ or Arch.</Instead>
 </Mistake>
 <Mistake os="macos">
-<What>Installing without Homebrew's `openssl@3` and `zstd`</What>
-<Why>The installer stops and prints the brew line. Forced through, the executable does not answer at all.</Why>
-<Instead>`brew install openssl@3 zstd`, then run the installer again.</Instead>
+<What>Installing Homebrew first</What>
+<Why>Builds through 0.1.18 needed its `openssl@3` and `zstd`. Later builds carry their own, and Homebrew's installer refuses every Intel Mac.</Why>
+<Instead>Run the installer as it is.</Instead>
 </Mistake>
 <Mistake os="windows">
 <What>Skipping Git for Windows</What>
@@ -144,10 +144,10 @@ On a nodecode.ai plan or API credit, skip the key: run `nodecode login`, or `/lo
 The key is saved in `~/.nodecode/auth.json`, mode 0600. The footer shows the <Term screen="setup" spot="model">provider and model</Term>.
 
 <Mistakes>
-<Mistake os="linux macos">
+<Mistake os="linux">
 <What>Retrying keys while the provider list is empty</What>
 <Why>No error shows. The list comes over HTTPS, and this machine has no CA bundle.</Why>
-<Instead><Only os="linux">Install `ca-certificates`</Only><Only os="macos">`brew reinstall ca-certificates`</Only>, then restart `nodecode`.</Instead>
+<Instead>Install `ca-certificates`, then restart `nodecode`.</Instead>
 </Mistake>
 <Mistake>
 <What>Pressing Esc on the provider list</What>

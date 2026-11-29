@@ -85,6 +85,22 @@ if [ "$os" = darwin ]; then
     *) export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-$floor.0}" ;;
   esac
 fi
+if [ "$os" = darwin ]; then
+  # The OpenSSL 3 a Mac release carries in lib/, with Mozilla's roots beside
+  # it: tools/build/openssl/build.sh's prefix (mac-build.sh builds it). The
+  # image is built against it (src/lib/openssl.lisp reads the setting as it
+  # loads) and opens the copy in lib/ at every start, so no Mac needs
+  # Homebrew. A build without it would open Homebrew's paths, which a fresh
+  # Intel Mac cannot have.
+  carried="${NODECODE_BUILD_MAC_OPENSSL:-}"
+  [ -n "$carried" ] || {
+    echo "pack: refusing, a Mac build needs NODECODE_BUILD_MAC_OPENSSL, the prefix tools/build/openssl/build.sh installed (mac-build.sh sets it)" >&2
+    exit 1
+  }
+  for f in lib/libcrypto.3.dylib lib/libssl.3.dylib cert.pem OPENSSL-LICENSE.txt; do
+    [ -s "$carried/$f" ] || { echo "pack: refusing, $carried/$f is missing (tools/build/openssl/build.sh)" >&2; exit 1; }
+  done
+fi
 # minos_within MINOS FLOOR: whether a Mach-O's minos (vtool's LC_BUILD_VERSION,
 # 10.15 or 15.0) is at or below FLOOR, read as major.minor: 10.15 within 10.15
 # and 15.0 within 15, 11.0 above 10.15 and 16.0 above 15. Anything that is not
@@ -245,10 +261,25 @@ cp "$work/nodecode"          "$stage/nodecode"
 if [ "$os" = darwin ]; then
   [ -x "$work/nodecode-launcher" ] || { echo "pack: refusing, the build left no nodecode-launcher" >&2; exit 1; }
   cp "$work/nodecode-launcher" "$stage/nodecode-launcher"
-  for bin in nodecode nodecode-launcher; do
+  mkdir -p "$stage/lib"
+  cp "$carried/lib/libcrypto.3.dylib" "$carried/lib/libssl.3.dylib" "$carried/cert.pem" \
+    "$carried/OPENSSL-LICENSE.txt" "$stage/lib/"
+  for bin in nodecode nodecode-launcher lib/libcrypto.3.dylib lib/libssl.3.dylib; do
     minos="$(vtool -show-build "$stage/$bin" 2>/dev/null | awk '$1 == "minos" { print $2; exit }')"
     minos_within "$minos" "$floor" || {
-      echo "pack: refusing, $bin needs macOS ${minos:-unknown}; the release floor is $floor (tools/build/sbcl/build.sh builds its runtime)" >&2
+      echo "pack: refusing, $bin needs macOS ${minos:-unknown}; the release floor is $floor (tools/build/sbcl/build.sh builds its runtime, tools/build/openssl/build.sh its OpenSSL)" >&2
+      exit 1
+    }
+  done
+  # dyld opens what a binary links before a line of Lisp runs, so a Mac that
+  # lacks one does not start at all: releases through 0.1.18 linked
+  # Homebrew's zstd. The executables link the system's libraries alone, and
+  # libssl finds libcrypto beside itself.
+  for bin in nodecode nodecode-launcher lib/libcrypto.3.dylib lib/libssl.3.dylib; do
+    foreign="$(otool -L "$stage/$bin" | tail -n +2 | awk '{ print $1 }' \
+      | grep -v -E '^(/usr/lib/|/System/Library/|@loader_path/lib(ssl|crypto)\.3\.dylib$)' || true)"
+    [ -z "$foreign" ] || {
+      echo "pack: refusing, $bin links what a Mac may not have: $foreign" >&2
       exit 1
     }
   done

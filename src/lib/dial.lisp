@@ -214,6 +214,29 @@ store => how many it took."
             ;; a certificate the store held already left an error queued
             (cffi:foreign-funcall "ERR_clear_error" :void)))))))
 
+;;; A Mac release carries Mozilla's roots as lib/cert.pem beside its OpenSSL
+;;; (tools/build/openssl/build.sh): an OpenSSL of the release's own has no
+;;; Homebrew cert.pem to find, and the system's /etc/ssl/cert.pem, the default
+;;; location it reads, is as old as the Mac's last update. Each shared context
+;;; takes both. SSL_CERT_FILE, when it is set, still names the default.
+
+(defun carried-roots (&optional (folder (ignore-errors (runtime-directory))))
+  "The CA bundle the release carries in the lib/ folder of FOLDER (the
+executable's), or NIL when it carries none."
+  (and folder (probe-file (merge-pathnames "lib/cert.pem" folder))))
+
+(defun add-carried-roots (context &optional (roots (carried-roots)))
+  "Add the certificates of ROOTS, a PEM bundle, to CONTEXT's store => T when
+they loaded, NIL when there is no bundle or OpenSSL refused it."
+  (when roots
+    (prog1 (= 1 (cffi:foreign-funcall "SSL_CTX_load_verify_locations"
+                                      :pointer context
+                                      :string (uiop:native-namestring roots)
+                                      :pointer (cffi:null-pointer)
+                                      :int))
+      ;; a certificate the default location held already left an error queued
+      (cffi:foreign-funcall "ERR_clear_error" :void))))
+
 (defun shared-client-context (next &rest args &key (verify-location :default) &allow-other-keys)
   "CL+SSL:MAKE-CONTEXT's advice: a context asked for by verify mode and the
 system's default location alone is that mode's shared one, with a reference
@@ -229,6 +252,7 @@ of its own for the caller to free; any other ask is NEXT's, a fresh context."
                (context (or (cdr (assoc mode *client-contexts*))
                             (let ((fresh (apply next args)))
                               #+win32 (ignore-errors (add-windows-system-certificates fresh))
+                              (ignore-errors (add-carried-roots fresh))
                               (cdar (push (cons mode fresh) *client-contexts*))))))
           (cffi:foreign-funcall "SSL_CTX_up_ref" :pointer context :int)
           context))))

@@ -261,13 +261,14 @@ grep -q 'glibc 2.31 is too old .* needs 2.34 or newer' "$root/output-glibc-focal
 grep -q 'downloading' "$root/output-glibc-focal" && fail 'glibc 2.31 downloaded before the refusal'
 printf '%s\n' 'install-test: glibc 2.35 installs, 2.31 is refused before the download'
 
-# --- the macOS floor and Homebrew prefix, by CPU -------------------------------
+# --- the macOS floor, by CPU, and no Homebrew -----------------------------------
 # A Mac build runs on its floor and later: macOS 15 on Apple Silicon, 10.15 on
 # Intel, compared as major and minor numbers -- 10.9 is older than 10.15, not
-# newer. Past the floor, the libraries are asked for under Homebrew's prefix
-# for the CPU: /opt/homebrew, or /usr/local on Intel. uname and sw_vers are
-# fakes; this box has neither prefix, so a Mac that passes its floor stops at
-# the missing libraries, before any download.
+# newer. Past the floor, a Mac without Homebrew goes on to the download: the
+# release carries its OpenSSL and roots. Through 0.1.18 the installer stopped
+# it to install Homebrew, whose installer refuses every Intel Mac. uname and
+# sw_vers are fakes; this box has neither Homebrew prefix, and the fake
+# release has no Mac tarball, so a Mac that passes stops at the download.
 # shellcheck disable=SC2016 # the fakes' own $1
 mac() { # NAME ARCH MACOS
   mkdir -p "$root/mac-$1"
@@ -293,23 +294,15 @@ else
   for case in 'intel-catalina x86_64 10.15.7' 'intel-catalina-0 x86_64 10.15' 'intel-bigsur x86_64 11.7.10' \
               'intel-sequoia x86_64 15.7' 'arm-sequoia arm64 15.0' 'arm-tahoe arm64 26.1'; do
     set -- $case
-    if mac "$1" "$2" "$3"; then mfail "macOS $3 on $2 installed with no openssl@3 or zstd" "$1"; fi
-    case "$2" in x86_64) prefix=/usr/local ;; *) prefix=/opt/homebrew ;; esac
+    if mac "$1" "$2" "$3"; then mfail "macOS $3 on $2 installed from a release with no Mac tarball" "$1"; fi
     grep -q 'too old' "$root/output-mac-$1" && mfail "macOS $3 on $2 was refused as too old" "$1"
-    grep -q 'nodecode needs Homebrew (https://brew.sh) and its openssl@3 zstd' "$root/output-mac-$1" \
-      || mfail "macOS $3 on $2 did not name the missing libraries" "$1"
-    grep -qx "  $prefix/bin/brew install openssl@3 zstd" "$root/output-mac-$1" \
-      || mfail "macOS $3 on $2 did not name Homebrew under $prefix" "$1"
-    case "$2" in
-      x86_64) grep -q "put the same files under /usr/local/opt" "$root/output-mac-$1" \
-                || mfail "an Intel Mac was not told where the libraries go without Homebrew" "$1" ;;
-      *) grep -q 'put the same files' "$root/output-mac-$1" && mfail 'an Apple Silicon Mac was told of an Intel-only fallback' "$1" ;;
-    esac
-    grep -q 'downloading' "$root/output-mac-$1" && mfail "macOS $3 on $2 downloaded without its libraries" "$1"
+    grep -q -i 'brew' "$root/output-mac-$1" && mfail "macOS $3 on $2 was sent to Homebrew" "$1"
+    grep -q "nodecode-test-$2-darwin.tar.gz" "$root/output-mac-$1" \
+      || mfail "macOS $3 on $2 without Homebrew did not go on to its own tarball" "$1"
   done
   if mac ppc ppc 10.5; then mfail 'a PowerPC Mac installed' ppc; fi
   grep -q 'no build for ppc' "$root/output-mac-ppc" || mfail 'a PowerPC Mac was not refused by name' ppc
-  printf '%s\n' 'install-test: a Mac is held to its own floor (15 on Apple Silicon, 10.15 on Intel) and asked for its own Homebrew prefix'
+  printf '%s\n' 'install-test: a Mac is held to its own floor (15 on Apple Silicon, 10.15 on Intel) and needs no Homebrew past it'
 fi
 
 # --- a release is installed only as its host vouches for it ------------------

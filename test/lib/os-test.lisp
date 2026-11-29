@@ -1133,6 +1133,27 @@ corrupt, or owner thread exited without unlocking')."
     (when (eq (nlk:platform) :linux)
       (is (search "Install it: apt install libsqlite3-0 (Debian, Ubuntu) or dnf install sqlite-libs (Fedora, RHEL)." line) "the package, per distribution"))))
 
+(deftest a-mac-release-opens-the-libraries-it-carries ()
+  ;; A Mac release carries the OpenSSL 3 it opens in lib/ beside the
+  ;; executable. A start opens the file of each recorded library's name
+  ;; there, never the path the box that built it had (Homebrew's, through
+  ;; 0.1.18), and a library the release does not carry opens as recorded.
+  (with-temp-trees ((release "release"))
+    (let ((built #p"/Users/Shared/nodecode-build/openssl/lib/libssl.3.dylib")
+          (system #p"/usr/lib/libsqlite3.dylib"))
+      (is (equal built (nlk::carried-library built release)) "no lib/ folder: the recorded path")
+      (is (equal built (nlk::carried-library built nil)) "no executable folder: the recorded path")
+      (let ((carried (merge-pathnames "lib/libssl.3.dylib" release)))
+        (ensure-directories-exist carried)
+        (with-open-file (out carried :direction :output :if-exists :supersede)
+          (write-string "dylib" out))
+        (is (equal (truename carried) (nlk::carried-library built release)) "the one lib/ carries")
+        (is (equal system (nlk::carried-library system release)) "one it does not carry: as recorded"))))
+  (when (eq (nlk:platform) :darwin)
+    (let ((hint (nlk::library-install-hint "libssl.3.dylib")))
+      (is (and hint (not (search "brew" hint))) "a Mac is never sent to Homebrew")
+      (is (null (nlk::library-install-hint "libzstd.1.dylib")) "nor told to install zstd, which nothing links"))))
+
 (deftest a-save-hands-the-image-libraries-to-the-first-init-hook ()
   ;; SBCL would open them again before any init hook, and a missing one would
   ;; stop the start in its debugger: the save takes each one off SBCL's reopen,
