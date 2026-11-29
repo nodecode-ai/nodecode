@@ -470,6 +470,36 @@ exit 0~%" ,inner))
                                                 :test #'uiop:string-prefix-p)
                                           :start 7 :radix 16))))))
 
+(deftest disarm-timers-stops-organism-timer-scheduler ()
+  ;; DISARM-TIMERS stops our SIGALRM-free timer scheduler and joins any
+  ;; running callback before a dump, and a process that keeps running can arm
+  ;; new timers again afterward.
+  (let ((started (bt2:make-semaphore :name "test-sched-started"))
+        (after (bt2:make-semaphore :name "test-sched-after"))
+        (idle nil)
+        (slow nil)
+        (post nil))
+    (nlk:with-cleanup ((nlk:cancel-timer idle)
+                       (nlk:cancel-timer slow)
+                       (nlk:cancel-timer post)
+                       #-win32 (sb-sys:enable-interrupt sb-unix:sigalrm #'sb-unix::sigalrm-handler)
+                       (nlk:collect-while-idle))
+      (setf idle (nlk:thread-timer (lambda ()) "test-sched-idle" 30 :repeat-interval 30)
+            slow (nlk:thread-timer (lambda () (bt2:signal-semaphore started) (sleep 0.25))
+                                   "test-sched-slow" 0.01 :repeat-interval 30))
+      (is (nlk:timer-armed-p idle) "idle timer is armed")
+      (is (bt2:wait-on-semaphore started :timeout 5) "slow callback started")
+      (nlk::disarm-timers)
+      (is (not (nlk:timer-armed-p idle)) "idle timer disarmed")
+      (is (not (nlk:timer-armed-p slow)) "slow repeating timer disarmed")
+      (is (notany (lambda (thread)
+                    (let ((tname (or (sb-thread:thread-name thread) "")))
+                      (or (equal "nodecode-timer-scheduler" tname)
+                          (equal "Timer test-sched-slow" tname))))
+                  (sb-thread:list-all-threads)) "scheduler and callback threads exited")
+      (setf post (nlk:thread-timer (lambda () (bt2:signal-semaphore after)) "test-sched-after" 0.01))
+      (is (bt2:wait-on-semaphore after :timeout 5) "timers fire again after disarm"))))
+
 (deftest a-folder-with-a-failed-file-freezes-and-says-so (with-cell-fixture (root))
   ;; The dump no longer refuses a folder that reported failures: it loads it,
   ;; says how many records it is freezing, and lets the image carry the

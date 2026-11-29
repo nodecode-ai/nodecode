@@ -10,17 +10,14 @@
 ;;;; to collect less. It moves collection into the window that is already dead
 ;;;; time.
 ;;;;
-;;;; Mechanism: SB-EXT:MAKE-TIMER with :THREAD T runs the callback on a
-;;;; normal newly-created thread. The provider request remains blocked on its
-;;;; own thread while SBCL stops all threads for the collection, so FORCE-COLLECTION
-;;;; never runs from an interrupt handler or with interrupts disabled. The timer
-;;;; thread is short-lived and the collection state is serialized below.
-;;;;
-;;;; The old :THREAD NIL policy interrupted whichever thread happened to be
-;;;; running when the signal arrived. That was unsafe for the allocator: a GC
-;;;; started in an interrupt context could race a different thread in LISP_ALLOC.
-;;;; No permanent worker: the timer thread has no foreign handles and is gone
-;;;; before an image is dumped.
+;;;; Mechanism: one lightweight Lisp scheduler thread (THREAD-TIMER below)
+;;;; waits on a condition variable until the earliest deadline and spawns each
+;;;; due callback on its own short-lived thread in normal thread context.
+;;;; Neither ITIMER_REAL nor SIGALRM is ever armed, so a timer can never
+;;;; interrupt foreign code holding libmalloc's lock (OpenSSL, SQLite) and
+;;;; call calloc from a signal handler. When no timers remain armed, the
+;;;; scheduler exits after a brief idle grace, and STOP-TIMER-SCHEDULER joins
+;;;; it and any active callbacks cleanly before an image is dumped.
 ;;;;
 ;;;; Scope: the nursery cap, the forced collection, the trim, and the numbers
 ;;;; that say what they cost. No heap sizing, no arena work.
@@ -135,12 +132,197 @@ value."
 (defparameter *nursery-restore-delay* 0.1
   "Seconds after the last WITH-NURSERY body ends before the nursery comes back down.")
 
-(defun thread-timer (function name seconds &rest keys)
-  "A timer calling FUNCTION on a thread of its own named NAME, scheduled SECONDS
-from now under KEYS, as SB-EXT:SCHEDULE-TIMER takes them. => the timer."
-  (let ((timer (sb-ext:make-timer function :thread t :name name)))
-    (apply #'sb-ext:schedule-timer timer seconds keys)
+;;; --- delayed timers without SIGALRM --------------------------------------
+;;; SBCL's SB-EXT:MAKE-TIMER delivers POSIX timers through ITIMER_REAL and
+;;; SIGALRM on whichever thread the signal interrupts. Even with :THREAD T,
+;;; RUN-EXPIRED-TIMERS creates the callback thread (alloc_thread_struct ->
+;;; calloc) inside the SIGALRM handler. When SIGALRM interrupts foreign code
+;;; holding libmalloc's lock (OpenSSL, SQLite), the nested calloc re-enters
+;;; that lock: macOS aborts on _os_unfair_lock_lock_slow (a memory fault at
+;;; the thread id, e.g. 0x307) and Linux glibc deadlocks. On Windows, SBCL's
+;;; timer watchdog thread also deadlocks SAVE-LISP-AND-DIE unless retired.
+
+(defstruct (scheduled-timer (:constructor %make-scheduled-timer))
+  "One delayed or repeating callback owned by the organism's timer scheduler."
+  (name "" :type string)
+  (function (error "scheduled-timer requires a function") :type function)
+  (deadline 0 :type integer)
+  (repeat-ticks nil :type (or null integer))
+  (armed nil :type boolean))
+
+(defvar *timer-lock* (bt2:make-lock :name "nodecode-timers")
+  "Serializes *SCHEDULED-TIMERS* and the scheduler thread's lifecycle.")
+
+(defvar *timer-cv* (bt2:make-condition-variable :name "nodecode-timers")
+  "Wakes the timer scheduler when an earlier deadline arrives or on stop.")
+
+(defvar *scheduled-timers* nil
+  "Scheduled timers kept in ascending DEADLINE order.")
+
+(defvar *timer-scheduler-thread* nil
+  "The running timer scheduler thread, or NIL when idle or stopped.")
+
+(defvar *timer-scheduler-stopping* nil
+  "Non-NIL while STOP-TIMER-SCHEDULER drains the scheduler and callbacks.")
+
+(defparameter *timer-scheduler-idle-seconds* 2.0d0
+  "Seconds an empty timer scheduler waits for another arm before exiting.")
+
+(defun timer-ticks (seconds &optional (minimum 0))
+  "SECONDS converted to internal real time ticks, at least MINIMUM."
+  (max minimum (round (* (max 0 seconds) internal-time-units-per-second))))
+
+(defun insert-scheduled-timer (timer)
+  "Insert TIMER into *SCHEDULED-TIMERS* in ascending DEADLINE order. Caller
+holds *TIMER-LOCK*."
+  (let ((deadline (scheduled-timer-deadline timer)))
+    (if (or (null *scheduled-timers*)
+            (< deadline (scheduled-timer-deadline (first *scheduled-timers*))))
+        (push timer *scheduled-timers*)
+        (loop for cell on *scheduled-timers*
+              while (and (cdr cell)
+                         (<= (scheduled-timer-deadline (cadr cell)) deadline))
+              finally (setf (cdr cell) (cons timer (cdr cell))))))
+  timer)
+
+(defun timer-armed-p (timer)
+  "Whether TIMER is currently scheduled to fire."
+  (and (scheduled-timer-p timer)
+       (bt2:with-lock-held (*timer-lock*)
+         (scheduled-timer-armed timer))))
+
+(defun cancel-timer (timer)
+  "Unschedule TIMER if armed. Safe on NIL or an already-fired timer. => NIL."
+  (when (scheduled-timer-p timer)
+    (bt2:with-lock-held (*timer-lock*)
+      (when (scheduled-timer-armed timer)
+        (setf (scheduled-timer-armed timer) nil
+              *scheduled-timers* (delete timer *scheduled-timers* :test #'eq :count 1))
+        (bt2:condition-notify *timer-cv*))))
+  nil)
+
+(defun spawn-timer-callback (name function)
+  "Run FUNCTION on a fresh thread named `Timer NAME', never from a signal
+handler."
+  (ignore-errors
+    (sb-thread:make-thread
+     (lambda ()
+       (with-handlers ((error () nil))
+         (funcall function)))
+     :name (format nil "Timer ~a" name))))
+
+(defun run-timer-scheduler ()
+  "Scheduler thread body: sleep until the earliest deadline, spawn due
+callbacks on their own threads outside *TIMER-LOCK*, and exit after
+*TIMER-SCHEDULER-IDLE-SECONDS* with no timers armed or immediately on stop."
+  (let ((self sb-thread:*current-thread*))
+    (unwind-protect
+         (loop
+           (let ((due nil)
+                 (exit nil))
+             (bt2:with-lock-held (*timer-lock*)
+               (loop
+                 (when *timer-scheduler-stopping*
+                   (setf exit t)
+                   (return))
+                 (let ((head (first *scheduled-timers*)))
+                   (cond
+                     ((null head)
+                      (when due
+                        (return))
+                      (bt2:condition-wait *timer-cv* *timer-lock*
+                                          :timeout *timer-scheduler-idle-seconds*)
+                      (when (or *timer-scheduler-stopping* (null *scheduled-timers*))
+                        (setf exit t)
+                        (return)))
+                     (t
+                      (let ((now (get-internal-real-time)))
+                        (if (<= (scheduled-timer-deadline head) now)
+                            (progn
+                              (pop *scheduled-timers*)
+                              (let ((repeat (scheduled-timer-repeat-ticks head)))
+                                (if repeat
+                                    (progn
+                                      (setf (scheduled-timer-deadline head) (+ now repeat))
+                                      (insert-scheduled-timer head))
+                                    (setf (scheduled-timer-armed head) nil)))
+                              (push (cons (scheduled-timer-name head)
+                                          (scheduled-timer-function head))
+                                    due))
+                            (if due
+                                (return)
+                                (let ((wait (/ (- (scheduled-timer-deadline head) now)
+                                               (float internal-time-units-per-second 1d0))))
+                                  (bt2:condition-wait *timer-cv* *timer-lock*
+                                                      :timeout (max 0.001d0 wait))))))))))
+               (when exit
+                 (when (eq *timer-scheduler-thread* self)
+                   (setf *timer-scheduler-thread* nil))))
+             (dolist (item (nreverse due))
+               (spawn-timer-callback (car item) (cdr item)))
+             (when exit
+               (return))))
+      (bt2:with-lock-held (*timer-lock*)
+        (when (eq *timer-scheduler-thread* self)
+          (setf *timer-scheduler-thread* nil))))))
+
+(defun thread-timer (function name seconds &key repeat-interval)
+  "A timer calling FUNCTION on a thread of its own named `Timer NAME',
+scheduled SECONDS from now (repeating every REPEAT-INTERVAL seconds when
+given), without arming SIGALRM or SBCL's timer thread. => the timer."
+  (let* ((now (get-internal-real-time))
+         (timer (%make-scheduled-timer
+                 :name name
+                 :function function
+                 :deadline (+ now (timer-ticks seconds))
+                 :repeat-ticks (and repeat-interval (timer-ticks repeat-interval 1))
+                 :armed nil)))
+    (bt2:with-lock-held (*timer-lock*)
+      (unless *timer-scheduler-stopping*
+        (setf (scheduled-timer-armed timer) t)
+        (insert-scheduled-timer timer)
+        (unless (and *timer-scheduler-thread*
+                     (sb-thread:thread-alive-p *timer-scheduler-thread*))
+          (setf *timer-scheduler-thread*
+                (sb-thread:make-thread #'run-timer-scheduler :name "nodecode-timer-scheduler")))
+        (bt2:condition-notify *timer-cv*)))
     timer))
+
+(defun stop-timer-scheduler (&optional (timeout 10))
+  "Cancel every scheduled timer, stop the scheduler thread first so no new
+callback can spawn, then wait up to TIMEOUT seconds for running `Timer ...'
+callbacks to finish. Safe before SAVE-LISP-AND-DIE; a process that keeps
+running after can arm new timers again."
+  (unwind-protect
+       (progn
+         (bt2:with-lock-held (*timer-lock*)
+           (setf *timer-scheduler-stopping* t)
+           (dolist (timer *scheduled-timers*)
+             (setf (scheduled-timer-armed timer) nil))
+           (setf *scheduled-timers* nil)
+           (bt2:condition-notify *timer-cv*))
+         (dolist (thread (sb-thread:list-all-threads))
+           (when (and (not (eq thread sb-thread:*current-thread*))
+                      (equal "nodecode-timer-scheduler" (or (sb-thread:thread-name thread) "")))
+             (sb-thread:join-thread thread :default nil :timeout timeout)))
+         (dolist (thread (sb-thread:list-all-threads))
+           (when (and (not (eq thread sb-thread:*current-thread*))
+                      (uiop:string-prefix-p "Timer " (or (sb-thread:thread-name thread) "")))
+             (sb-thread:join-thread thread :default nil :timeout timeout))))
+    (bt2:with-lock-held (*timer-lock*)
+      (dolist (timer *scheduled-timers*)
+        (setf (scheduled-timer-armed timer) nil))
+      (setf *scheduled-timers* nil
+            *timer-scheduler-thread* nil
+            *timer-scheduler-stopping* nil))))
+
+(defun prepare-timers-for-save ()
+  "Save hook: stop the timer scheduler and callbacks, and restore any raised
+nursery before SAVE-LISP-AND-DIE snapshots the heap."
+  (stop-timer-scheduler)
+  (restore-nursery))
+
+(pushnew 'prepare-timers-for-save sb-ext:*save-hooks*)
 
 (defun call-with-nursery (bytes thunk)
   "THUNK's values, the nursery at least BYTES while it runs (WITH-NURSERY)."
@@ -335,7 +517,7 @@ check gives them back.")
   ;; the next one.
   `(let ((,timer (thread-timer #'force-collection "nodecode-gc" *collect-delay*)))
      (unwind-protect (progn ,@body)
-       (sb-ext:unschedule-timer ,timer))))
+       (cancel-timer ,timer))))
 
 (defvar *forced-consed-at* 0
   "SB-EXT:GET-BYTES-CONSED as of the last forced collection.")
@@ -671,7 +853,7 @@ own, COLLECT-WHEN-IDLE."
   ;; and the image keeps the variable. Without this, a warm launch would find
   ;; the dead timer and arm nothing -- no idle collection would ever run, and an
   ;; idle shell would keep the image pages it had read once.
-  (if (and *idle-timer* (sb-ext:timer-scheduled-p *idle-timer*))
+  (if (and *idle-timer* (timer-armed-p *idle-timer*))
       *idle-timer*
       (setf *idle-consed-at* (sb-ext:get-bytes-consed)
             *idle-timer* (thread-timer #'collect-when-idle "nodecode-idle-gc" interval

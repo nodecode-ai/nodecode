@@ -235,7 +235,7 @@ else (:ESCAPED TEXT), the error that left the warmer."
                  (is (eql 1 (gethash "max_tokens" (nlk::decode-json (first sent)))))
                  (is (eql 1 (nle::warmer-refreshes armed)))
                  (is (eq armed (gethash "s-tool" nle::*cache-warmers*)) "still the session's")
-                 (is (sb-ext:timer-scheduled-p (nle::warmer-timer armed)) "and due again")
+                 (is (nlk:timer-armed-p (nle::warmer-timer armed)) "and due again")
                  (is (eql 1 (gethash :refreshed nle::*cache-warming-tally*)))))
           (nle::disarm-cache-warmer "s-tool"))))))
 
