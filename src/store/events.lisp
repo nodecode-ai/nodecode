@@ -1173,13 +1173,12 @@ facts that waited on it, in order."
 ;;; zip and MATERIALIZE-EVENT's initargs are all derived from this one table,
 ;;; so a column cannot be added to the schema and forgotten in a reader.
 
-(defparameter +insert-event-sql+
+(defparameter +insert-event-no-returning-sql+
   (let ((columns (mapcar #'first (rest +event-row-columns+))))
     (flet ((parameter (column)
              (1+ (position column columns :test #'string=))))
       (format nil "insert into events (~{~a~^, ~}) values (~{~a~^, ~})
-                   on conflict (event_id) do nothing
-                   returning log_position, aggregate_sequence"
+                   on conflict (event_id) do nothing"
               columns
               (loop for column in columns
                     for n from 1
@@ -1196,10 +1195,29 @@ facts that waited on it, in order."
                                         n (parameter "aggregate_type")
                                         (parameter "aggregate_id"))
                                 (format nil "?~d" n))))))
+  "INSERT-EVENT-ROW's statement for SQLite older than 3.35 (e.g. macOS 10.15-11),
+which lacks the RETURNING clause.")
+
+(defparameter +insert-event-sql+
+  (format nil "~a~%                   returning log_position, aggregate_sequence"
+          +insert-event-no-returning-sql+)
   "INSERT-EVENT-ROW's statement: every envelope column but LOG_POSITION,
 which is the store's own. An unstated AGGREGATE_SEQUENCE is the aggregate's
 next, read inside the statement; an EVENT_ID already in the log writes
 nothing and returns no row.")
+
+(defparameter *sqlite-returning-p* :auto
+  "Whether INSERT-EVENT-ROW uses SQLite's RETURNING clause (3.35.0+).
+:AUTO queries sqlite3_libversion_number at run time; tests may bind NIL to
+exercise the pre-3.35 path on newer SQLite.")
+
+(defun sqlite-returning-p ()
+  "True when the loaded libsqlite3 supports INSERT ... RETURNING (3.35.0+)."
+  (if (eq *sqlite-returning-p* :auto)
+      (>= (cffi:foreign-funcall
+           ("sqlite3_libversion_number" :library sqlite-ffi::sqlite3-lib) :int)
+          3035000)
+      (not (null *sqlite-returning-p*))))
 
 (defun insert-event-row (handle &rest columns)
   "Write one envelope row inside the caller's transaction: COLUMNS are the
@@ -1215,7 +1233,17 @@ the aggregate's next."
   ;; write instead of landing, and a consumer draining the memory holds the
   ;; very object PAGE-EVENTS would have built from the row.
   (destructuring-bind (&optional position sequence)
-      (first (apply #'sqlite:execute-to-list handle +insert-event-sql+ columns))
+      (if (sqlite-returning-p)
+          (first (apply #'sqlite:execute-to-list handle +insert-event-sql+ columns))
+          (progn
+            (apply #'sqlite:execute-non-query handle +insert-event-no-returning-sql+ columns)
+            (when (plusp (sqlite:execute-single handle "select changes()"))
+              (first (sqlite:execute-to-list
+                      handle
+                      "select log_position, aggregate_sequence from events where event_id = ?1"
+                      (nth (load-time-value
+                            (1- (position :event-id +event-row-columns+ :key #'second)))
+                           columns))))))
     (when position
       (let* ((columns (copy-list columns))
              ;; the payload text's length, the measure the ring's budget is in

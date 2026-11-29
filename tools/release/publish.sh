@@ -2,11 +2,13 @@
 # publish.sh --- build one committed release for Linux, Windows and macOS and
 # publish it to nodecode.ai/dl under one label.
 #
-# Three archives, one commit, no CI. The Linux tarball is packed by pack.sh,
+# Four archives, one commit, no CI. The Linux tarball is packed by pack.sh,
 # the Windows zip in the Windows sandbox on the build host (pack-windows.sh,
 # NODECODE_WINBOX_HOST), the Apple Silicon tarball on a Mac over ssh
-# (pack-macos.sh, NODECODE_MACOS_HOST), and this script drives all three: SBCL cannot
-# cross-compile, so the arms are the machines that can build them, and each
+# (pack-macos.sh, NODECODE_MACOS_HOST), the Intel Mac tarball on an Intel Mac
+# over ssh (pack-macos.sh --arch x86_64, NODECODE_MACOS_INTEL_HOST), and this
+# script drives all four: SBCL cannot cross-compile, so the arms are the
+# machines that can build them, and each
 # builder stays the authority for what its release carries. This arm transports
 # the archives and sidecars, proves the bytes the public endpoints serve, and
 # only then writes the channel pointers -- all to the same label, or none. No
@@ -49,7 +51,8 @@ case "$channel" in
 esac
 
 # Every platform rides every release. Leaving one out is said, never assumed
-# (platforms.sh): NODECODE_PUBLISH_SKIP_MACOS publishes without the Mac's arm,
+# (platforms.sh): NODECODE_PUBLISH_SKIP_MACOS publishes without the Apple
+# Silicon Mac's arm, NODECODE_PUBLISH_SKIP_MACOS_INTEL without the Intel Mac's,
 # NODECODE_PUBLISH_SKIP_WINDOWS holds Windows on the release it runs. A
 # platform left out packs nothing, and every pointer of it keeps naming the
 # label it names.
@@ -144,8 +147,9 @@ mkdir -p "$OUT"
 have() { test -s "$(archive_of "$1")" && test -s "$(archive_of "$1").sha256"; }
 
 # Each arm is packed by the machine that can pack it: the Linux tarball here,
-# the Mac tarball on the Mac (pack-macos.sh builds, smokes and proves the
-# revision there over ssh), the Windows zip in the sandbox on the build host --
+# each Mac tarball on a Mac of its CPU (pack-macos.sh builds, smokes and
+# proves the revision there over ssh), the Windows zip in the sandbox on the
+# build host --
 # pack-windows.sh starts the winbox container on NODECODE_WINBOX_HOST, builds
 # and smokes the revision there -- each handing back an archive named for this
 # label. One red arm fails the publish: the pointers below name one commit for every platform, so
@@ -155,12 +159,19 @@ have x86_64-linux || just tarball "$commit" "$OUT" || {
   echo "publish: the Linux arm did not pack $label; nothing moves." >&2
   exit 1
 }
-# The Mac before the sandbox: a Mac that does not answer fails in seconds,
+# The Macs before the sandbox: a Mac that does not answer fails in seconds,
 # where the sandbox takes minutes to boot.
 if has_platform arm64-darwin; then
   have arm64-darwin || just macos "$commit" "$OUT" || {
     echo "publish: the macOS arm did not pack $label; $OUT/macos-$label.log names the step. Nothing moves." >&2
     echo "publish: NODECODE_PUBLISH_SKIP_MACOS=1 publishes without it, leaving stable-arm64-darwin where it is." >&2
+    exit 1
+  }
+fi
+if has_platform x86_64-darwin; then
+  have x86_64-darwin || just macos-intel "$commit" "$OUT" || {
+    echo "publish: the macOS Intel arm did not pack $label; $OUT/macos-intel-$label.log names the step. Nothing moves." >&2
+    echo "publish: NODECODE_PUBLISH_SKIP_MACOS_INTEL=1 publishes without it, leaving stable-x86_64-darwin where it is." >&2
     exit 1
   }
 fi

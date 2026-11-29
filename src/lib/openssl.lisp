@@ -19,20 +19,21 @@
 ;;;; path it was loaded from on the box that built it. So the path named here
 ;;;; is the one the release opens on the operator's Mac: openssl@3's own keg
 ;;;; link, which no other OpenSSL formula moves, and in it the versioned file,
-;;;; the install name libssl links its libcrypto by. tools/install/install.sh
-;;;; asks for those two files, and tools/release/mac-build.sh refuses to build
-;;;; without them.
+;;;; the install name libssl links its libcrypto by. Its prefix is Homebrew's
+;;;; own for the CPU: /opt/homebrew on Apple Silicon, /usr/local on an Intel
+;;;; Mac (one on a macOS Homebrew no longer supports, like 10.15, holds the
+;;;; same files at that path). tools/install/install.sh asks for those two
+;;;; files, and tools/release/mac-build.sh refuses to build without them.
 ;;;;
 ;;;; A cl+ssl already loaded from anywhere else when this file loads is an
 ;;;; error: that image would carry the other path into its dump.
 ;;;;
 ;;;; Everywhere else this file is empty: Linux opens libssl.so.3 by soname,
-;;;; Windows ships OpenSSL 3's DLLs beside the executable, and an Intel Mac has
-;;;; no build.
+;;;; and Windows ships OpenSSL 3's DLLs beside the executable.
 
 (in-package #:cl-user)
 
-#+(and darwin arm64)
+#+darwin
 (macrolet ((pin (define library path)
              `(let ((loaded (find ',library (cffi:list-foreign-libraries :loaded-only t)
                                   :key #'cffi:foreign-library-name)))
@@ -42,7 +43,15 @@
                           load nodecode into an image that has not loaded cl+ssl"
                          (cffi:foreign-library-pathname loaded) ,path))
                 (,define ,path))))
-  (pin cl+ssl/config:define-libcrypto-path cl+ssl/config::libcrypto
-       "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib")
-  (pin cl+ssl/config:define-libssl-path cl+ssl/config::libssl
-       "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib"))
+  #+(and darwin arm64)
+  (progn
+    (pin cl+ssl/config:define-libcrypto-path cl+ssl/config::libcrypto
+         "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib")
+    (pin cl+ssl/config:define-libssl-path cl+ssl/config::libssl
+         "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib"))
+  #+(and darwin x86-64)
+  (progn
+    (pin cl+ssl/config:define-libcrypto-path cl+ssl/config::libcrypto
+         "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib")
+    (pin cl+ssl/config:define-libssl-path cl+ssl/config::libssl
+         "/usr/local/opt/openssl@3/lib/libssl.3.dylib")))

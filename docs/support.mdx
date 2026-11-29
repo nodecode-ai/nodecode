@@ -10,9 +10,9 @@ summary: "What works today on each platform, and what is limited or unfinished."
 | --- | --- | --- | --- |
 | Linux x86_64, glibc 2.34+ | Yes | systemd user unit | Yes |
 | macOS 15+, Apple Silicon | Yes | LaunchAgent | Yes |
+| macOS 10.15+, Intel | Yes | LaunchAgent | Yes |
 | Windows x86_64 | Yes | None | Yes |
 | Linux arm64 | No | | |
-| macOS Intel | No | | |
 
 Requirements: [Install](install.mdx).
 
@@ -20,7 +20,7 @@ Requirements: [Install](install.mdx).
 ## Works today
 
 - The shell (the terminal UI), the local gateway, durable sessions and profiles.
-- One-line install on the three platforms above. See [Install](install.mdx).
+- One-line install on each platform above with a build. See [Install](install.mdx).
 - Automatic updates on installed builds. See [Updates](updates.mdx).
 - Four provider wire formats: `openai-completions`, `openai-responses`, `anthropic`, `google`. See [Models](models.mdx).
 - A nodecode.ai account: `nodecode login` signs in in a browser, and the footer shows the plan's requests left. See [First run](first-run.mdx#a-nodecodeai-account).

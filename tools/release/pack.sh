@@ -10,9 +10,10 @@
 #
 # One script for Linux and macOS. SBCL cannot cross-compile, so the box this
 # runs on names the build: nodecode-<rev>-x86_64-linux from the Linux release
-# box, nodecode-<rev>-arm64-darwin from a Mac. Windows is a third machine
-# again and has its own arm -- pack-windows.sh drives the local Windows
-# sandbox, and a publish carries those two. The installer asks uname the same
+# box, nodecode-<rev>-arm64-darwin from an Apple Silicon Mac,
+# nodecode-<rev>-x86_64-darwin from an Intel Mac. Windows is a machine of its
+# own again and has its own arm -- pack-windows.sh drives the local Windows
+# sandbox, and a publish carries them all. The installer asks uname the same
 # two questions and fetches the name they spell.
 #
 # The six, and a seventh on macOS:
@@ -69,13 +70,36 @@ case "$arch" in
   *) echo "pack: no release arm for $arch" >&2; exit 1 ;;
 esac
 
-# A Mac release runs on macOS 15 and later whichever Mac packs it: clang
-# otherwise targets the builder's own macOS, and the launcher it compiles
-# would refuse to start on an older one.
-floor=15
+# A Mac release runs on its floor and later whichever Mac packs it: macOS 15
+# on Apple Silicon, 10.15 on Intel (tools/build/sbcl/build.sh builds the
+# runtime for the same floor). clang otherwise targets the builder's own
+# macOS, and the launcher it compiles would refuse to start on an older one.
+# The target is major.minor: 15 is 15.0, 10.15 is itself.
 if [ "$os" = darwin ]; then
-  export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-$floor.0}"
+  case "$arch" in
+    arm64) floor=15 ;;
+    x86_64) floor=10.15 ;;
+  esac
+  case "$floor" in
+    *.*) export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-$floor}" ;;
+    *) export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-$floor.0}" ;;
+  esac
 fi
+# minos_within MINOS FLOOR: whether a Mach-O's minos (vtool's LC_BUILD_VERSION,
+# 10.15 or 15.0) is at or below FLOOR, read as major.minor: 10.15 within 10.15
+# and 15.0 within 15, 11.0 above 10.15 and 16.0 above 15. Anything that is not
+# a version, an empty read included, is not within. mac-build.sh holds the
+# same text (release-test.sh compares the two).
+minos_within() {
+  awk -v m="$1" -v f="$2" 'BEGIN {
+    if (m !~ /^[0-9]+(\.[0-9]+)*$/ || f !~ /^[0-9]+(\.[0-9]+)*$/) exit 1
+    split(m, a, "."); split(f, b, ".")
+    if (a[1] + 0 < b[1] + 0) exit 0
+    if (a[1] + 0 > b[1] + 0) exit 1
+    if (a[2] + 0 <= b[2] + 0) exit 0
+    exit 1
+  }'
+}
 
 # NINE hex digits, explicitly. A bare `--short' takes its length from the
 # repository it runs in -- core.abbrev=auto sizes it by object count -- so the
@@ -198,7 +222,7 @@ if [ "$os" = linux ]; then
   sbcl --noinform --non-interactive \
     --eval "(unless (equal (ql-dist:version (ql-dist:find-dist \"quicklisp\")) \"$dist\") (ql-dist:install-dist \"http://beta.quicklisp.org/dist/quicklisp/$dist/distinfo.txt\" :replace t :prompt nil))"
   ( cd "$sys" && sbcl --dynamic-space-size 4096 --control-stack-size 8MB --noinform --non-interactive \
-      --eval '(push (truename ".") asdf:*central-registry*)' --eval '(ql:quickload "nodecode" :silent t)' >/dev/null )
+      --eval '(push (truename ".") asdf:*central-registry*)' --eval '(ql:quickload "nodecode/openssl" :silent t)' --eval '(ql:quickload "nodecode" :silent t)' >/dev/null )
   exec 9>&-
 fi
 
@@ -223,7 +247,7 @@ if [ "$os" = darwin ]; then
   cp "$work/nodecode-launcher" "$stage/nodecode-launcher"
   for bin in nodecode nodecode-launcher; do
     minos="$(vtool -show-build "$stage/$bin" 2>/dev/null | awk '$1 == "minos" { print $2; exit }')"
-    [ -n "$minos" ] && [ "${minos%%.*}" -le "$floor" ] || {
+    minos_within "$minos" "$floor" || {
       echo "pack: refusing, $bin needs macOS ${minos:-unknown}; the release floor is $floor (tools/build/sbcl/build.sh builds its runtime)" >&2
       exit 1
     }

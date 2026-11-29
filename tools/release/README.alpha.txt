@@ -1,4 +1,4 @@
-nodecode — alpha build (Linux x86_64, macOS Apple Silicon)
+nodecode - alpha build (Linux x86_64, macOS Apple Silicon and Intel)
 
 WHAT THIS IS
   A self-contained build. No git clone, no SBCL, no Quicklisp, no compile
@@ -35,12 +35,15 @@ CHECK YOUR BOX FIRST — LINUX
   On a bare Debian, all four of those come from:
     sudo apt install -y ca-certificates git libsqlite3-0 openssl
 
-CHECK YOUR BOX FIRST — MACOS
-  Apple Silicon, macOS 15 or newer. Paste this:
+CHECK YOUR BOX FIRST - MACOS
+  Apple Silicon, macOS 15 or newer; or Intel, macOS 10.15 or newer.
+  Homebrew's prefix is /opt/homebrew on Apple Silicon and /usr/local on
+  Intel. Paste this:
 
     sw_vers -productVersion
-    printf '%-18s ' openssl@3; [ -e /opt/homebrew/opt/openssl@3/lib/libssl.3.dylib ] && echo present || echo MISSING
-    printf '%-18s ' zstd; [ -e /opt/homebrew/opt/zstd/lib/libzstd.1.dylib ] && echo present || echo MISSING
+    p=/opt/homebrew; [ "$(uname -m)" = x86_64 ] && p=/usr/local
+    printf '%-18s ' openssl@3; [ -e "$p/opt/openssl@3/lib/libssl.3.dylib" ] && echo present || echo MISSING
+    printf '%-18s ' zstd; [ -e "$p/opt/zstd/lib/libzstd.1.dylib" ] && echo present || echo MISSING
     printf '%-18s ' git; command -v git >/dev/null && echo present || echo MISSING
 
   Homebrew's openssl@3 and zstd are required: the build opens both by their
@@ -48,6 +51,10 @@ CHECK YOUR BOX FIRST — MACOS
   The CA bundle comes with openssl@3, so the provider list is not empty on a
   Mac for that reason.
     brew install openssl@3 zstd
+
+  On an Intel Mac whose macOS Homebrew no longer supports (10.15), the same
+  files must be there all the same: /usr/local/opt/openssl@3 and
+  /usr/local/opt/zstd, with the CA bundle at /usr/local/etc/openssl@3/cert.pem.
 
   It is openssl@3 by name: the build opens that formula's own path. Homebrew's
   unversioned `openssl' is OpenSSL 4 now, which removed a function this build

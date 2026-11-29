@@ -79,8 +79,9 @@ beside the binary in a release, under tools/install/ in a checkout. NIL when
 neither is there.")
 
 (defun release-platform ()
-  "ARCH-OS as a release names itself: x86_64-linux, arm64-darwin. The names
-pack.sh gives a tarball, from the same two reads the kernel makes of itself."
+  "ARCH-OS as a release names itself: x86_64-linux, arm64-darwin, x86_64-darwin,
+x86_64-windows. The names pack.sh gives a tarball, from the same two reads the
+kernel makes of itself."
   (format nil "~a-~a"
           (ecase (nlk:architecture) (:x64 "x86_64") (:arm64 "arm64"))
           (case (nlk:platform) (:darwin "darwin") (:windows "windows") (t "linux"))))

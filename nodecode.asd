@@ -46,13 +46,14 @@ of stacking."
                                                :ignore-error-status t))))))
       (format nil "~a~@[+~a~]" base commit))))
 
-;; Which OpenSSL cl+ssl opens on an Apple Silicon Mac: Homebrew's openssl@3, by
-;; its own versioned path, never the unversioned `openssl' Homebrew now points
+;; Which OpenSSL cl+ssl opens on a Mac: Homebrew's openssl@3, by its own
+;; versioned path under Homebrew's prefix (/opt/homebrew on Apple Silicon,
+;; /usr/local on Intel), never the unversioned `openssl' Homebrew now points
 ;; at OpenSSL 4 (src/lib/openssl.lisp). A system of its own because it must
 ;; load before cl+ssl does, and nodecode's own files load after every
 ;; dependency.
 (defsystem "nodecode/openssl"
-  :description "On Apple Silicon, cl+ssl opens Homebrew's openssl@3 by its versioned path."
+  :description "On a Mac, cl+ssl opens Homebrew's openssl@3 by its versioned path."
   :license "MIT"
   :depends-on ("cl+ssl/config")
   :components ((:file "src/lib/openssl")))
