@@ -36,18 +36,19 @@ for patch in "$here"/patches/*.patch; do
   echo "sbcl: applying $(basename "$patch")"
   patch -p1 < "$patch"
 done
-# The release runs on its floor and later, whichever Mac builds it: macOS 15
-# on Apple Silicon, 10.15 on Intel. A runtime built for the builder's own
-# macOS refuses to start on any older one. SBCL's arm64-darwin Config reads
-# no SBCL_MACOSX_VERSION_MIN (only its x86-64 and ppc Configs do), so the
-# floor also goes to clang itself, which reads MACOSX_DEPLOYMENT_TARGET:
-# without it an Apple Silicon runtime takes the builder's own macOS (minos 26
-# on rev) and pack.sh refuses it. The target is major.minor: a floor that
-# names a minor (10.15) is one already, a bare major (15) is 15.0.
+# The release runs on its floor and later, whichever Mac builds it: macOS 11
+# on Apple Silicon (Big Sur, the first macOS for Apple Silicon), 10.15 on
+# Intel. A runtime built for the builder's own macOS refuses to start on any
+# older one. SBCL's arm64-darwin Config reads no SBCL_MACOSX_VERSION_MIN (only
+# its x86-64 and ppc Configs do), so the floor also goes to clang itself,
+# which reads MACOSX_DEPLOYMENT_TARGET: without it an Apple Silicon runtime
+# takes the builder's own macOS (minos 26 on rev) and pack.sh refuses it. The
+# target is major.minor: a floor that names a minor (10.15) is one already, a
+# bare major (11) is 11.0.
 if [ "$(uname -s)" = Darwin ]; then
   case "$(uname -m)" in
     x86_64) floor=10.15 ;;
-    *) floor=15 ;;
+    *) floor=11 ;;
   esac
   SBCL_MACOSX_VERSION_MIN="${SBCL_MACOSX_VERSION_MIN:-$floor}"
   case "$SBCL_MACOSX_VERSION_MIN" in

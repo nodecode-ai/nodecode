@@ -70,14 +70,14 @@ case "$arch" in
   *) echo "pack: no release arm for $arch" >&2; exit 1 ;;
 esac
 
-# A Mac release runs on its floor and later whichever Mac packs it: macOS 15
+# A Mac release runs on its floor and later whichever Mac packs it: macOS 11
 # on Apple Silicon, 10.15 on Intel (tools/build/sbcl/build.sh builds the
 # runtime for the same floor). clang otherwise targets the builder's own
 # macOS, and the launcher it compiles would refuse to start on an older one.
-# The target is major.minor: 15 is 15.0, 10.15 is itself.
+# The target is major.minor: 11 is 11.0, 10.15 is itself.
 if [ "$os" = darwin ]; then
   case "$arch" in
-    arm64) floor=15 ;;
+    arm64) floor=11 ;;
     x86_64) floor=10.15 ;;
   esac
   case "$floor" in
@@ -102,8 +102,8 @@ if [ "$os" = darwin ]; then
   done
 fi
 # minos_within MINOS FLOOR: whether a Mach-O's minos (vtool's LC_BUILD_VERSION,
-# 10.15 or 15.0) is at or below FLOOR, read as major.minor: 10.15 within 10.15
-# and 15.0 within 15, 11.0 above 10.15 and 16.0 above 15. Anything that is not
+# 10.15 or 11.0) is at or below FLOOR, read as major.minor: 10.15 within 10.15
+# and 11.0 within 11, 11.0 above 10.15 and 12.0 above 11. Anything that is not
 # a version, an empty read included, is not within. mac-build.sh holds the
 # same text (release-test.sh compares the two).
 minos_within() {

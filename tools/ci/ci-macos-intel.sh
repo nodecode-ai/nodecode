@@ -8,7 +8,7 @@
 # --arch x86_64, exactly as a release runs it, on the Intel Mac the publish
 # setting NODECODE_MACOS_INTEL_HOST names (an ssh host the runner's account
 # reaches). mac-build.sh builds nodecode-<label>-x86_64-darwin there for
-# macOS 10.15 and later, against zstd and openssl@3 under /usr/local, and the
+# macOS 10.15 and later, carrying its own OpenSSL 3 and roots, and the
 # tarball comes back proven byte-equal to the tree. The runner that drives the
 # Apple Silicon Mac drives this one too, one job after the other.
 #

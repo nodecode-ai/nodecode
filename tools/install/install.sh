@@ -86,6 +86,7 @@ esac
 
 os="$(uname -s)"
 arch="$(uname -m)"
+rosetta=0
 case "$os" in
   Linux)
     platform=linux
@@ -96,10 +97,25 @@ case "$os" in
     ;;
   Darwin)
     platform=darwin
+    # On Apple Silicon under Rosetta, uname -m reports x86_64 while the kernel
+    # answers 1 to sysctl.proc_translated. Switch to arm64 so a Rosetta
+    # terminal installs the native Apple Silicon build instead of x86_64.
+    if [ "$arch" = x86_64 ]; then
+      sysctl_cmd=''
+      if have sysctl; then
+        sysctl_cmd=sysctl
+      elif [ -x /usr/sbin/sysctl ]; then
+        sysctl_cmd=/usr/sbin/sysctl
+      fi
+      if [ -n "$sysctl_cmd" ] && [ "$("$sysctl_cmd" -n sysctl.proc_translated 2>/dev/null || true)" = 1 ]; then
+        arch=arm64
+        rosetta=1
+      fi
+    fi
     # The oldest macOS the build starts on, as major.minor: Apple Silicon
-    # builds are made for macOS 15, Intel ones for 10.15.
+    # builds are made for macOS 11, Intel ones for 10.15.
     case "$arch" in
-      arm64) macos_floor=15.0 macos_floor_name='15 (Sequoia)' ;;
+      arm64) macos_floor=11.0 macos_floor_name='11 (Big Sur)' ;;
       x86_64) macos_floor=10.15 macos_floor_name='10.15 (Catalina)' ;;
       *) die "no build for $arch" ;;
     esac
@@ -133,7 +149,8 @@ fi
 fi
 
 if [ "$platform" = darwin ]; then
-  # The executable carries its floor as LC_BUILD_VERSION minos (15.0 on Apple
+  [ "$rosetta" -eq 1 ] && say "Apple Silicon under Rosetta detected - installing native arm64 build"
+  # The executable carries its floor as LC_BUILD_VERSION minos (11.0 on Apple
   # Silicon, 10.15 on Intel): below that the loader refuses it. Major and
   # minor are compared as numbers, so 10.15.7 and 11.0 pass an Intel floor of
   # 10.15 and 10.14.6 does not.

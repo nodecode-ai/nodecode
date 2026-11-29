@@ -35,13 +35,13 @@ sha256=603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a
 roots=2026-11-05
 roots_sha256=427c064216761a1e72a8b30f0d954d08cb6e4435a82091fb865afd20c8497285
 
-# The release runs on its floor and later, whichever Mac builds it: macOS 15
+# The release runs on its floor and later, whichever Mac builds it: macOS 11
 # on Apple Silicon, 10.15 on Intel (tools/build/sbcl/build.sh holds the same
 # numbers; release-test.sh compares them). clang reads the floor from
 # MACOSX_DEPLOYMENT_TARGET, as major.minor.
 case "$(uname -m)" in
   x86_64) floor=10.15 target=darwin64-x86_64-cc ;;
-  arm64) floor=15 target=darwin64-arm64-cc ;;
+  arm64) floor=11 target=darwin64-arm64-cc ;;
   *) echo "openssl: no Mac build for a $(uname -m) Mac" >&2; exit 1 ;;
 esac
 case "$floor" in
