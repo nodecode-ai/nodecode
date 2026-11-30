@@ -2470,8 +2470,7 @@ runs on the shipped source alone."
   "A layer file whose load cost this many milliseconds or more is named on
 the board and in the report: every direct launch pays it again.")
 
-(defun describe-cells (&optional (cells *cells*) (stream *standard-output*)
-                        &aux (skipped '()) (slow '()))
+(defun describe-cells (&optional (cells *cells*) (stream *standard-output*))
   "One line per folder — what loaded, what it overrides, what collided — one
 SKIPPED line per layer file that would not run against this image, with the
 reason, and one FAILED line per failure, naming the layer file when there
@@ -2482,10 +2481,8 @@ the serve log, /cells, and the operator's terminal at boot."
   ;;
   ;; The layer files a build skips, and those whose load cost is
   ;; +SLOW-LAYER-FILE-MS+ or more in a boot, are also two standing notices
-  ;; (`layer' and `layer-slow'), each cleared when it names no file: the board
-  ;; every shell and `gateway status' reads, not only the boot line. A defvar
-  ;; whose initform sleeps, waits on a socket or reads the world would stall
-  ;; every direct launch, and nothing else names the file.
+  ;; (NOTE-LAYER-FILES), posted from every record whichever folders CELLS
+  ;; names: a one-folder report never clears another folder's notice.
   (dolist (cell cells)
     (unless (assoc nil cell.failures)
       (format stream "~&cell ~a: ~(~a~), ~d definition~:p~
@@ -2506,16 +2503,11 @@ the serve log, /cells, and the operator's terminal at boot."
                 ;; the generation the folder stands at, said once, on the layer's line
                 (and (eq cell.kind :layer) (ignore-errors (generation-label)))))
     (loop for (file . reason) in cell.skipped
-          do (format stream "~&cell ~a: SKIPPED ~a: ~a~%" cell.name file reason)
-             (push (format nil "~a/~a (~a)" cell.name file reason) skipped))
+          do (format stream "~&cell ~a: SKIPPED ~a: ~a~%" cell.name file reason))
     (loop for (file . ms) in cell.timings
           when (>= ms +slow-layer-file-ms+)
-            do (format stream "~&cell ~a: SLOW ~a: ~d ms to load~%" cell.name file ms)
-               (push (format nil "~a/~a (~d ms)" cell.name file ms) slow))
+            do (format stream "~&cell ~a: SLOW ~a: ~d ms to load~%" cell.name file ms))
     (dolist (failure cell.failures)
-      (when (car failure)
-        (push (format nil "~a/~a (~a)" cell.name (car failure) (failure-line (cdr failure)))
-              skipped))
       (format stream "~&cell ~a: FAILED ~@[~a: ~]~a~@[ — ~a~]~%"
               cell.name (car failure) (cdr failure)
               ;; a folder from before the rename names `nodecode-lisp': relink shipped, rewrite owned
@@ -2538,11 +2530,31 @@ the serve log, /cells, and the operator's terminal at boot."
                                    path path))
                           (t "this folder predates the rename: its .asd names the system ~
                   `nodecode-lisp', which this image does not provide"))))))))
+  (note-layer-files)
+  (length cells))
+
+(defun note-layer-files (&optional (cells *cells*) &aux (skipped '()) (slow '()))
+  "Post the board's two layer notices from CELLS, every record by default:
+`layer' names each layer file a folder skipped or failed, `layer-slow' each
+whose load cost +SLOW-LAYER-FILE-MS+ or more. A notice that names no file is
+cleared. => NIL"
+  ;; The board every shell and `gateway status' reads, not only the boot
+  ;; line. A defvar whose initform sleeps, waits on a socket or reads the
+  ;; world would stall every direct launch, and nothing else names the file.
+  (dolist (cell cells)
+    (loop for (file . reason) in cell.skipped
+          do (push (format nil "~a/~a (~a)" cell.name file reason) skipped))
+    (loop for (file . ms) in cell.timings
+          when (>= ms +slow-layer-file-ms+)
+            do (push (format nil "~a/~a (~d ms)" cell.name file ms) slow))
+    (loop for (file . text) in cell.failures
+          when file
+            do (push (format nil "~a/~a (~a)" cell.name file (failure-line text)) skipped)))
   (flet ((note (key control rows)
            (note-standing key (and rows (format nil control (length rows) rows)) :warning)))
     (note "layer" "this build did not load ~d layer file~:p: ~{~a~^, ~}" (reverse skipped))
     (note "layer-slow" "~d layer file~:p stalled this launch: ~{~a~^, ~}" (reverse slow)))
-  (length cells))
+  nil)
 
 (defun failure-line (text)
   "A layer file's failure TEXT as one line short enough to name beside it:
