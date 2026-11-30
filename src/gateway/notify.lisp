@@ -91,7 +91,9 @@ toast, on a Mac osascript's notice."
   "Spawn ARGV with no stdio and never wait on it: a thread of its own reaps it."
   ;; The one process spawn here, so a test stubs this name.
   (nlk:bind (((pid _ _ process)
-              (nlk:spawn-program argv :output nil :error-output nil)))
+              (nlk:spawn-program argv
+                                 :environment (nlk:environment-with (list nlk:+front-variable+))
+                                 :output nil :error-output nil)))
     (nlk:spawn "notify-reap" (nlk:wait-for-child pid process))))
 
 (defun notify-turn-end (op delivered)

@@ -14,25 +14,63 @@
 ;;; inside it: a shell that quits writes why and lets go, and one that crashes
 ;;; or loses its terminal ends the pipe all the same.
 
-(defparameter +front-variable+ "NODECODE_FRONT"
-  "The environment word on an organism a shell started (FRONT-ORGANISM): the
-shell's pid, and the sign that its stdin is that shell's pipe (WATCH-FRONT).")
-
 (defvar *fronted* nil
   "True in an organism a shell started and holds by its stdin.")
 
-(defun watch-front (&optional (pipe sb-sys:*stdin*))
+#+linux
+(defun process-parent-pid (pid)
+  "Parent PID of PID from /proc/<pid>/stat, or NIL when unreadable."
+  (ignore-errors
+    (let* ((line (uiop:read-file-string (format nil "/proc/~d/stat" pid) :external-format :latin-1))
+           (close-paren (position #\) line :from-end t)))
+      (when close-paren
+        (let ((ppid-start (position #\Space line :start (+ close-paren 2))))
+          (when ppid-start
+            (parse-integer line :start (1+ ppid-start) :junk-allowed t)))))))
+
+#+linux
+(defun front-pid-ancestor-p (front-pid &optional (max-hops 4))
+  "Whether FRONT-PID is an ancestor of this process within MAX-HOPS parent links
+(covering direct spawn, setsid -w, and sandbox wrappers)."
+  (loop with cur = (sb-posix:getpid)
+        repeat max-hops
+        for ppid = (process-parent-pid cur)
+        while (and (integerp ppid) (plusp ppid) (/= ppid cur))
+        when (= ppid front-pid) return t
+        do (setf cur ppid)))
+
+(defun front-stdin-valid-p (front-value)
+  "Whether FRONT-VALUE (from +FRONT-VARIABLE+) describes a live fronting pipe on
+fd 0 of this process rather than a stale variable inherited by an unrelated
+subprocess."
+  #+win32
+  (and (stringp front-value) (plusp (length front-value)))
+  #-win32
+  (let ((front-pid (ignore-errors (parse-integer front-value))))
+    (and (integerp front-pid)
+         (plusp front-pid)
+         ;; Real fronted stdin is always the pipe from FRONT-ORGANISM, never
+         ;; /dev/null (S_ISCHR), a TTY, or a regular file.
+         (ignore-errors (sb-posix:s-isfifo (sb-posix:stat-mode (sb-posix:fstat 0))))
+         ;; On Linux, require FRONT-PID to be a nearby ancestor (passing through
+         ;; setsid -w / sandbox wrappers, up to 4 hops) or already exited.
+         #+linux (or (front-pid-ancestor-p front-pid 4)
+                     (not (nlk:pid-live-p front-pid)))
+         #-linux t)))
+
+(defun watch-front (&optional (pipe sb-sys:*stdin* pipe-supplied-p))
   "When a shell started this headless owner (+FRONT-VARIABLE+), stop it once
 that shell lets go of PIPE, its stdin, the line it wrote first, if any, kept
 as the stop's reason for the next boot's note."
   ;; The word stays in the environment and the pipe on descriptor 0, so a
   ;; restart's exec (SERVE-NEXT :RESTART) still fronts for the same shell.
-  (when (uiop:getenv +front-variable+)
-    (setf *fronted* t)
-    (spawn "front-watch"
-      (let ((why (ignore-errors (read-line pipe nil nil))))
-        (when (plusp (length why)) (setf *stop-reason* why))
-        (serve-next :stop)))))
+  (when-let (front (uiop:getenv +front-variable+))
+    (when (or pipe-supplied-p (front-stdin-valid-p front))
+      (setf *fronted* t)
+      (spawn "front-watch"
+        (let ((why (ignore-errors (read-line pipe nil nil))))
+          (when (plusp (length why)) (setf *stop-reason* why))
+          (serve-next :stop))))))
 
 (define-error organism-exited (error) (status line)
   (:report "~:[the organism exited ~a before it served~;~:*~a~]" line status)

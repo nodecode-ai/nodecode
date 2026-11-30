@@ -447,15 +447,27 @@ window last collected it, or NIL."
   "DYNAMIC-USAGE as of the last collection that walked the whole heap -- a
 dead window's or the slack rule's -- or as the launch found it.")
 
+(defparameter *gc-slow-pause-seconds* 2.0d0
+  "Wall-clock seconds past which COLLECT-GENERATION logs a slow-GC warning to stderr.")
+
 (defun collect-generation (generation)
   "Collect generations 0 through GENERATION, GENERATION's own garbage
 included, and note their sizes."
   ;; The SBCL fact above: the oldest generation a (GC :GEN n) call reaches
   ;; unconditionally is n-1, so the call names the generation above, and the
   ;; oldest of all takes the full walk.
-  (if (>= generation 5)
-      (progn (sb-ext:gc :full t) (setf *forced-heap-at* (sb-kernel:dynamic-usage)))
-      (sb-ext:gc :gen (1+ generation)))
+  (let ((start (get-internal-real-time)))
+    (if (>= generation 5)
+        (progn (sb-ext:gc :full t) (setf *forced-heap-at* (sb-kernel:dynamic-usage)))
+        (sb-ext:gc :gen (1+ generation)))
+    (let ((elapsed (/ (- (get-internal-real-time) start)
+                      (coerce internal-time-units-per-second 'double-float))))
+      (when (and (numberp *gc-slow-pause-seconds*)
+                 (>= elapsed *gc-slow-pause-seconds*))
+        (ignore-errors
+          (format *error-output* "~&[gc] slow collect-generation gen=~d wall=~,2fs dyn=~,1fMB~%"
+                  generation elapsed (/ (sb-kernel:dynamic-usage) 1048576.0d0))
+          (finish-output *error-output*)))))
   (loop for each from 0 to generation
         do (setf (svref *generation-baseline* each) (sb-ext:generation-bytes-allocated each))))
 
@@ -714,13 +726,31 @@ working set."
                t))
     (incf *image-releases*)))
 
+(defvar *background-pageout-suspended* nil
+  "True while this process serves as a headless gateway: automatic MADV_PAGEOUT
+is skipped unless host MemAvailable falls below *IMAGE-PAGEOUT-PRESSURE-BYTES*
+or NODECODE_GATEWAY_PAGEOUT=1 is set.")
+
+(defparameter *image-pageout-pressure-bytes* (* 256 1024 1024)
+  "Host MemAvailable threshold in bytes below which a serving gateway still
+permits automatic image pageout.")
+
+(defun auto-image-pageout-allowed-p ()
+  "Whether automatic background image pageout (RELEASE-WIDE-READ, boot trim)
+may evict mapped image pages right now."
+  (or (not *background-pageout-suspended*)
+      (equal (uiop:getenv "NODECODE_GATEWAY_PAGEOUT") "1")
+      (let ((avail (available-memory-bytes)))
+        (and (integerp avail) (< avail *image-pageout-pressure-bytes*)))))
+
 (defun release-wide-read (&optional (bytes *wide-read-bytes*))
   "Give the image's pages back when this process holds more of them than
 BYTES, by default what one turn reads (*WIDE-READ-BYTES*)."
   ;; A launch that goes straight to work keeps what its boot read: the boot
   ;; trim waits for a still screen a streaming turn never shows, and the
   ;; cells start after it. A full walk reads the whole image too.
-  (when (when-let (held (image-resident-bytes)) (> held bytes))
+  (when (and (auto-image-pageout-allowed-p)
+             (when-let (held (image-resident-bytes)) (> held bytes)))
     (release-image-pages)))
 
 (defun trim-memory ()

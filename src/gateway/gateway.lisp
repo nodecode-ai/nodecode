@@ -5618,7 +5618,10 @@ back after them (NLK:TRIM-MEMORY)."
               (with-handlers ((error (condition)
                                 (warn "the floor this boot stands on was not handed on: ~a" condition)))
                 (hand-failed-self))
-              (when trim (nlk:trim-memory))))
+              (when trim
+                (if (nlk::auto-image-pageout-allowed-p)
+                    (nlk:trim-memory)
+                    (nlk::collect-generation nlk::*collect-generation*)))))
         ;; however the pass ends -- a gateway stopped meanwhile starts
         ;; none -- its mark goes with it, and a later pass's stays
         (when (eq nlk::*cells-starting* sent)

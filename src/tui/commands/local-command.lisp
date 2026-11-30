@@ -62,6 +62,7 @@ own into the LOCAL-COMMAND this answers."
     (handler-case
         (multiple-value-bind (pid output errors process)
             (spawn-program (shell-argv line) :directory directory
+                                             :environment (environment-with (list +front-variable+))
                                              :output :stream :error-output :output :input :null)
           (declare (ignore errors))
           (setf bang.pid pid)

@@ -4566,6 +4566,21 @@ request."
       (is (eq t nle::*fronted*)))
     (bt2:wait-on-semaphore nle::*serve-wake* :timeout 0)))
 
+(deftest front-stdin-validation-rejects-bogus-values-and-recognizes-ancestors ()
+  #-win32
+  (progn
+    (is (null (nle::front-stdin-valid-p "")) "empty value rejected")
+    (is (null (nle::front-stdin-valid-p "not-a-pid")) "non-numeric value rejected")
+    (is (null (nle::front-stdin-valid-p "0")) "zero pid rejected")
+    #+linux
+    (let ((ppid (nle::process-parent-pid (sb-posix:getpid))))
+      (is (and (integerp ppid) (plusp ppid)) "parent pid read from /proc")
+      (is (nle::front-pid-ancestor-p ppid 4) "direct parent is an ancestor")
+      (let ((gpid (nle::process-parent-pid ppid)))
+        (when (and (integerp gpid) (plusp gpid))
+          (is (nle::front-pid-ancestor-p gpid 4) "grandparent through setsid -w is an ancestor")))
+      (is (null (nle::front-pid-ancestor-p (sb-posix:getpid) 4)) "self is not its own ancestor"))))
+
 (deftest a-shell-tells-its-organism-first-and-waits-after (with-temp-directory (dir "front-told"))
   ;; TELL-FRONT says the reason the moment the shell knows it, before its
   ;; own teardown; a STOP-FRONT after it only waits, the reason said once.

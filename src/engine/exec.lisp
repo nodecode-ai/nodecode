@@ -2216,11 +2216,13 @@ which every home has one of and no one works in."
 snippet: NODECODE_SESSION_ID the id exactly, case kept, or no
 NODECODE_SESSION_ID at all where CLAIMABLE-SESSION-ID refuses it -- a
 Nodecode started from another Nodecode's shell inherits that one's id, and
-must not hand it on as its own."
+must not hand it on as its own. NODECODE_FRONT is always stripped so a child
+`nodecode serve' never mistakes this organism's fronting shell for its own."
   (let ((id (claimable-session-id session-id)))
     (nlk:environment-with (list (if id
                                     (format nil "~a=~a" +session-id-variable+ id)
-                                    +session-id-variable+))
+                                    +session-id-variable+)
+                                nlk:+front-variable+)
                           environment)))
 
 (defun sh (command &key directory timeout)

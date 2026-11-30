@@ -1783,6 +1783,7 @@ and the paths. Signals only what SCAN signals."
                                       (spawn-program (list* "/usr/bin/env"
                                                             (format nil "NODECODE_HOME=~a" (namestring home))
                                                             command)
+                                                     :environment (environment-with (list +front-variable+))
                                                      :input :stream :output nil :error-output nil)))
                                 (make-layer-child pid process input))))
                        home (get-internal-real-time) '())))))

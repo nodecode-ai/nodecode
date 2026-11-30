@@ -2015,7 +2015,8 @@ quietly."
               (ignore-errors (models-catalog-table))))
           (multiple-value-bind (sid token)
               (boot-owned-organism :session-id session-id :store-path path)
-            (with-cleanup ((ignore-errors (stop-gateway))
+            (with-cleanup ((setf nlk:*background-pageout-suspended* nil)
+                           (ignore-errors (stop-gateway))
                            (nlk:note-phase "stop store")
                            ;; Request threads cannot change this cleanup's
                            ;; lease decision after it was made. A stop arriving
@@ -2028,6 +2029,10 @@ quietly."
               ;; The store's open and a warm image's folder walk overlapped;
               ;; a stale image does not serve (NLK:AWAIT-WARM-VERIFICATION).
               (nlk:await-warm-verification)
+              ;; Headless gateways stay resident unless host RAM is under real
+              ;; pressure: periodic MADV_PAGEOUT causes continuous major page
+              ;; faults that can freeze stop-the-world GC on throttled disks.
+              (setf nlk:*background-pageout-suspended* t)
               ;; The boot's pages go back behind the peripherals, not here: a
               ;; trim's collection is up to 291 ms of stop-the-world, and here
               ;; it landed on the handshake of the shell attaching.
