@@ -694,6 +694,23 @@ fasl: another process at the cache under the load."
     "cell nl-skip: SKIPPED chained.lisp: names cells-probe-skip-gone, which this image does not define"
     (:absent "FAILED" "and no FAILED line")))
 
+(deftest cells-a-one-folder-report-keeps-every-folder-s-board-notice (with-cell-fixture (root))
+  ;; A one-folder report -- RESTART-CELLS NAME, /cells' row detail -- prints
+  ;; that folder's lines; the board speaks for every folder the image loaded.
+  (write-layer-folder root "nl-board-skip"
+                      '(("gone" . "(defun cells-probe-board-gone () (cells-probe-board-missing 1))")
+                        ("kept" . "(defun cells-probe-board-kept () :kept)")))
+  (write-layer-folder root "nl-board-plain"
+                      '(("plain" . "(defun cells-probe-board-plain () :plain)")))
+  (load-cell-fixture root)
+  (nlk:describe-cells nlk::*cells* (make-broadcast-stream))
+  (let ((notice "this build did not load 1 layer file: nl-board-skip/gone.lisp (names cells-probe-board-missing, which this image does not define)"))
+    (is (equal notice (board-line "layer")) "the full report puts the skipped file on the board")
+    (is (search "cell nl-board-plain: layer" (nlk:cells-folder-text '("nl-board-plain"))) "the one-folder report prints the folder it names")
+    (is (equal notice (board-line "layer")) "and leaves the other folder's notice standing")
+    (nlk:describe-cells (list (nlk:find-cell "nl-board-plain")) (make-broadcast-stream))
+    (is (equal notice (board-line "layer")) "as does /cells' detail of one row")))
+
 (deftest cells-layer-file-waits-for-what-a-later-file-defines (with-cell-fixture (root))
   ;; Without the wait, a file that names a later file would load ahead
   ;; of it and read an unbound variable or call an undefined function. A
