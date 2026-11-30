@@ -1978,19 +1978,25 @@ quietly."
     ;; it read as a gateway that came up and went.
     (when (and (not wait) (serve-election-lost-p path))
       (return-from serve-organism-candidate-supervised :lost))
-    ;; Notify before waiting for a shell-owned store: the service is initialized
-    ;; even while it is intentionally idle, and the same owner thread must keep
-    ;; the watchdog alive in that wait. READY: the wait came before the boot
-    ;; (TAKE-STORE-BEFORE-BOOT), and said so then.
-    (if ready
-        ;; From here a restart in place says it anew, as it always did.
-        (nlk::set-environment-variable +gateway-ready-variable+ "")
-        (say-gateway-ready))
-    (let ((heartbeat-noted nil))
+    ;; READY: TAKE-STORE-BEFORE-BOOT already told the unit we are ready while waiting
+    ;; for a shell-owned store (and armed BEAT-THROUGH-THE-BOOT). On a normal cold boot
+    ;; where this process owns the store directly, keep systemd under its start timeout
+    ;; until START-GATEWAY has actually opened the listening port so a heavy 48-cell boot
+    ;; never consumes the 30s serving watchdog window before the listener is up.
+    (when ready
+      ;; From here a restart in place says it anew, as it always did.
+      (nlk::set-environment-variable +gateway-ready-variable+ ""))
+    (let ((heartbeat-noted nil)
+          (ready-said (and ready t)))
       (loop
         ;; A candidate that does not wait looked once, above, and runs this
         ;; loop once: every way out of it below returns.
         (when wait
+          (when (and (not ready-said) (nlk::store-lease-held-elsewhere-p path))
+            (say-gateway-ready)
+            (setf ready-said t)
+            (await-free-store path :tick #'nlk:systemd-watchdog)
+            (beat-through-the-boot))
           (await-free-store path :tick #'nlk:systemd-watchdog))
         (when (gateway-stop-requested-p) (return (finish-stopped-gateway path)))
         (with-handlers ((nlk::store-in-use (refusal)
@@ -2036,6 +2042,9 @@ quietly."
                 ;; a second on threads it cannot stop.
                 (setf *serving* t
                       sb-ext:*exit-timeout* 1)
+                (unless ready-said
+                  (say-gateway-ready)
+                  (setf ready-said t))
                 (watch-front)
                 ;; Park; the gateway runs on hunchentoot threads and this
                 ;; process lives until killed or asked (SERVE-NEXT). The
