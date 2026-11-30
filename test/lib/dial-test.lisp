@@ -294,3 +294,24 @@ LISTEN-HOST took, both closed on the way out."
               (wsd:start-connection (wsd:make-client (format nil "wss://127.0.0.1:~d/" (usocket:get-local-port listener))))))
         (bt2:join-thread peer)
         (is (eq :unspecified cl+ssl::*ssl-check-verify-p*) "and cl+ssl's check flag is as it was")))))
+
+(deftest forget-client-contexts-clears-cl+ssl-foreign-pointers ()
+  ;; Any TLS use before save-lisp-and-die populates cl+ssl::*bio-lisp-method* and
+  ;; global context pointers with C heap addresses from the dumping process.
+  ;; FORGET-CLIENT-CONTEXTS must clear them so a restored warm/snapshot image
+  ;; reallocates fresh OpenSSL structs instead of dereferencing stale pointers.
+  (is (member 'nlk::forget-client-contexts sb-ext:*save-hooks*) "save-hook clears cl+ssl pointers")
+  (is (member 'nlk::forget-client-contexts sb-ext:*init-hooks*) "init-hook defensively clears cl+ssl pointers")
+  (cl+ssl:ensure-initialized)
+  (let ((bio (cl+ssl::bio-new-lisp)))
+    (nlk:with-cleanup ((ignore-errors (cl+ssl::bio-free bio)))
+      (is (not (null cl+ssl::*bio-lisp-method*)) "bio-new-lisp populates *bio-lisp-method*")))
+  (nlk::forget-client-contexts)
+  (is (null nlk::*client-contexts*) "shared client contexts cleared")
+  (is (null cl+ssl::*bio-lisp-method*) "cl+ssl::*bio-lisp-method* cleared before dump")
+  (is (null cl+ssl::*ssl-global-context*) "cl+ssl::*ssl-global-context* cleared before dump")
+  (is (null cl+ssl::*ssl-global-method*) "cl+ssl::*ssl-global-method* cleared before dump")
+  (cl+ssl:ensure-initialized)
+  (let ((fresh (cl+ssl::bio-new-lisp)))
+    (nlk:with-cleanup ((ignore-errors (cl+ssl::bio-free fresh)))
+      (is (not (null cl+ssl::*bio-lisp-method*)) "subsequent bio-new-lisp cleanly reallocates"))))

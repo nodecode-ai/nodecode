@@ -258,11 +258,23 @@ of its own for the caller to free; any other ask is NEXT's, a fresh context."
           context))))
 
 (defun forget-client-contexts ()
-  "Drop the shared contexts before a dump: a foreign pointer outlives nothing."
-  (setf *client-contexts* '()))
+  "Drop shared contexts and cl+ssl foreign pointers before a dump or on image boot:
+a foreign pointer outlives nothing."
+  ;; cl+ssl caches malloc'd OpenSSL pointers (BIO_METHOD*, SSL_CTX*, SSL_METHOD*,
+  ;; RSA*) in Lisp specials. If any cell or runtime call opens TLS before a warm
+  ;; dump or heap snapshot, freezing those raw pointers into the core causes
+  ;; SIGSEGV inside libcrypto BIO_new_ex on the next ASLR boot.
+  (setf *client-contexts* '())
+  (when-let (pkg (find-package '#:cl+ssl))
+    (dolist (name '("*BIO-LISP-METHOD*" "*SSL-GLOBAL-CONTEXT*" "*SSL-GLOBAL-METHOD*"
+                    "*TMP-RSA-KEY-512*" "*TMP-RSA-KEY-1024*" "*TMP-RSA-KEY-2048*"))
+      (when-let (sym (find-symbol name pkg))
+        (when (boundp sym)
+          (setf (symbol-value sym) nil))))))
 
 (encapsulate-afresh 'cl+ssl:make-context 'shared #'shared-client-context)
 (pushnew 'forget-client-contexts sb-ext:*save-hooks*)
+(pushnew 'forget-client-contexts sb-ext:*init-hooks*)
 
 ;;; --- one HTTP exchange ------------------------------------------------------
 ;;; Every client that reads a status as a fact -- a 4xx/5xx the caller words,

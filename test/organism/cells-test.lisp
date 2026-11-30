@@ -2140,3 +2140,21 @@ BIN/pids/ first, and is the real git for anything else. => its native path."
                 (is (< took 2) (format nil "the lock was waited on for what was left: ~,1f s" took))
                 (is (search "ran out while waiting for another cell's fetch to finish" text) text))
               (bt2:join-thread holder))))))))
+
+(deftest cells-non-layer-shim-depending-on-layer-does-not-reload-or-collide (with-cell-fixture (root))
+  ;; A folder with a layer system plus a non-layer shim .asd declaring :depends-on
+  ;; on an already-loaded layer must not cause ASDF to re-execute the first layer's
+  ;; files and falsely report every symbol as colliding.
+  (write-cell-folder root "nl-base-layer"
+                     '(("base-fn" . "(in-package :nodecode.evolved) (defun nl-base-layer-fn () :base)"))
+                     :layer t :depends-on '("nodecode"))
+  (let ((dep-dir (write-cell-folder root "nl-dep-layer"
+                                    '(("dep-fn" . "(in-package :nodecode.evolved) (defun nl-dep-layer-fn () (nl-base-layer-fn))"))
+                                    :layer t :depends-on '("nodecode" "nl-base-layer"))))
+    (write-temp-file (merge-pathnames "nl-dep-shim.asd" dep-dir)
+                     "(asdf:defsystem \"nl-dep-shim\" :depends-on (\"nl-base-layer\") :components ())"))
+  (let* ((records (load-cell-fixture root))
+         (dep (find "nl-dep-layer" records :key #'nlk:cell-name :test #'string=)))
+    (is (not (null dep)) "dependent layer loaded")
+    (is (null (nlk:cell-failures dep)) "no load failures")
+    (is (null (nlk:cell-collisions dep)) "no spurious collisions from ASDF reloading base layer")))

@@ -2323,7 +2323,11 @@ left (BEFORE for the first) against OWNERS. => the records, in load order."
                        (cond
                          (declared.problem (error "~a.asd: ~a" name declared.problem))
                          ((declared-system-layer declared)
-                          (load-layer-system cell folder (assoc declared ahead)))
+                          (load-layer-system cell folder (assoc declared ahead))
+                          ;; Mark the layer immutable for ASDF once loaded directly so a sibling
+                          ;; non-layer system with :depends-on on this layer never reloads its files.
+                          (when (null cell.failures)
+                            (asdf:register-immutable-system name)))
                          (t
                           (ignore-errors (asdf:clear-system name))
                           (call-with-compile-lock
