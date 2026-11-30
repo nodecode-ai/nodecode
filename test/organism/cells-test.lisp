@@ -93,6 +93,29 @@ is not EQ to the one a later eval interns — names compare, symbols do not."
       (is (eq :fresh (evolved-fn "CELLS-PROBE-FRESH")) "the definition is live")
       (is (search "overrides cells-probe-shipped" (nlk:cells-folder-text))))))
 
+(deftest cells-a-variable-another-thread-set-mid-load-is-no-override ()
+  ;; A load is judged by the snapshot before it against the one after, and
+  ;; between the two other threads write shared state: the models catalog's
+  ;; probe stamp, set by whatever reads the catalog, had a cell that never
+  ;; named it recorded and listed as overriding it. A variable is the cell's
+  ;; only when the load evaluated a definition of it.
+  (eval (read-from-string "(defvar nodecode.evolved::*cells-probe-shared* :shipped)"))
+  (eval (read-from-string "(defparameter nodecode.evolved::*cells-probe-tuned* :shipped)"))
+  (with-cell-fixture (root)
+    (write-layer-folder
+     root "nl-shared-state"
+     '(("elsewhere" . "(defparameter *cells-probe-trigger*
+                        (bt2:join-thread
+                         (bt2:make-thread (lambda () (setf *cells-probe-shared* (list :another-thread))))))")
+       ("tuned" . "(defparameter *cells-probe-tuned* :layered)")))
+    (is-present (record (first (load-cell-fixture root))) "the record"
+      (is (eq :loaded (nlk:cell-state record))
+          (format nil "the layer loads: ~a" (nlk:cell-failures record)))
+      (is (equal '(:another-thread) (symbol-value (uiop:find-symbol* "*CELLS-PROBE-SHARED*" '#:nodecode.evolved))) "the other thread did set the shared variable mid-load")
+      (is (equal '((:value . "*CELLS-PROBE-TUNED*")) (key-labels (nlk:cell-overrides record))) "only the variable the cell defines over a shipped one is an override")
+      (is (equal '((:value . "*CELLS-PROBE-TRIGGER*")) (key-labels (nlk:cell-defined record))) "and only its own fresh variable is defined")
+      (is (null (search "cells-probe-shared" (nlk:cells-folder-text))) "its line names no variable it never defined"))))
+
 (deftest cells-two-folders-collide-in-alphabetical-order (with-cell-fixture (root))
   (write-layer-folder root "nl-collide-b"
                       '(("shared" . "(defun cells-probe-collide () :from-b)")))
