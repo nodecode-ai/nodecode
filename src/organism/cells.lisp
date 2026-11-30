@@ -269,8 +269,8 @@ NIL when absent: the function under any advice, the setf function, a generic's m
                                  (setf-probe (list 'setf nil)))
   "EVOLVED's definitions right now: a table of (KIND . SYMBOL) -> object,
 KIND one of :function (the fdefinition under any advice), :setf (the setf
-function), :value (the symbol's value), :methods (a generic function's
-method count)."
+function), :value (the symbol's value), :variable (where the variable was
+last defined), :methods (a generic function's method count)."
   ;; Only symbols EVOLVED itself owns are snapshotted: inherited kernel names
   ;; are locked, and a folder that touches one fails its load outright.
   (declare (dynamic-extent setf-probe))
@@ -289,19 +289,37 @@ method count)."
           (when sfn
             (setf (gethash (cons :setf symbol) table) sfn))))
       (when (boundp symbol)
-        (setf (gethash (cons :value symbol) table) (symbol-value symbol)))))
+        (setf (gethash (cons :value symbol) table) (symbol-value symbol))
+        ;; Every DEFVAR and DEFPARAMETER evaluated installs a fresh location,
+        ;; a SETF none: SNAPSHOT-DELTA tells a definition from a write by it.
+        (let ((location (sb-int:info :source-location :variable symbol)))
+          (when location
+            (setf (gethash (cons :variable symbol) table) location))))))
   table)
 
 (defun snapshot-delta (before after &aux (new '()) (changed '()))
   "=> (values NEW CHANGED): keys present only in AFTER, and keys whose object
-differs between the two — a method count that grew, anything else not EQ."
-  (maphash (lambda (key object)
-             (multiple-value-bind (old present) (gethash key before)
-               (cond ((not present) (push key new))
-                     ((eq (car key) :methods)
-                      (when (> object old) (push key changed)))
-                     ((not (eq object old)) (push key changed)))))
-           after)
+differs between the two — a method count that grew, a variable a definition
+set, anything else not EQ. :VARIABLE keys are never in either."
+  ;; A variable's value moves whenever any thread writes it -- the models
+  ;; catalog's probe stamp, a snippet's flag -- so its value counts only when
+  ;; a definition of it ran between the two snapshots, its :VARIABLE location
+  ;; no longer the same. Without that a cell's load was recorded as overriding
+  ;; whatever shared state another thread set while it loaded.
+  (let ((site (cons :variable nil)))
+    (declare (dynamic-extent site))
+    (flet ((defined-between-p (symbol)
+             (setf (cdr site) symbol)
+             (not (eq (gethash site before) (gethash site after)))))
+      (maphash (lambda (key object)
+                 (multiple-value-bind (old present) (gethash key before)
+                   (cond ((eq (car key) :variable))
+                         ((and (eq (car key) :value) (not (defined-between-p (cdr key)))))
+                         ((not present) (push key new))
+                         ((eq (car key) :methods)
+                          (when (> object old) (push key changed)))
+                         ((not (eq object old)) (push key changed)))))
+               after)))
   (values (sort new #'string< :key (lambda (key) (symbol-name (cdr key))))
           (sort changed #'string< :key (lambda (key) (symbol-name (cdr key))))))
 
