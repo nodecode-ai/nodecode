@@ -1305,7 +1305,7 @@ sign-in still waiting in the browser."
                         (say (list (or (json-value login :string "text") "Signed in to nodecode.ai") :dialog-accent)
                              (list "Loading nodecode.ai's models…" :muted))
                         ;; a shell holds the gateway's list from before the key existed
-                        (if (and (not *serving*) (chat-model-program model) (chat-model-http-port model))
+                        (if (and (not *serving*) model.program model.http-port)
                             (off-loop model (lambda () (fetch-gateway-models model))
                                       (lambda (model value) (declare (ignore value)) (models model)))
                             (models model)))

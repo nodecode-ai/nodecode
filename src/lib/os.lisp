@@ -2020,6 +2020,8 @@ keystrokes), fds 1 and 2 append to LOG-PATH."
     (with-handlers ((sb-posix:syscall-error () nil))
       (sb-posix:close (sb-posix:open #-win32 "/dev/tty" #+win32 "CONOUT$"
                                      sb-posix:o-rdwr))
+      ;; A first-run home has no folder yet while the shell paints ahead of its organism.
+      (ignore-errors (ensure-directories-exist log-path))
       (setf null-fd (sb-posix:open #-win32 "/dev/null" #+win32 "NUL"
                                    sb-posix:o-rdonly)
             log-fd (sb-posix:open (uiop:native-namestring log-path)
