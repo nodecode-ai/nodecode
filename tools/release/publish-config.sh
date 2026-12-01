@@ -15,3 +15,11 @@ publish_setting() {
   fi
   printf '%s\n' "$value"
 }
+
+publish_optional_setting() {
+  local name="$1" value="${!1:-}"
+  if [ -z "$value" ] && [ -f "$publish_config" ]; then
+    value="$(sed -n "s/^$name=//p" "$publish_config" | tail -n 1)"
+  fi
+  printf '%s\n' "$value"
+}

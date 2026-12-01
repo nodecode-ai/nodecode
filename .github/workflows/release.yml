@@ -277,6 +277,8 @@ jobs:
           PUBLISH_SSH_KEY: ${{ secrets.PUBLISH_SSH_KEY }}
           PUBLISH_KNOWN_HOSTS: ${{ secrets.PUBLISH_KNOWN_HOSTS }}
           SITE_DEPLOY_KEY: ${{ secrets.SITE_DEPLOY_KEY }}
+          BUNNY_DL_STORAGE_KEY: ${{ secrets.BUNNY_DL_STORAGE_KEY }}
+          BUNNY_API_KEY: ${{ secrets.BUNNY_API_KEY }}
           NODECODE_PUBLISH_SKIP_WINDOWS: ${{ vars.NODECODE_PUBLISH_SKIP_WINDOWS }}
           NODECODE_PUBLISH_SKIP_MACOS_INTEL: ${{ vars.NODECODE_PUBLISH_SKIP_MACOS_INTEL }}
       - name: Clear the downloaded archives
