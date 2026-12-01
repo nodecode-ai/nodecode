@@ -481,6 +481,16 @@ yay -S nodecode-bin
 
 Package-manager and container builds update through their own package manager (`docker pull`, `snap refresh`, or your AUR helper) instead of `nodecode update`.
 
+## Editor plugins
+
+### Vim and Neovim
+
+Install [`nodecode.vim`](https://www.vim.org/scripts/script.php?script_id=6233) from [vim.org](https://www.vim.org/scripts/script.php?script_id=6233) (or directly from [nodecode-ai/nodecode-vim](https://github.com/nodecode-ai/nodecode-vim)) to run Nodecode inside a toggleable Vim 8.1+ or Neovim 0.8+ terminal split with file and line-range send and quickfix handoff:
+
+```sh
+git clone https://github.com/nodecode-ai/nodecode-vim ~/.vim/pack/plugins/start/nodecode-vim
+```
+
 {/* source: justfile */}
 ## From source
 

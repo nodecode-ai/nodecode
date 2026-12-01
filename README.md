@@ -230,6 +230,20 @@ An installed build updates itself by default; `nodecode update` moves to the lat
 </details>
 
 <details>
+<summary><b>Packages, SDKs and editor plugins</b></summary>
+<br>
+
+- **Docker:** [Docker Hub (`foresightlabs/nodecode`)](https://hub.docker.com/r/foresightlabs/nodecode)
+- **Snapcraft:** [snapcraft.io/nodecode](https://snapcraft.io/nodecode) (`snap install nodecode`)
+- **Arch Linux (AUR):** [`nodecode-bin` on AUR](https://aur.archlinux.org/packages/nodecode-bin) (`yay -S nodecode-bin`)
+- **Vim / Neovim:** [`nodecode.vim` on vim.org](https://www.vim.org/scripts/script.php?script_id=6233) ([GitHub](https://github.com/nodecode-ai/nodecode-vim))
+- **Go SDK:** [`nodecode-go` on pkg.go.dev](https://pkg.go.dev/github.com/nodecode-ai/nodecode-go) ([GitHub](https://github.com/nodecode-ai/nodecode-go))
+- **Java / Kotlin SDK:** [`ai.nodecode:nodecode-java` on Maven Central](https://central.sonatype.com/artifact/ai.nodecode/nodecode-java) ([GitHub](https://github.com/nodecode-ai/nodecode-java))
+- **Community listings:** [CLiki](https://www.cliki.net/Nodecode) and [models.dev](https://models.dev/providers)
+
+</details>
+
+<details>
 <summary><b>Build from source</b></summary>
 <br>
 
@@ -256,4 +270,4 @@ Run `/doctor`: it lists what is missing and prints a fix for each problem. To as
 
 <br>
 
-<sub>MIT; see [LICENSE](LICENSE). [NOTICE](NOTICE) carries the attribution for cl-tuition, which the terminal core builds on. The emblems are drawn in cells from other people's footage: the nautilus from video S2 of Barord et al., PLOS ONE 9(6): e100799, 2014, under CC BY 4.0, and John McCarthy from The Computer Chronicles, 1984, © Stewart Cheifet Productions. Every source is listed on [nodecode.ai/credits](https://nodecode.ai/credits). Also packaged on [Snapcraft](https://snapcraft.io/nodecode) and archived on [Zenodo](https://zenodo.org/records/24610519) (`10.5281/zenodo.24610519`).</sub>
+<sub>MIT; see [LICENSE](LICENSE). [NOTICE](NOTICE) carries the attribution for cl-tuition, which the terminal core builds on. The emblems are drawn in cells from other people's footage: the nautilus from video S2 of Barord et al., PLOS ONE 9(6): e100799, 2014, under CC BY 4.0, and John McCarthy from The Computer Chronicles, 1984, © Stewart Cheifet Productions. Every source is listed on [nodecode.ai/credits](https://nodecode.ai/credits). Also packaged on [Docker Hub](https://hub.docker.com/r/foresightlabs/nodecode), [Snapcraft](https://snapcraft.io/nodecode), [AUR](https://aur.archlinux.org/packages/nodecode-bin) and [vim.org](https://www.vim.org/scripts/script.php?script_id=6233), with official SDKs on [pkg.go.dev](https://pkg.go.dev/github.com/nodecode-ai/nodecode-go) and [Maven Central](https://central.sonatype.com/artifact/ai.nodecode/nodecode-java), listed on [CLiki](https://www.cliki.net/Nodecode) and archived on [Zenodo](https://zenodo.org/records/24610519) (`10.5281/zenodo.24610519`).</sub>
