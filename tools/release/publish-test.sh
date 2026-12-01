@@ -109,6 +109,9 @@ cat > "$fake_bin/ssh" <<'EOF'
 set -eu
 for last; do :; done
 case "$last" in
+  *"restart web"*|*"docker compose"*)
+    printf '%s\n' "ssh: publish.sh must not restart the web container: $last" >&2
+    exit 1 ;;
   "cd 'dl' && for n in"*)
     if [ -n "${PUBLISH_TEST_HOST:-}" ]; then cd "$PUBLISH_TEST_HOST" && exec sh -c "$last"; fi ;;
 esac
@@ -126,15 +129,44 @@ output=''
 headers=''
 url=''
 follow=''
+method='GET'
+checksum=''
+hdr_file=''
+data_file=''
+urlencode=''
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -o) output="$2"; shift 2 ;;
     -D) headers="$2"; shift 2 ;;
+    -X) method="$2"; shift 2 ;;
+    -H)
+      case "$2" in
+        @*) hdr_file="${2#@}" ;;
+        Checksum:*) checksum="${2#Checksum: }" ;;
+      esac
+      shift 2 ;;
+    --data-binary) data_file="${2#@}"; shift 2 ;;
+    --data-urlencode) urlencode="$2"; shift 2 ;;
     -L) follow=1; shift ;;
     -*) shift ;;
     *) url="$1"; shift ;;
   esac
 done
+if [ "$method" = PUT ]; then
+  [ -n "$hdr_file" ] && grep -q '^AccessKey: ' "$hdr_file"
+  [ -n "$checksum" ] && [ -f "$data_file" ]
+  if [ -n "${PUBLISH_TEST_BUNNY_PUT:-}" ]; then
+    printf '%s %s\n' "$url" "$checksum" >> "$PUBLISH_TEST_BUNNY_PUT"
+  fi
+  exit 0
+fi
+if [ "$method" = POST ]; then
+  [ -n "$hdr_file" ] && grep -q '^AccessKey: ' "$hdr_file"
+  if [ -n "${PUBLISH_TEST_BUNNY_PURGE:-}" ]; then
+    printf '%s %s\n' "$url" "$urlencode" >> "$PUBLISH_TEST_BUNNY_PURGE"
+  fi
+  exit 0
+fi
 [ -n "$output" ]
 case "$url" in
   */install.sh*)
@@ -689,3 +721,14 @@ grep -q '^buildbox | .*podman' "$root/pw-ssh" \
 [ ! -e "$root/pw-out/nodecode-$(git rev-parse --short=9 HEAD)-x86_64-windows.zip" ] \
   || fail 'a rigless build host still left a zip'
 printf '%s\n' 'publish-test: the Windows arm needs its build host and never runs podman here'
+
+# --- Bunny Storage upload + pointer purge without web restart -----------------
+: > "$root/bunny-put"
+: > "$root/bunny-purge"
+PUBLISH_TEST_NO_BUILD=1   BUNNY_DL_STORAGE_KEY=test-storage-key   BUNNY_API_KEY=test-api-key   PUBLISH_TEST_BUNNY_PUT="$root/bunny-put"   PUBLISH_TEST_BUNNY_PURGE="$root/bunny-purge"   publish dist bunny   || { cat "$root/bunny-errors" >&2; fail 'Bunny Storage publish failed'; }
+grep -q 'https://storage.bunnycdn.com/nodecode-dl/dl/nodecode-latest999-x86_64-linux.tar.gz ' "$root/bunny-put"   || fail 'Linux tarball was not uploaded to Bunny Storage'
+grep -q 'https://storage.bunnycdn.com/nodecode-dl/dl/nodecode-latest999-x86_64-linux.tar.gz.sha256 ' "$root/bunny-put"   || fail 'Linux sidecar was not uploaded to Bunny Storage'
+! grep -q 'changes-' "$root/bunny-put"   || fail 'changes list should stay on origin, not Bunny Storage'
+grep -q 'url=https://test.invalid/dl/stable-x86_64-linux' "$root/bunny-purge"   || fail 'stable pointer was not purged at Bunny'
+grep -q 'url=https://test.invalid/install.sh' "$root/bunny-purge"   || fail 'install.sh was not purged at Bunny'
+printf '%s\n' 'publish-test: archives upload to Bunny Storage with checksums, pointers purge, and web never restarts'

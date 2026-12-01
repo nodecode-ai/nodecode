@@ -29,6 +29,8 @@
 #   PUBLISH_KNOWN_HOSTS  that host's key, pinned
 #   SITE_DEPLOY_KEY      the site repository's deploy key, for the installers
 #   GH_TOKEN             the run's own token, for the release on GitHub
+#   BUNNY_DL_STORAGE_KEY optional Bunny Storage write key for /dl/nodecode-*
+#   BUNNY_API_KEY        optional Bunny API key to purge updated pointers
 # They are written into one folder of this run's own, removed at exit. ssh,
 # scp and git reach the hosts through shims that name that folder's config, so
 # the runner account's ~/.ssh is never read or written.
@@ -167,4 +169,14 @@ fi
 echo 'release: the commit helper the installer mirror needs commits'
 gh api "repos/$github_repo/releases" --jq 'length' > /dev/null
 echo "release: $github_repo's releases answer the run's token"
+if [ -n "${BUNNY_DL_STORAGE_KEY:-}" ]; then
+  bunny_zone="${NODECODE_PUBLISH_BUNNY_STORAGE_ZONE:-nodecode-dl}"
+  bunny_host="${NODECODE_PUBLISH_BUNNY_STORAGE_HOST:-storage.bunnycdn.com}"
+  (umask 077 && printf 'AccessKey: %s\n' "$BUNNY_DL_STORAGE_KEY" > "$priv/bunny-storage.hdr")
+  curl -fsS -H "@$priv/bunny-storage.hdr" -o /dev/null "https://$bunny_host/$bunny_zone/dl/" || {
+    echo "release: Bunny Storage ($bunny_zone) did not answer BUNNY_DL_STORAGE_KEY" >&2
+    exit 1
+  }
+  echo "release: Bunny Storage ($bunny_zone) answers BUNNY_DL_STORAGE_KEY"
+fi
 echo "release-rehearsal-ok $label: all four archives, the Windows tar.zst, the host, the site, the commit helper and GitHub answer; nothing moved"
