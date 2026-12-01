@@ -29,7 +29,7 @@ One model, three shapes of request. A client that speaks any of them points here
 
 | Wire | Path | Clients that speak it |
 | --- | --- | --- |
-| OpenAI chat completions | `/v1/chat/completions` | OpenAI SDK, LiteLLM, LangChain, Strix |
+| OpenAI chat completions | `/v1/chat/completions` | OpenAI SDK, Vercel AI SDK, LiteLLM, LangChain, Strix |
 | OpenAI Responses | `/v1/responses` | Codex CLI |
 | Anthropic Messages | `/v1/messages` | Anthropic SDK, Claude Code |
 
@@ -62,6 +62,27 @@ wire_api = "responses"
 ```
 
 Codex 0.162.1 refuses `wire_api = "chat"`, so `"responses"` is the shape that works. It opens with "Model metadata for `nodecode-cyber-v1` not found": that is harmless.
+
+### Vercel AI SDK
+
+Install `@ai-sdk/openai-compatible` and `ai`, set `NODECODE_API_KEY`, and point `createOpenAICompatible` at `https://api.nodecode.ai/v1`:
+
+```ts
+import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
+import { generateText } from 'ai';
+
+const nodecode = createOpenAICompatible({
+  name: 'nodecode',
+  apiKey: process.env.NODECODE_API_KEY,
+  baseURL: 'https://api.nodecode.ai/v1',
+  includeUsage: true,
+});
+
+const { text } = await generateText({
+  model: nodecode('nodecode-cyber-v1'),
+  prompt: '22/tcp and 8080/tcp are open. What next, in order?',
+});
+```
 
 ## A reasoning model
 
