@@ -29,7 +29,7 @@ One model, three shapes of request. A client that speaks any of them points here
 
 | Wire | Path | Clients that speak it |
 | --- | --- | --- |
-| OpenAI chat completions | `/v1/chat/completions` | OpenAI SDK, Vercel AI SDK, LiteLLM, LangChain, Strix |
+| OpenAI chat completions | `/v1/chat/completions` | OpenAI SDK, Vercel AI SDK, Go SDK, Java / Kotlin SDK, LiteLLM, LangChain, Strix |
 | OpenAI Responses | `/v1/responses` | Codex CLI |
 | Anthropic Messages | `/v1/messages` | Anthropic SDK, Claude Code |
 
@@ -82,6 +82,78 @@ const { text } = await generateText({
   model: nodecode('nodecode-cyber-v1'),
   prompt: '22/tcp and 8080/tcp are open. What next, in order?',
 });
+```
+
+### Go SDK
+
+The zero-dependency Go client is published on [pkg.go.dev](https://pkg.go.dev/github.com/nodecode-ai/nodecode-go) (source at [nodecode-ai/nodecode-go](https://github.com/nodecode-ai/nodecode-go), requires Go 1.22+). Install it and set `NODECODE_API_KEY`:
+
+```sh
+go get github.com/nodecode-ai/nodecode-go
+```
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/nodecode-ai/nodecode-go"
+)
+
+func main() {
+	client := nodecode.NewClient() // reads NODECODE_API_KEY
+
+	resp, err := client.ChatCompletion(context.Background(), nodecode.ChatCompletionRequest{
+		Model: nodecode.ModelCyberV1,
+		Messages: []nodecode.Message{
+			{Role: nodecode.RoleUser, Content: "22/tcp and 8080/tcp are open. What next, in order?"},
+		},
+		MaxTokens: 600,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	msg := resp.Choices[0].Message
+	fmt.Println("Reasoning:", msg.ReasoningText())
+	fmt.Println("Answer:", msg.Content)
+}
+```
+
+### Java / Kotlin SDK
+
+The zero-dependency Java 17+ / Kotlin client is published on [Maven Central](https://central.sonatype.com/artifact/ai.nodecode/nodecode-java) (source at [nodecode-ai/nodecode-java](https://github.com/nodecode-ai/nodecode-java)). Add `ai.nodecode:nodecode-java:0.1.0` in Maven or Gradle and set `NODECODE_API_KEY`:
+
+```xml
+<dependency>
+  <groupId>ai.nodecode</groupId>
+  <artifactId>nodecode-java</artifactId>
+  <version>0.1.0</version>
+</dependency>
+```
+
+```java
+import ai.nodecode.*;
+
+public class Quickstart {
+    public static void main(String[] args) {
+        NodecodeClient client = NodecodeClient.create(); // reads NODECODE_API_KEY
+
+        ChatCompletionResponse resp = client.chatCompletion(
+            ChatCompletionRequest.builder()
+                .model(NodecodeModels.CYBER_V1)
+                .addUserMessage("22/tcp and 8080/tcp are open. What next, in order?")
+                .maxTokens(600)
+                .build()
+        );
+
+        System.out.println("Reasoning: " + resp.firstReasoning());
+        System.out.println("Answer: " + resp.firstContent());
+    }
+}
 ```
 
 ## A reasoning model
