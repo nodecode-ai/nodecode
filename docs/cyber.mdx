@@ -1,10 +1,20 @@
 ---
-title: Abliterated LLM API quickstart
+title: "Cyber v1: Abliterated DeepSeek V4.1 Flash 1017 API"
 rail: API quickstart
-summary: "Calling Cyber v1, Nodecode's abliterated model: a key, a base URL, the three wire shapes it answers, Claude Code and Codex on it, and the one thing that goes wrong with a reasoning model."
+summary: "Quickstart for Cyber v1 (nodecode-cyber-v1), Nodecode's abliterated, uncensored DeepSeek V4.1 Flash 1017 API operated by Foresight Labs (EU, GDPR) with memory-only ZDR, 1M context, and OpenAI/Anthropic endpoints."
 ---
 
-Cyber v1 is `nodecode-cyber-v1`: DeepSeek V4.1 Flash 1017 with its [refusal direction abliterated](https://nodecode.ai/abliterated), 1,048,576 tokens of context, operated by Foresight Labs (EU entity) with zero data retention. [Its own page](https://nodecode.ai/cyber) says what it is and who it is for, and this page shows how to call it.
+Cyber v1 (`nodecode-cyber-v1`) is Nodecode's abliterated, uncensored DeepSeek V4.1 Flash 1017 API (`pqhaz/DeepSeek-V4.1-Flash-1017-heretic`, native FP8) operated by Foresight Labs in the Netherlands (EU, GDPR) with [memory-only zero data retention (ZDR)](https://nodecode.ai/zero-data-retention). It runs [DeepSeek V4.1 Flash 1017 with its refusal direction abliterated](https://nodecode.ai/abliterated) (`1/100` held-out harmful refusals vs `92/100` base; `0.136` KL divergence), a `1,048,576`-token context window, and OpenAI + Anthropic wire compatibility. See the [Cyber v1 model card](https://nodecode.ai/cyber) and [DeepSeek in Europe](https://nodecode.ai/deepseek-europe) for benchmarks and privacy details.
+
+| Spec | Value |
+| --- | --- |
+| Model ID | `nodecode-cyber-v1` |
+| Base checkpoint | `pqhaz/DeepSeek-V4.1-Flash-1017-heretic` (abliterated, uncensored DeepSeek V4.1 Flash 1017, native FP8) |
+| Operator & law | Foresight Labs (Netherlands, EU), GDPR compliant |
+| Retention | Memory-only zero data retention (ZDR) - prompts and answers are never logged, stored, trained on, or sold |
+| Base URL & wires | `https://api.nodecode.ai/v1` (OpenAI Chat Completions, OpenAI Responses, Anthropic Messages; tool calls, reasoning, vision) |
+| Context / output | `1,048,576` tokens input / `131,072` tokens output (`64` concurrent out of the box, up to `256` on request) |
+| Pricing (per 1M) | `$0.33` input, `$0.009` cached input, `$1.32` output (50% off Fri-Sun Amsterdam time; from `$5` pay as you go, card or crypto, no KYC) |
 
 ## A key
 
