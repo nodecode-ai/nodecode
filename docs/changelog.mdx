@@ -32,6 +32,17 @@ nodecode 0.1.17+121590a33
 The version comes first and the build label, the commit the release was built from, follows the `+`. An installed build moves to a new release by itself, between turns. `nodecode update` moves it now. See [Updates](updates.mdx).
 
 {/* source: tools/release/publish.sh */}
+## 0.1.20
+
+Linux, macOS (Apple Silicon and Intel) and Windows. Changes since 0.1.19 (`c4e35b465`).
+
+- First-launch setup sign-in on a live shell now reads `model.http-port` instead of the undefined `chat-model-http-port` when refreshing `/api/gateway/models` after browser approval, fixing the `EVENT-LOOP` crash that stranded new installs on `"Loading nodecode.ai's models…"` (#607).
+- Stdio severance (`call-with-severed-stdio`) now creates a missing log directory once a controlling terminal is present, so a brand-new home whose shell paints ahead of its organism no longer skips severance and lets stderr backtraces corrupt the TUI (#607).
+- Cell load snapshots now record where each variable was last defined and credit a cell only with variables its own `defvar`/`defparameter` definitions set, preventing unrelated background writes (such as the models catalog probe stamp) from being flagged as cell overrides (#602).
+- Cell board layer notices (`layer` and `layer-slow`) now read every cell record regardless of which subset of folders `describe-cells` prints, so a single-folder report no longer clears another folder's notice (#603).
+- Cyber v1 docs updates: Vercel AI SDK setup snippet, updated account concurrency limit (64 concurrent requests), and `/abliterated` links (#604, #605, #606).
+
+{/* source: tools/release/publish.sh */}
 ## 0.1.19
 
 Linux, macOS (Apple Silicon and Intel) and Windows. Changes since 0.1.18 (`76c40b3e2`).
