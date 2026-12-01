@@ -451,6 +451,36 @@ nodecode update
 
 Installed builds also update themselves by default. A gateway running in the background moves to the new build. See [Updates](updates.mdx).
 
+## Package managers and Docker
+
+Beside the installer above, Nodecode is also packaged on Docker Hub and Linux package registries:
+
+### Docker
+
+The official image on [Docker Hub](https://hub.docker.com/r/foresightlabs/nodecode) (`foresightlabs/nodecode`) mounts your working directory at `/work` and persists state in a named volume:
+
+```sh
+docker run -it --rm -v "$PWD":/work -v nodecode-home:/home/nodecode foresightlabs/nodecode
+```
+
+### Snapcraft
+
+On Ubuntu and other Snap-enabled Linux systems, install the package from [Snapcraft](https://snapcraft.io/nodecode):
+
+```sh
+snap install nodecode
+```
+
+### Arch Linux (AUR)
+
+On Arch Linux, install the binary package [`nodecode-bin`](https://aur.archlinux.org/packages/nodecode-bin) from the AUR:
+
+```sh
+yay -S nodecode-bin
+```
+
+Package-manager and container builds update through their own package manager (`docker pull`, `snap refresh`, or your AUR helper) instead of `nodecode update`.
+
 {/* source: justfile */}
 ## From source
 
