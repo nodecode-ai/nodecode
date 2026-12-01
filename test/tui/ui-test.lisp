@@ -5125,6 +5125,26 @@ and the DELIVERY its handler declares."
                  (is (equal (second before) (second inside)))))))))
 
 #-win32
+(deftest severed-stdio-creates-missing-log-directory ()
+  ;; First launch paints before the organism creates the home folder: severance
+  ;; ensures the log's parent exists once a controlling terminal is present.
+  (labels ((identity-of (stat) (cons (sb-posix:stat-dev stat) (sb-posix:stat-ino stat)))
+           (fd-identity (fd) (identity-of (sb-posix:fstat fd))))
+    (let ((tty-p (ignore-errors (sb-posix:close (sb-posix:open "/dev/tty" sb-posix:o-rdwr)) t)))
+      (with-temp-directory (dir "sever-fresh")
+        (let ((log (merge-pathnames "first-launch/history.db.stdio.log" dir))
+              (before (fd-identity 2))
+              (inside nil))
+          (nle::call-with-severed-stdio
+           log (lambda () (setf inside (fd-identity 2))))
+          (is (equal before (fd-identity 2)) "fd 2 is restored on unwind")
+          (cond (tty-p
+                 (is (probe-file log) "creates the missing log folder and file")
+                 (is (equal (identity-of (sb-posix:stat (uiop:native-namestring log))) inside) "severs fd 2 onto the new log"))
+                (t (is (null (probe-file log)) "without a controlling terminal, creates nothing")
+                   (is (equal before inside) "and leaves fd 2 alone"))))))))
+
+#-win32
 (deftest an-exec-inside-severed-stdio-hands-its-successor-the-terminal ()
   ;; A successor exec'd from behind a TUI's frame inherits fds 0, 1 and 2:
   ;; without the exec putting the originals back first, its resume line and
