@@ -16,7 +16,9 @@
 ;;;;
 ;;;; Claims 1 and 3 hold off Windows only: there dexador asks WinHTTP, which resolves names
 ;;;; itself and never crosses usocket's resolver, so the stub below would let the request
-;;;; through to the real nodecode.ai.
+;;;; through to the real nodecode.ai. WinHTTP's own failure, the name lookup's code
+;;;; (ERROR_WINHTTP_NAME_NOT_RESOLVED) read as NLK:NAME-NOT-RESOLVED, is claimed on every
+;;;; platform through a stubbed request, and on Windows through a real one.
 
 (in-package #:nodecode.test)
 
@@ -52,6 +54,37 @@ the path a real one runs up to the resolver."
       (is-carrying (text (refusal-text error (nle::account-login-request :get "/api/link/x" nil nil 5)))
         "nodecode.ai not reached (host not found)." (:absent "USOCKET" "try again"))
       (is (= 1 count) "a name that is not found is not asked again"))))
+
+(deftest a-sign-in-asks-again-through-winhttp-s-name-failure ()
+  ;; WinHTTP says one code for a name not found and a resolver that failed for now, and before
+  ;; it was named the sign-in asked once and said `ERROR 12007: Name not resolved'.
+  (with-saved-globals ((nle::*account-lookup-pauses* '(0 0)))
+    (let ((count 0))
+      (with-stubbed-fdefinition (nlk:http (method url &rest args)
+                                  (incf count)
+                                  (error (nlk::winhttp-failure 12007 url)))
+        (is-carrying (text (refusal-text error (nle::account-login-request :post "/api/link" nil nil 5)))
+          "nodecode.ai not reached (name not resolved); try again." (:absent "12007" "WIN-ERROR")))
+      (is (= 3 count) "three asks, then the words"))
+    (let ((count 0))
+      (with-stubbed-fdefinition (nlk:http (method url &rest args)
+                                  (incf count)
+                                  (error (nlk::winhttp-failure 12175 url)))
+        (is-carrying (text (refusal-text error (nle::account-login-request :get "/api/link/x" nil nil 5)))
+          "nodecode.ai not reached (tls handshake refused)." (:absent "12175" "try again")))
+      (is (= 1 count) "a refused handshake is not asked again"))))
+
+#+win32
+(deftest a-sign-in-on-windows-asks-again-when-winhttp-resolves-no-name ()
+  ;; The real WinHTTP request, to a name no resolver answers (RFC 6761's .invalid): the sign-in
+  ;; asks it three times, then says it in words, with no WinHTTP code in them.
+  (with-saved-globals ((nle::*account-lookup-pauses* '(0 0)))
+    (let ((count 0))
+      (with-stubbed-fdefinition (dex:request (&rest args) (incf count) (apply original args))
+        (is-carrying (text (refusal-text error (nle::account-exchange :get "https://nodecode-probe.invalid/api/link/x"
+                                                                    nil 5 8192 :host "nodecode-probe.invalid")))
+          "nodecode-probe.invalid not reached (name not resolved); try again." (:absent "12007" "WIN-ERROR")))
+      (is (= 3 count) "WinHTTP was asked three times"))))
 
 (deftest a-sign-in-waits-out-a-lookup-blip-while-the-person-is-in-the-browser ()
   (let ((claim (list :id "00000000-0000-0000-0000-000000000001" :poll "p" :life 600 :every 2))

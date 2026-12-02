@@ -162,7 +162,7 @@ renderer, the program loop.")
    #:call-with-severed-stdio
    ;; --- reaching a peer by name (dial.lisp) ---
    #:*dial-stagger-seconds* #:dial-order #:dial #:http #:proxy-for #:body-text #:decode-octets #:read-events
-   #:sever-websocket
+   #:sever-websocket #:name-not-resolved #:tls-refused #:with-winhttp-failures-named
    ;; --- wire-value waist, both directions (json.lisp) ---
    #:octets #:decode-json #:json-value #:json-array #:with-json
    #:wire-reasoning
