@@ -564,7 +564,10 @@ what stands there."
          (exported (sb-ext:name-conflict-datum condition))
          (exporter (and (symbolp exported) (symbol-package exported)))
          (local (remove exported (sb-ext:name-conflict-symbols condition))))
-    (when (and (eq 'export (sb-ext:name-conflict-function condition)) exporter local)
+    ;; The reader is read through SB-IMPL, which names it on every SBCL: up
+    ;; to 2.6.10 it inherits SB-EXT's export, and since 2.6.11, which no
+    ;; longer exports it, it is SB-IMPL's own.
+    (when (and (eq 'export (sb-impl::name-conflict-function condition)) exporter local)
       (flet ((stray-p (symbol)
                (and (eq (symbol-package symbol) package)
                     (null (symbol-definition-kind symbol)))))
