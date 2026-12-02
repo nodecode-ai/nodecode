@@ -1213,9 +1213,8 @@ corrupt, or owner thread exited without unlocking')."
 ;; and NUL opened until it holds the closed handle's value, before the move.
 #+win32
 (deftest a-std-stream-writes-on-when-another-thread-takes-its-old-handle ()
-  (with-temp-directory (dir "std-stream-own")
-    (let* ((log (merge-pathnames "moved.log" dir))
-           (log-fd (sb-posix:open (uiop:native-namestring log)
+  (with-temp-file (log :type "log")
+    (let* ((log-fd (sb-posix:open (uiop:native-namestring log)
                                   (logior sb-posix:o-wronly sb-posix:o-creat) #o600))
            (saved (list (sb-posix:dup 0) (sb-posix:dup 1)))
            (before (sb-sys:fd-stream-fd sb-impl::*stdout*))
