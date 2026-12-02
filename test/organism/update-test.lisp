@@ -733,7 +733,7 @@ lasts is said once, in words."
   (is (equal "" (get-output-stream-string said)) "an outage shorter than the window is not said")
   (is-table (condition words) (search words (nle::feed-failure-text condition "https://feed.test/api/release/feed"))
     ((make-condition 'usocket:ns-try-again-error :host-or-ip "feed.test")
-     "host not found at feed.test" "a name the resolver could not answer yet")
+     "temporary DNS failure at feed.test" "a name the resolver could not answer yet")
     ((make-condition 'usocket:network-unreachable-error)
      "network unreachable" "no route out")
     ((make-condition 'simple-error :format-control "event stream silent for ~a seconds"
