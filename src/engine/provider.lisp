@@ -2567,7 +2567,8 @@ NIL when the failure taught nothing."
   '((sb-sys:deadline-timeout "timeout") (usocket:timeout-error "timeout")
     (usocket:connection-refused-error "connection refused")
     (usocket:connection-reset-error "connection reset" t)
-    (usocket:host-unreachable-error "host unreachable") (usocket:ns-error "host not found")
+    (usocket:host-unreachable-error "host unreachable")
+    (usocket:ns-try-again-error "temporary DNS failure" t) (usocket:ns-error "host not found")
     (usocket:network-unreachable-error "network unreachable")
     (cl+ssl::ssl-error-verify "tls certificate rejected")
     (cl+ssl::ssl-error-syscall "connection reset" t) (cl+ssl::ssl-error "tls failure" t))
@@ -2648,7 +2649,9 @@ or `unknown' when that is empty."
 failed: a reset, or a TLS session that died under the request."
   ;; A refusal and an unknown or unreachable host answer the same way twice; a
   ;; rejected certificate is a fact about the endpoint; a timeout has already
-  ;; spent the budget a retry would spend again.
+  ;; spent the budget a retry would spend again. A name lookup that failed for
+  ;; now (EAI_AGAIN: the resolver timed out or answered SERVFAIL) is the
+  ;; resolver's own word that the next one may not.
   (third (transport-failure-row condition)))
 
 (defun retry-scope-name (scope)

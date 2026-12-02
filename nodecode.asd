@@ -702,6 +702,8 @@ of stacking."
      (:file "gateway/gateway-test")
      ;; Uses gateway-test's WS peers and account-login-test's fixtures.
      (:file "tui/logout-all-shells-test")
+     ;; Uses gateway-test's WITH-TEMP-GATEWAY and account-login-test's fixtures.
+     (:file "tui/account-sign-in-offline-test")
      (:file "tui/open-effect-test")
      (:file "tui/local-command-test")
      ;; Uses gateway-test's silent peers.

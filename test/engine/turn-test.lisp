@@ -7133,6 +7133,7 @@ cloudflare-workers-ai's and databricks' do: one in the path, one the host.")
     (is (equal "timeout" (label 'usocket:timeout-error)))
     (is (equal "connection refused" (label 'usocket:connection-refused-error)))
     (is (equal "host not found" (label 'usocket:ns-host-not-found-error)))
+    (is (equal "temporary DNS failure" (label 'usocket:ns-try-again-error)) "a lookup that failed for now is no unknown host")
     (is (equal "tls certificate rejected" (label 'cl+ssl::ssl-error-verify)))
     (is (equal "tls failure" (label 'cl+ssl::ssl-error-ssl)))
     ;; a class no row names keeps its name, never its printed self

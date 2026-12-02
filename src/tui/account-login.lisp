@@ -33,28 +33,59 @@ it. +ACCOUNT-MODES+ stays whole: the gateway's route still takes an older shell'
 
 ;;; --- the claim: nodecode login and nodecode machine link -----------------------
 
+(define-error account-upstream-error (error)
+    (detail (code :initform "upstream_refused") (cause :initform nil))
+  (:report "~a" detail)
+  (:documentation "nodecode.ai not reached, or answering outside the sign-in's contract: DETAIL
+the words a person reads, CODE the gateway's error code for it (upstream_unreachable,
+upstream_timeout, upstream_refused), CAUSE the failure below HTTP when there was one."))
+
+(defparameter *account-lookup-pauses* '(1 2)
+  "Seconds ACCOUNT-EXCHANGE waits before each new try after nodecode.ai's name lookup failed for
+now (EAI_AGAIN: the resolver timed out, the network is still coming up), one try per entry.
+Nothing left this machine, so a POST is asked again as safely as a GET.")
+
 (defun account-exchange (method url bearer timeout max-bytes &key body json (host "nodecode.ai"))
   "One bounded exchange with nodecode.ai at URL, BEARER its authorization, JSON a content-type
-header, BODY the JSON it sends: (values REPLY STATUS), REPLY NIL when it is no JSON; no POST
-retries. HOST is the name a timeout says did not answer."
-  (handler-case
-      (bind (((bytes status _ truncated)
-              (sb-sys:with-deadline (:seconds timeout)
-                (nlk:http method url
-                          :content (and body (shasht:write-json body nil))
-                          :headers (with-user-agent
-                                    (append (and json '(("content-type" . "application/json")))
-                                            (when bearer (list (cons "authorization" (format nil "Bearer ~a" bearer))))))
-                          :timeout timeout :max-bytes max-bytes :binary t))))
-        (values (and (not truncated) (ignore-errors (nlk:decode-json bytes))) status))
-    (sb-sys:deadline-timeout () (error "~a did not answer within ~ds." host timeout))))
+header, BODY the JSON it sends: (values REPLY STATUS), REPLY NIL when it is no JSON. A name lookup
+that failed for now is tried again after each of *ACCOUNT-LOOKUP-PAUSES*; nothing else is retried.
+A failure below HTTP is an ACCOUNT-UPSTREAM-ERROR that says it in words, HOST the name it says
+was not reached or did not answer."
+  ;; Without the words, a resolver that timed out once surfaced as the condition's printed self,
+  ;; `Condition USOCKET:NS-TRY-AGAIN-ERROR was signalled.', and the gateway's sign-in route, which
+  ;; takes any error for the request's own fault, answered it 400 invalid_request.
+  (let ((pauses *account-lookup-pauses*))
+    (loop
+      (handler-case
+          (return
+            (bind (((bytes status _ truncated)
+                    (sb-sys:with-deadline (:seconds timeout)
+                      (nlk:http method url
+                                :content (and body (shasht:write-json body nil))
+                                :headers (with-user-agent
+                                          (append (and json '(("content-type" . "application/json")))
+                                                  (when bearer (list (cons "authorization" (format nil "Bearer ~a" bearer))))))
+                                :timeout timeout :max-bytes max-bytes :binary t))))
+              (values (and (not truncated) (ignore-errors (nlk:decode-json bytes))) status)))
+        (sb-sys:deadline-timeout ()
+          (error 'account-upstream-error :code "upstream_timeout"
+                                         :detail (format nil "~a did not answer within ~ds." host timeout)))
+        ((or usocket:socket-error usocket:ns-error cl+ssl::ssl-error stream-error) (condition)
+          (if (and pauses (typep condition 'usocket:ns-try-again-error))
+              (sleep (pop pauses))
+              (error 'account-upstream-error
+                     :code "upstream_unreachable" :cause condition
+                     :detail (format nil "~a not reached (~a)~:[~;; try again~]." host
+                                     (transport-failure-label condition)
+                                     (transient-transport-failure-p condition)))))))))
 
 (defun account-login-request (method path body poll timeout)
   "One bounded exchange with the account machine-link API; no POST retries."
   (multiple-value-bind (reply status)
       (account-exchange method (concatenate 'string "https://nodecode.ai" path) poll timeout 8192 :body body :json t)
     (unless (hash-table-p reply)
-      (error "nodecode.ai answered with an invalid account-link response (HTTP ~d)." status))
+      (error 'account-upstream-error
+             :detail (format nil "nodecode.ai answered with an invalid account-link response (HTTP ~d)." status)))
     (values reply status)))
 
 (defun account-login-save (reply)
@@ -110,10 +141,12 @@ names MODEL itself (the free model), else the account key's."
 (defun account-checked (request method path body poll timeout)
   "REQUEST's reply to one exchange, refused unless it is a JSON object answered 200."
   (multiple-value-bind (reply status) (funcall request method path body poll timeout)
-    (unless (hash-table-p reply) (error "nodecode.ai answered with an invalid account-link response."))
+    (unless (hash-table-p reply)
+      (error 'account-upstream-error :detail "nodecode.ai answered with an invalid account-link response."))
     (unless (= status 200)
-      (error "Account login: ~a (HTTP ~d)."
-             (or (json-value reply :string "error") "nodecode.ai refused the request") status))
+      (error 'account-upstream-error
+             :detail (format nil "Account login: ~a (HTTP ~d)."
+                             (or (json-value reply :string "error") "nodecode.ai refused the request") status)))
     reply))
 
 (defun account-claim (code mode request)
@@ -133,25 +166,52 @@ sign-in page with the code already in it for a mode."
     (unless (and id (ppcre:scan "^[a-fA-F0-9-]{36}$" id) poll shown
                  confirm (uiop:string-prefix-p "https://" confirm)
                  life (< 0 life 3601) every (<= 1 every 60))
-      (error "nodecode.ai answered with an invalid account claim; nothing was saved."))
+      (error 'account-upstream-error
+             :detail "nodecode.ai answered with an invalid account claim; nothing was saved."))
     (list :id id :poll poll :code shown :confirm confirm :life life :every every)))
 
 (defun account-clock ()
   "Seconds on the monotonic clock a claim's deadline is kept on."
   (/ (get-internal-real-time) internal-time-units-per-second))
 
+(defparameter *account-poll-outage-seconds* 60
+  "How long ACCOUNT-AWAIT asks on through polls that never left this machine -- nodecode.ai's name
+not looked up, no connection made -- before the sign-in fails with the reason.")
+
+(defun account-unsent-p (condition)
+  "Whether CONDITION, an ACCOUNT-UPSTREAM-ERROR, failed before its request left this machine: the
+name not looked up, or no connection made, so nodecode.ai saw nothing of it."
+  (typep (account-upstream-error-cause condition)
+         '(or usocket:ns-error usocket:connection-refused-error usocket:host-unreachable-error
+              usocket:network-unreachable-error)))
+
 (defun account-await (claim &key (request #'account-login-request) (clock #'account-clock)
                                  (wait #'sleep) (again "nodecode login"))
   "Ask after CLAIM until the person decides, answering the linked reply. AGAIN is the command a
-dead claim's sentence tells the person to run."
+dead claim's sentence tells the person to run. A poll that never left this machine
+(ACCOUNT-UNSENT-P) is asked again at the next beat, for up to *ACCOUNT-POLL-OUTAGE-SECONDS* in a
+row; any other failure ends the wait, since a poll nodecode.ai answered may have handed over the
+key, which it hands over once."
+  ;; The person is in the browser while this asks: a laptop that changes networks then lost the
+  ;; whole sign-in to the first lookup that failed.
   (let ((deadline (+ (funcall clock) (getf claim :life)))
-        (path (concatenate 'string "/api/link/" (getf claim :id))))
+        (path (concatenate 'string "/api/link/" (getf claim :id)))
+        (outage nil))
     (loop
       (let ((left (- deadline (funcall clock))))
         (unless (plusp left) (error "Account login code expired; run ~a again." again))
-        (let* ((reply (account-checked request :get path nil (getf claim :poll) (min 30 left)))
-               (state (json-value reply :string "state")))
+        (let* ((reply (handler-case (account-checked request :get path nil (getf claim :poll) (min 30 left))
+                        (account-upstream-error (condition)
+                          (let ((now (funcall clock)))
+                            (unless (and (account-unsent-p condition)
+                                         (< (- now (or outage now)) *account-poll-outage-seconds*))
+                              (error condition))
+                            (setf outage (or outage now))
+                            nil))))
+               (state (and reply (json-value reply :string "state"))))
+          (when reply (setf outage nil))
           (cond
+            ((null reply) nil)
             ((equal state "linked") (return reply))
             ((equal state "waiting") nil)
             ((equal state "refused") (error "Account login was refused on nodecode.ai; nothing was saved."))
@@ -578,6 +638,12 @@ cache of the gate's usage, and the sign-in /login has in flight."
   "POST /api/gateway/account/login {mode} -- begin the browser sign-in for MODE (subscription or
 api) on this organism's home, and answer ACCOUNT-JSON with the page and code in `login'."
   (:route :post "/api/gateway/account/login" "account sign-in")
+  ;; nodecode.ai not reached is no fault of the request: without this arm the route's catch-all
+  ;; answered it 400 invalid_request, and the shell printed that in front of the words.
+  (:on (account-upstream-error (condition)
+         (gateway-error-response (if (equal "upstream_timeout" (account-upstream-error-code condition)) 504 502)
+                                 (account-upstream-error-code condition)
+                                 (account-upstream-error-detail condition))))
   (let ((mode (json-value (gateway-request-json env) :string "mode")))
     (unless (member mode +account-modes+ :test #'equal)
       (nlk::protocol-refuse :invalid_request "mode must be \"subscription\" or \"api\""))
@@ -962,7 +1028,10 @@ then the one the sign-in ended on (ACCOUNT-LOGIN-WATCH)."
   ;; THEN is the setup walk's (SETUP-SIGN-IN-WAIT): its panel shows the page and the code, and
   ;; goes on once the machine is allowed; the notice under it said the same line again.
   (off-loop model
-            (lambda () (gateway-model-http-call model :post "/api/gateway/account/login" (json-object "mode" mode)))
+            ;; A refusal is said by its words, as the gateway wrote them: the status and code in
+            ;; front (`Gateway HTTP 502 (upstream_unreachable): ...') crowd the one row it has.
+            (lambda () (handler-case (gateway-model-http-call model :post "/api/gateway/account/login" (json-object "mode" mode))
+                         (gateway-http-error (refusal) (list :error (gateway-http-error-detail refusal)))))
             (lambda (model value)
               (let* ((failure (off-loop-failure value))
                      (login (and (not failure) (json-value value :object "login"))))
