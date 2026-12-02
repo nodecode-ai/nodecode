@@ -37,7 +37,8 @@ nodecode gateway logs --follow
 | `on, but it failed` | Run `nodecode gateway logs`. Then `nodecode gateway restart`. |
 | `on, restarting after it exited` | Run `nodecode gateway logs`. |
 | `on, but stopped` | Run `nodecode gateway restart`. |
-| `on, but not answering` | The gateway holds the store and answers nothing. Run `nodecode gateway restart`. |
+| `on, but not answering` | The gateway (or an orphaned older gateway) holds the store and answers nothing. Run `nodecode gateway restart`. |
+| `on, but waiting on an older gateway` | An older gateway holds the store behind the unit. Run `nodecode gateway restart`. |
 | `waiting` | A shell owns the organism. The gateway takes over when that shell closes. |
 | `unavailable`, naming a missing user manager | Run `sudo loginctl enable-linger $USER`. Then `nodecode gateway on`. |
 
