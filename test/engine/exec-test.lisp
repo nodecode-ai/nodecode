@@ -2216,6 +2216,35 @@ on unwind, so a settle test leaves the image as it found it."
               (is-carrying (text read) ":VALUE \"41\""))
             (is (= 1 (length (wake-reads sid (nlk:event-turn-id wake)))) "the running one is not read")))))))
 
+(deftest a-held-exit-wake-s-timer-finds-its-window-closed (with-exec-registry (registry))
+  ;; The window's timer is what wakes a held exit, so the window has closed
+  ;; by the time it fires, however long the claiming thread is kept between
+  ;; arming the timer and stamping the window's deadline. Stamped after the
+  ;; timer, a stall longer than the timer's trip back to the claim left the
+  ;; window open when the timer asked: it claimed nothing, no timer was left,
+  ;; and the exit waited for its sibling's (a loaded CI box, 2026-12-02).
+  (with-session-store ("wake-late-stamp")
+    (let* ((turn (nlk:admit-turn "wake-late-stamp" "wake-late-stamp-cmd" "run"))
+           (turn-id (nlk:durable-turn-turn-id turn))
+           (exited (spawn-test-eval registry :session-id "wake-late-stamp" :turn-id turn-id))
+           (sibling (spawn-test-eval registry :linger 30 :session-id "wake-late-stamp" :turn-id turn-id))
+           (claimed :none))
+      (nle::mark-exec-backgrounded registry exited)
+      (nle::mark-exec-backgrounded registry sibling)
+      (nle::exec-park-until registry exited 5000)
+      (nlk:complete-turn turn nil)
+      (with-saved-globals ((nle::*exit-wake-coalesce-ms* 300)
+                           (nle::*exit-wake-retry*
+                            (lambda (session-id)
+                              (setf claimed (nle::claim-exit-wakes registry session-id)))))
+        (with-stubbed-fdefinition (nlk:thread-timer (function name seconds &rest options)
+                                    ;; the claiming thread stalls once the hold's timer is armed
+                                    (prog1 (apply original function name seconds options)
+                                      (when (equal name "exit-wake-hold") (sleep 0.2))))
+          (is (null (nle::claim-exit-wakes registry "wake-late-stamp")) "the running sibling holds the wake")
+          (is (await () (not (eq claimed :none))) "the window's timer claimed again")
+          (is (equal (list exited) claimed) "and found the window closed: the exit is claimed"))))))
+
 (deftest an-exit-with-no-sibling-running-wakes-at-once (with-exec-registry (registry))
   ;; The window is for exits with company: an exit whose session runs
   ;; nothing else is claimed on the first try, and a running turn's claim
