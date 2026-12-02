@@ -2568,9 +2568,10 @@ NIL when the failure taught nothing."
     (usocket:connection-refused-error "connection refused")
     (usocket:connection-reset-error "connection reset" t)
     (usocket:host-unreachable-error "host unreachable")
-    (usocket:ns-try-again-error "temporary DNS failure" t) (usocket:ns-error "host not found")
+    (usocket:ns-try-again-error "temporary DNS failure" t) (nlk:name-not-resolved "name not resolved" t)
+    (usocket:ns-error "host not found")
     (usocket:network-unreachable-error "network unreachable")
-    (cl+ssl::ssl-error-verify "tls certificate rejected")
+    (cl+ssl::ssl-error-verify "tls certificate rejected") (nlk:tls-refused "tls handshake refused")
     (cl+ssl::ssl-error-syscall "connection reset" t) (cl+ssl::ssl-error "tls failure" t))
   "(CLASS LABEL TRANSIENT-P) for each failure below HTTP a request can meet, a
 class before its superclass: what TRANSPORT-FAILURE-LABEL calls it and whether
@@ -5472,7 +5473,7 @@ of waiting for bytes off the socket."
     `(handler-case
          (nlk:with-cancellable-wait (*current-durable-turn*)
            (with-phase-note ("post-headers" "req-bytes=~d" (length ,request-json))
-             (multiple-value-prog1 (progn ,@post-form)
+             (multiple-value-prog1 (nlk:with-winhttp-failures-named (,address) ,@post-form)
                (note-address-answered ,address))))
        (nlk:turn-cancelled-condition (,c) (error ,c))
        ;; with its Retry-After; the bounded body, its Content-Type and the request ride as evidence

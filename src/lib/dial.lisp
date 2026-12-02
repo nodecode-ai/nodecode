@@ -329,6 +329,70 @@ OCTETS TRUNCATED-P); past DEADLINE, an internal-real-time, it signals."
   (:documentation "An HTTP exchange past its TIMEOUT: a deadline's timeout
 that is an error too, so a caller's handler for either takes it."))
 
+;;; --- WinHTTP's failures, in the transport vocabulary -------------------------
+;;; On Windows dexador speaks WinHTTP, which resolves, connects and handshakes
+;;; on its own: a request that fails below HTTP there is one WINHTTP::WIN-ERROR
+;;; carrying an ERROR_WINHTTP_* code, never the usocket or cl+ssl condition
+;;; the transport vocabulary (NLE::+TRANSPORT-FAILURES+) and every handler that
+;;; tells a refusal from a host not found are written against. A request
+;;; WITH-WINHTTP-FAILURES-NAMED is told each code's own class instead.
+
+(define-condition name-not-resolved (usocket:ns-error) ()
+  (:report (lambda (condition stream)
+             (format stream "~a: name not resolved" (usocket:host-or-ip condition))))
+  (:documentation "A name WinHTTP did not resolve (ERROR_WINHTTP_NAME_NOT_RESOLVED,
+12007): not found, or the resolver failed for now. WinHTTP says one code for
+both, so the next lookup may succeed."))
+
+(define-condition tls-refused (error)
+  ((host :initarg :host :initform nil :reader tls-refused-host))
+  (:report (lambda (condition stream)
+             (format stream "~@[~a: ~]TLS handshake refused" (tls-refused-host condition))))
+  (:documentation "A TLS handshake WinHTTP refused (ERROR_WINHTTP_SECURE_FAILURE,
+12175): a certificate it does not trust -- expired, self-signed, another
+host's -- or a protocol it does not speak. WinHTTP says one code for all."))
+
+(defparameter +winhttp-failures+
+  '((12002 . :timeout) (12007 . name-not-resolved) (12029 . usocket:connection-refused-error)
+    (12030 . usocket:connection-reset-error) (12175 . tls-refused))
+  "(CODE . CLASS) for each WinHTTP failure below HTTP that the transport
+vocabulary has a class for: ERROR_WINHTTP_TIMEOUT, _NAME_NOT_RESOLVED,
+_CANNOT_CONNECT (a refusal: a port nothing listens on), _CONNECTION_ERROR
+(the connection reset) and _SECURE_FAILURE. :TIMEOUT is a timeout's class
+for its caller (WINHTTP-FAILURE).")
+
+(defun winhttp-failure (code url &optional timeout
+                        &aux (class (cdr (assoc code +winhttp-failures+)))
+                        (host (or (ignore-errors (quri:uri-host (quri:uri url))) url)))
+  "The condition the WinHTTP error CODE is in the transport vocabulary, for a
+request to URL, or NIL when +WINHTTP-FAILURES+ names no class for it. A
+timeout is HTTP-TIMEOUT when TIMEOUT, the seconds the request was given,
+is known, else USOCKET:TIMEOUT-ERROR."
+  (case class
+    ((nil) nil)
+    (:timeout (if timeout
+                  (make-condition 'http-timeout :host host :limit timeout)
+                  (make-condition 'usocket:timeout-error :socket nil)))
+    (name-not-resolved (make-condition class :host-or-ip host))
+    (tls-refused (make-condition class :host host))
+    (t (make-condition class :socket nil))))
+
+(defmacro with-winhttp-failures-named ((url &key timeout) &body body)
+  "Run BODY, a dexador request to URL. On Windows a WinHTTP failure it
+signals is signalled as its class in the transport vocabulary
+(WINHTTP-FAILURE, TIMEOUT the seconds it was given), so a caller reads it
+as it reads the same failure on every other platform; a code with no class
+stays WinHTTP's own. Elsewhere BODY runs as it is."
+  (declare (ignorable url timeout))
+  #-win32 `(progn ,@body)
+  #+win32 (alexandria:with-gensyms (to seconds)
+            `(let ((,to ,url) (,seconds ,timeout))
+               (handler-bind ((winhttp::win-error
+                                (lambda (condition)
+                                  (let ((named (winhttp-failure (winhttp::win-error-code condition) ,to ,seconds)))
+                                    (when named (error named))))))
+                 ,@body))))
+
 ;;; --- the proxy a dial goes through ------------------------------------------
 ;;; dexador reads HTTPS_PROXY once, when it loads, into DEX:*DEFAULT-PROXY*:
 ;;; in a dumped binary that is the build machine's environment, never the
@@ -438,7 +502,9 @@ dial in this image asks PROXY-FOR instead."
   "One HTTP exchange that answers every status as a value. => (values BODY
 STATUS HEADERS TRUNCATED-P). TIMEOUT seconds bound the whole exchange on a
 wall clock -- the connect, the TLS handshake, the headers and, unless
-STREAM, the body; past them it signals HTTP-TIMEOUT."
+STREAM, the body; past them it signals HTTP-TIMEOUT. A failure below HTTP is
+its class in the transport vocabulary on every platform, WinHTTP's included
+(WITH-WINHTTP-FAILURES-NAMED)."
   ;; METHOD a keyword, HEADERS an alist, CONTENT what dexador sends (a string,
   ;; octets, a multipart alist). BODY is dexador's -- text, or octets with
   ;; BINARY -- or with STREAM the open response stream the caller reads and
@@ -469,12 +535,13 @@ STREAM, the body; past them it signals HTTP-TIMEOUT."
     (sb-sys:with-deadline (:seconds timeout)
       (handler-case
           (bind (((body status response-headers _ socket)
-                  (dex:request url :method method :headers headers :content content
-                                   :connect-timeout connect-timeout :read-timeout timeout
-                                   :max-redirects max-redirects :use-connection-pool pool :keep-alive (and pool t)
-                                   :proxy (proxy-for url proxy)
-                                   :want-stream (or stream (and max-bytes t))
-                                   :force-binary (or binary (and max-bytes t)))))
+                  (with-winhttp-failures-named (url :timeout timeout)
+                    (dex:request url :method method :headers headers :content content
+                                     :connect-timeout connect-timeout :read-timeout timeout
+                                     :max-redirects max-redirects :use-connection-pool pool :keep-alive (and pool t)
+                                     :proxy (proxy-for url proxy)
+                                     :want-stream (or stream (and max-bytes t))
+                                     :force-binary (or binary (and max-bytes t))))))
             (if max-bytes
                 (with-cleanup ((when (streamp body) (ignore-errors (close body :abort t)))
                                (when (streamp socket) (ignore-errors (close socket :abort t))))

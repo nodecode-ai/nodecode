@@ -70,8 +70,10 @@ was not reached or did not answer."
         (sb-sys:deadline-timeout ()
           (error 'account-upstream-error :code "upstream_timeout"
                                          :detail (format nil "~a did not answer within ~ds." host timeout)))
-        ((or usocket:socket-error usocket:ns-error cl+ssl::ssl-error stream-error) (condition)
-          (if (and pauses (typep condition 'usocket:ns-try-again-error))
+        ((or usocket:socket-error usocket:ns-error cl+ssl::ssl-error nlk:tls-refused stream-error) (condition)
+          ;; WinHTTP says one code for a name not found and a resolver that failed for now
+          ;; (NLK:NAME-NOT-RESOLVED), so on Windows a name that is not found is asked again too.
+          (if (and pauses (typep condition '(or usocket:ns-try-again-error nlk:name-not-resolved)))
               (sleep (pop pauses))
               (error 'account-upstream-error
                      :code "upstream_unreachable" :cause condition
