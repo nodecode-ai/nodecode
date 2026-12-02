@@ -39,6 +39,22 @@
   "The store of the organism whose home is HOME: <home>/history.db."
   (merge-pathnames "history.db" (uiop:ensure-directory-pathname home)))
 
+(defun nodecode-home-folder-p (folder)
+  "Whether FOLDER is a nodecode home -- this organism's or any other, its
+event store in it -- or the folder the named profiles' homes sit in."
+  ;; Neither is a folder to work in. A gateway whose unit was written from
+  ;; another profile's home ran its lanes there, and every workspace
+  ;; checkpoint staged that home: its history.db again at each change, its
+  ;; core dumps, its tokens and secrets, and its own snapshot storage nested
+  ;; inside -- 86 GB in one store, most of it repacks the walltime bound
+  ;; killed.
+  (let ((folder (ignore-errors (truename (uiop:ensure-directory-pathname folder)))))
+    (and folder
+         (or (probe-file (home-store-path folder))
+             (equal (namestring folder)
+                    (ignore-errors (namestring (truename *profiles-directory*)))))
+         t)))
+
 (defun snapshot-store (from to &aux (db (sqlite:connect (namestring from) :busy-timeout 5000)))
   "The store at FROM copied to TO as SQLite copies a database its writer
 goes on writing: VACUUM INTO over a connection of its own, one consistent

@@ -829,6 +829,44 @@ completed once BODY is done."
         (t (is (null (nlk:ensure-snapshot-store (namestring (user-homedir-pathname))
                                                 "home-session"))))))
 
+(deftest a-nodecode-home-is-never-a-workspace-to-stage ()
+  ;; A gateway run from another profile's home staged that home at every
+  ;; checkpoint: its event store again at each change, its tokens and
+  ;; secrets, and its own snapshot storage nested inside -- 86 GB in one store.
+  (with-temp-directory (dir "other-home")
+    (cond ((not (nlk:git-available-p))
+           (is (null (nlk:ensure-snapshot-store (namestring dir) "other"))))
+          (t
+           (is (nlk:ensure-snapshot-store (namestring dir) "plain") "a folder with no event store in it is a workspace")
+           (%write-file dir "history.db" "" "operator-token" "secret")
+           (multiple-value-bind (store reason) (nlk:ensure-snapshot-store (namestring dir) "other")
+             (is (null store) "a folder holding a nodecode event store is a home: no store opens over it")
+             (is (eq :workspace-too-large reason) "and the reason names it"))
+           (ensure-directories-exist nlk::*profiles-directory*)
+           (is (null (nlk:ensure-snapshot-store (namestring nlk::*profiles-directory*) "profiles")) "nor does one over the folder the profiles' homes sit in")))))
+
+(deftest a-repack-sweeps-the-packs-a-killed-git-left (with-git-workspace (store dir))
+  ;; The walltime bound kills a repack's whole tree, and the pack it was
+  ;; writing stays under its temporary name. gc.auto=0 never prunes it, and a
+  ;; store too large to repack in time left one more at every try: 39 GB.
+  (%write-file dir "a.txt" "one")
+  (%anchored-capture store "one")
+  (let ((young (%store-file store "objects/pack/tmp_pack_young"))
+        (stale (list (%store-file store "objects/pack/tmp_pack_stale")
+                     (%store-file store "objects/pack/tmp_idx_stale")
+                     (%store-file store "objects/pack/.tmp-4242-pack-stale.pack"))))
+    (dolist (path (cons young stale))
+      (write-temp-file path "a pack cut short"))
+    #-win32
+    (dolist (path stale)
+      (set-file-times path (- (nlk:unix-now) nlk::+snapshot-git-timeout-seconds+ 120)))
+    (is (nlk:repack-store store) "the repack runs")
+    (is (probe-file young) "a young one may be a live git's: left alone")
+    #-win32
+    (is (notany #'probe-file stale) "one older than the git bound is a dead git's: swept")
+    (%write-file dir "a.txt" "two")
+    (is (= 40 (length (nlk:capture-workspace-tree store))) "and the store still captures")))
+
 (deftest stale-index-lock-is-swept-on-open (with-git-workspace (store dir :session-id "locked"))
   ;; An index lock left behind would make every capture of its session fail.
   ;; No git of ours holds the lock past its walltime bound, so an older lock
