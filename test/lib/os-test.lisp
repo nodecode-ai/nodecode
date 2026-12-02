@@ -1204,6 +1204,51 @@ corrupt, or owner thread exited without unlocking')."
       (let ((grown (- (process-handle-count) before)))
         (is (< grown 50) (format nil "200 threads made and joined left ~d more handles open" grown))))))
 
+;; SBCL's *STDOUT* wrote through the very handle behind descriptor 1, so a move
+;; onto 1 closed it under the stream, and the stream wrote on only when the
+;; move's new handle took the closed one's value: when another thread opened a
+;; handle in that moment, the stream said `Couldn't write to standard output:
+;; The handle is invalid' from then on (a Windows CI shard, the rest of its
+;; tests). The stubbed dup2 is that thread, every time: descriptor 1 closed,
+;; and NUL opened until it holds the closed handle's value, before the move.
+#+win32
+(deftest a-std-stream-writes-on-when-another-thread-takes-its-old-handle ()
+  (with-temp-directory (dir "std-stream-own")
+    (let* ((log (merge-pathnames "moved.log" dir))
+           (log-fd (sb-posix:open (uiop:native-namestring log)
+                                  (logior sb-posix:o-wronly sb-posix:o-creat) #o600))
+           (saved (list (sb-posix:dup 0) (sb-posix:dup 1)))
+           (before (sb-sys:fd-stream-fd sb-impl::*stdout*))
+           (marker (format nil "std-stream-marker-~d" (random 1000000)))
+           (taken '()) (stolen nil) (refused nil))
+      (nlk:with-cleanup ((nlk::%stdio-onto saved :quietly t)
+                         ;; Unfixed, the stream still names the handle the move
+                         ;; closed: it is put on descriptor 1's again, so the
+                         ;; suite's later output is not lost with it.
+                         (when (eql (sb-sys:fd-stream-fd sb-impl::*stdout*) before)
+                           (setf (sb-sys:fd-stream-fd sb-impl::*stdout*) (sb-win32::get-osfhandle 1)))
+                         (mapc #'sb-posix:close (cons log-fd saved)))
+        (with-stubbed-fdefinition (sb-posix:dup2 (from to)
+                                    (when (eql to 1)
+                                      (let ((handle (sb-win32::get-osfhandle 1)))
+                                        (sb-posix:close 1)
+                                        (loop repeat 64
+                                              for fd = (sb-posix:open "NUL" sb-posix:o-rdonly)
+                                              do (push fd taken)
+                                              until (setf stolen (eql (sb-win32::get-osfhandle fd) handle)))))
+                                    (prog1 (funcall original from to)
+                                      (mapc #'sb-posix:close taken)
+                                      (setf taken '())))
+          (nlk::%stdio-onto (list (first saved) log-fd)))
+        (setf refused (handler-case (progn (write-line marker sb-impl::*stdout*)
+                                           (finish-output sb-impl::*stdout*)
+                                           nil)
+                        (error (e) (princ-to-string e))))
+        (is stolen "another open took the value of the handle the move closed")
+        (is (null refused) (format nil "*STDOUT* writes on after the move: ~a" refused))
+        (let ((text (or (ignore-errors (uiop:read-file-string log)) "")))
+          (is (search marker text) "and what it writes lands where descriptor 1 now points"))))))
+
 (deftest a-file-stamp-settles-only-past-the-coarsest-mtime-step ()
   (with-temp-file (path :contents "one")
     (multiple-value-bind (stamp settled) (nlk::settled-file-stamp path)
