@@ -294,3 +294,33 @@ LISTEN-HOST took, both closed on the way out."
               (wsd:start-connection (wsd:make-client (format nil "wss://127.0.0.1:~d/" (usocket:get-local-port listener))))))
         (bt2:join-thread peer)
         (is (eq :unspecified cl+ssl::*ssl-check-verify-p*) "and cl+ssl's check flag is as it was")))))
+
+;;; A peer that holds its listening socket and answers nothing -- a frozen
+;;; gateway -- still has the kernel complete the connect, so a handshake
+;;; with no bound of its own read for ever (2026-12-02).
+
+(defun silent-listener ()
+  "A loopback listener that never accepts: the kernel completes each
+connect into its backlog and nothing ever answers. => the listener, its port."
+  (let ((listener (usocket:socket-listen "127.0.0.1" 0 :reuse-address t :backlog 8)))
+    (values listener (usocket:get-local-port listener))))
+
+(deftest a-websocket-handshake-nobody-answers-ends ()
+  (multiple-value-bind (listener port) (silent-listener)
+    (let ((outcome (list :waiting))
+          (started (get-internal-real-time)))
+      (unwind-protect
+           (progn
+             (nlk:spawn "silent handshake"
+               (let ((nlk::*websocket-handshake-seconds* 0.5)
+                     (client (wsd:make-client (format nil "ws://127.0.0.1:~d/" port))))
+                 (setf (car outcome)
+                       (handler-case (progn (wsd:start-connection client) :connected)
+                         (error (condition) condition)))))
+             (nlk:wait-until (lambda () (not (eq (car outcome) :waiting)))
+                             (nlk:deadline-after 5) 0.05)
+             (is (typep (car outcome) 'nlk::websocket-handshake-timeout) "a handshake nobody answers ends in its own error")
+             (is (< (/ (- (get-internal-real-time) started) internal-time-units-per-second) 3) "at its bound, not the caller's patience")
+             (is (search "no answer in 0.5s" (princ-to-string (car outcome))) "and says how long it waited"))
+        ;; a handshake still reading takes the reset of the backlog
+        (usocket:socket-close listener)))))

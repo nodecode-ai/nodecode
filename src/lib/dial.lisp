@@ -598,9 +598,76 @@ keeps the stream alive."
 ;;; or a channel's or the link line's socket, the release feed's own socket
 ;;; was refused `tls certificate rejected' at every reconnect until a restart.
 
+;;; --- a handshake nobody answers ends ----------------------------------------------
+;;; websocket-driver reads the upgrade's answer with no bound of its own. A
+;;; process that holds its listening socket and answers nothing -- frozen,
+;;; stopped, wedged in its runtime -- still has the kernel complete every TCP
+;;; connect into its backlog, so the dial succeeded and the read waited for
+;;; ever: a shell sat on `setting up...' with no word of why, and the
+;;; reconnect ladder that would have said it never ran (2026-12-02, a gateway
+;;; frozen on macOS). Every client handshake -- a shell's, `nodecode rpc',
+;;; ACP, a provider's line -- now ends in an error its caller already
+;;; handles.
+
+(defparameter *websocket-handshake-seconds* 10
+  "How long a WebSocket client's handshake -- the dial, TLS, the upgrade's
+answer -- may take before it is given up as unanswered.")
+
+(define-condition websocket-handshake-timeout (error)
+  ((seconds :initarg :seconds :reader websocket-handshake-timeout-seconds))
+  (:report (lambda (condition stream)
+             (format stream "the WebSocket handshake had no answer in ~as"
+                     (websocket-handshake-timeout-seconds condition)))))
+
+#+win32
+(defun call-interrupted-past (seconds thunk on-time)
+  "THUNK, with this thread interrupted to call ON-TIME when THUNK still runs
+SECONDS on."
+  ;; On Windows neither a deadline nor shutdown(2) nor SO_RCVTIMEO wakes a
+  ;; read parked on a socket; an interruption does (probed 2026-12-02 on the
+  ;; winbox guest). An interruption that lands after THUNK returned finds
+  ;; DONE and does nothing.
+  (let* ((thread sb-thread:*current-thread*)
+         (finished (bt2:make-semaphore :name "websocket handshake finished"))
+         (done nil)
+         (watcher (bt2:make-thread
+                   (lambda ()
+                     (unless (or (bt2:wait-on-semaphore finished :timeout seconds) done)
+                       (ignore-errors
+                        (sb-thread:interrupt-thread
+                         thread (lambda () (unless done (funcall on-time)))))))
+                   :name "websocket handshake bound")))
+    (unwind-protect (funcall thunk)
+      (setf done t)
+      (bt2:signal-semaphore finished)
+      (bt2:join-thread watcher))))
+
+(defun call-with-handshake-bound (client thunk)
+  "THUNK, CLIENT's handshake, bounded by *WEBSOCKET-HANDSHAKE-SECONDS*: past it
+the socket the handshake opened is closed and WEBSOCKET-HANDSHAKE-TIMEOUT, an
+ERROR, is signaled. A deadline of an enclosing form that falls first is that
+form's, and passes through."
+  ;; A deadline ends the dial, TLS and a parked read where SBCL's fd waits
+  ;; feel it; on Windows a parked read does not, and an interruption ends it.
+  ;; The read thread the handshake starts runs under neither: it begins after.
+  (let* ((seconds *websocket-handshake-seconds*)
+         (ends (+ (get-internal-real-time)
+                  (round (* seconds internal-time-units-per-second)))))
+    (flet ((give-up ()
+             (ignore-errors (close (wsd:socket client) :abort t))
+             (error 'websocket-handshake-timeout :seconds seconds)))
+      (handler-bind ((sb-sys:deadline-timeout
+                       (lambda (condition)
+                         (declare (ignore condition))
+                         (when (>= (get-internal-real-time) ends) (give-up)))))
+        (sb-sys:with-deadline (:seconds seconds)
+          #-win32 (funcall thunk)
+          #+win32 (call-interrupted-past seconds thunk #'give-up))))))
+
 (defmethod wsd:start-connection :around ((client websocket-driver.ws.client:client)
                                          &key &allow-other-keys)
-  "The handshake with cl+ssl's check flag bound for it alone: what
-websocket-driver sets there ends with the handshake."
+  "The handshake with cl+ssl's check flag bound for it alone -- what
+websocket-driver sets there ends with the handshake -- and bounded in
+time (CALL-WITH-HANDSHAKE-BOUND)."
   (let ((cl+ssl::*ssl-check-verify-p* cl+ssl::*ssl-check-verify-p*))
-    (call-next-method)))
+    (call-with-handshake-bound client #'call-next-method)))
