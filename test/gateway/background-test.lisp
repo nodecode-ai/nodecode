@@ -162,7 +162,7 @@ under *UNIT-DIRECTORY*, its enablement and its process FAKE's."
       ("Environment=\"PATH=/usr/bin:/bin\"" "the PATH of whoever turned it on")
       ("WorkingDirectory=/workspace/node code/100%%" "the enabling shell's folder is preserved, bare: systemd never unquotes it")
       (:absent "Environment=\"HOME=" "the account's own home is not carried") "Type=notify"
-      "NotifyAccess=main" "WatchdogSec=30s" "Restart=always" "WantedBy=default.target")
+      "NotifyAccess=main" "WatchdogSec=90s" "Restart=always" "WantedBy=default.target")
     ;; A user manager has no network-online.target: the line ordered nothing.
     (is (not (search "network-online" text))))
   (is-carrying (text (nlk:gateway-unit-text :manager :systemd :home #p"/tmp/h/" :program "/n/nodecode" :path ""

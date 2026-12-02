@@ -891,6 +891,13 @@ completed. BODY runs with SID bound."
   (the-gateway-pseudo-session "s-GATEWAY" '() "neither the gateway's id nor the parent's")
   (outside-a-turn nil '() "no id at all"))
 
+(deftest session-shell-environment-strips-nodecode-front ()
+  (let* ((inherited (list "PATH=/bin" "NODECODE_FRONT=1690014" "NODECODE_SESSION_ID=s-PARENT"))
+         (environment (nle::session-shell-environment "s-CHILD" inherited)))
+    (is (null (remove-if-not (lambda (entry) (uiop:string-prefix-p "NODECODE_FRONT=" entry))
+                             environment)))
+    (is (member "NODECODE_SESSION_ID=s-CHILD" environment :test #'equal))))
+
 (deftest sh-rides-the-eval-snippet ()
   (is (equal "\"hi\"" (nle:eval-string "(sh \"printf hi\")")))
   (is (search "[exit 1]" (nle:eval-string "(sh \"exit 1\")"))))

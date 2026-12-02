@@ -148,6 +148,7 @@ renderer, the program loop.")
    #:keep-shell-jobs #:kept-jobs-text
    ;; --- the operating system beneath the organism (os.lisp) ---
    #:platform #:architecture #:disable-huge-pages #:cap-malloc-arenas #:resident-bytes
+   #:available-memory-bytes #:+front-variable+
    #:skip-openssl-exit-cleanup #:bind-asn1-string-get0 #:resolve-names-directly
    #:mapped-resident-bytes #:release-mapped-pages #:trim-working-set #:*shell* #:shell-argv
    #:*session-wrapper* #:session-argv #:pid-live-p #:kill-tree #:spawn-detached
@@ -271,6 +272,7 @@ renderer, the program loop.")
    ;; Full GC is forced where a pause is invisible: after a provider request is
    ;; dispatched, before the response lands.
    #:cap-nursery #:with-nursery #:*shell-nursery* #:cap-garbage #:release-card-marks #:trim-memory #:collect-while-idle
+   #:*background-pageout-suspended* #:*image-pageout-pressure-bytes* #:*gc-slow-pause-seconds*
    #:thread-timer #:cancel-timer #:timer-armed-p
    #:note-operator-input
    ;; One line per boot landmark when NODECODE_PHASE_LOG names a file.

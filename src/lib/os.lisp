@@ -787,6 +787,10 @@ spawned after this inherits, and what this process's own reads answer."
                         (sb-ext:octets-to-string octets :external-format
                                                  '(:utf-16le :replacement #\?))))))))
 
+(defparameter +front-variable+ "NODECODE_FRONT"
+  "The environment word on an organism a shell started (FRONT-ORGANISM): the
+shell's pid, and the sign that its stdin is that shell's pipe (WATCH-FRONT).")
+
 (defun environment-entry-name (entry)
   "The NAME of ENTRY, a \"NAME=value\" string or a bare NAME: up to its first `=',
 which a name may only begin with (Windows' hidden \"=C:=C:\\work\" entries)."
@@ -2366,6 +2370,19 @@ say."
              (sb-sys:sap-ref-64 sap 16)))))
   #-(or linux win32) nil)
 
+(defun available-memory-bytes ()
+  "Bytes of memory immediately available on the host (MemAvailable in
+/proc/meminfo on Linux), or NIL where the platform does not report it."
+  #+linux
+  (ignore-errors
+    (with-open-file (in "/proc/meminfo" :external-format :latin-1)
+      (loop for line = (read-line in nil nil)
+            while line
+            when (uiop:string-prefix-p "MemAvailable:" line)
+              do (let ((kb (parse-integer line :start 13 :junk-allowed t)))
+                   (return (and (integerp kb) (* kb 1024)))))))
+  #-linux nil)
+
 #+linux
 (defun map-file-mappings (function image)
   "Call FUNCTION with START, END, KIND and RSS for every mapping of a file
@@ -2493,7 +2510,10 @@ page comes back alone when next touched."
   (let ((released 0))
     (map-file-mappings (lambda-ignoring (start end kind rss)
                          (when kind
-                           (%madvise start (- end start) 1) ; MADV_RANDOM
+                           ;; Keep default sequential read-ahead (no MADV_RANDOM):
+                           ;; forcing single-page 4 KB synchronous reads turns a
+                           ;; post-pageout GC scan into a 30s+ iowait stall on
+                           ;; throttled virtual disks.
                            (%madvise start (- end start) (if (eq kind :image) 21 4)) ; PAGEOUT, DONTNEED
                            (incf released (- end start))))
                        image)

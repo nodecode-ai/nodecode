@@ -98,7 +98,7 @@ program that cannot be run answers STATUS :MISSING."
 ;;; The serve owner sends its heartbeat, not an independent keepalive thread.
 ;;; While serving, GATEWAY-WATCHDOG-PULSE requires HTTP, the shared store and a
 ;;; completed work-loop pass. Store-lease waiting retains its own heartbeat.
-(defparameter *gateway-watchdog-seconds* 30
+(defparameter *gateway-watchdog-seconds* 90
   "The watchdog window in the generated unit, in seconds.")
 
 (defvar *systemd-notify-failed* nil

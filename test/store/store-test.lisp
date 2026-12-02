@@ -698,6 +698,31 @@ nursery collections on. => that generation's size while they were live."
       (is (equal (list :before before :after after) nlk::*last-trim*))
       (is (nth-value 1 (get-properties (nlk::collection-stats) '(:last-trim)))))))
 
+(deftest serving-gateway-gates-automatic-image-pageout-on-memory-pressure ()
+  ;; Headless gateways skip periodic MADV_PAGEOUT when the host has ample
+  ;; MemAvailable, avoiding continuous major page faults during stop-the-world GC.
+  #+linux
+  (let ((avail (nlk:available-memory-bytes)))
+    (is (and (integerp avail) (plusp avail)) "MemAvailable read from /proc/meminfo")
+    (with-saved-globals ((nlk:*background-pageout-suspended* nil)
+                         (nlk:*image-pageout-pressure-bytes* (* 256 1024 1024)))
+      (is (nlk::auto-image-pageout-allowed-p) "non-serving processes allow pageout")
+      (setf nlk:*background-pageout-suspended* t)
+      (when (>= avail nlk:*image-pageout-pressure-bytes*)
+        (is (not (nlk::auto-image-pageout-allowed-p)) "serving gateway skips pageout when RAM is plentiful"))
+      (setf nlk:*image-pageout-pressure-bytes* (+ avail 1024))
+      (is (nlk::auto-image-pageout-allowed-p) "serving gateway allows pageout under real memory pressure")
+      (setf nlk:*image-pageout-pressure-bytes* 0)
+      (nlk::set-environment-variable "NODECODE_GATEWAY_PAGEOUT" "1")
+      (nlk:with-cleanup ((sb-posix:unsetenv "NODECODE_GATEWAY_PAGEOUT"))
+        (is (nlk::auto-image-pageout-allowed-p) "NODECODE_GATEWAY_PAGEOUT=1 overrides suspension")))))
+
+(deftest collect-generation-logs-slow-gc-warning ()
+  (with-saved-globals ((nlk:*gc-slow-pause-seconds* 0.0d0))
+    (let ((err (with-output-to-string (*error-output*)
+                 (nlk::collect-generation 1))))
+      (is (search "[gc] slow collect-generation" err) "slow collection emits diagnostic line"))))
+
 ;;; --- collection: scheduling into the wait --------------------------------
 
 (deftest a-forced-collection-fires-inside-a-blocking-call (let ((before nlk::*forced-collections*)))

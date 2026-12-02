@@ -979,3 +979,13 @@ write). => whether inode, size and mtime are as they were before."
             (names)
             (is (equal '("MEMO-GAMMA") (names)) "a settled file answers from the memo")
             (is (= 1 scans) "scanned once for both asks")))))))
+
+(deftest scribe-preserves-extra-layer-dependencies-on-rewrite (with-scribe-fixture)
+  (write-temp-file (merge-pathnames "tester.asd" (nlk:layer-directory))
+                   "(defsystem \"tester\" :class nodecode.kernel:layer :depends-on (\"nodecode\" \"root\") :serial t :components ((:file \"scribe-dep-a\")))")
+  (write-temp-file (merge-pathnames "scribe-dep-a.lisp" (nlk:layer-directory))
+                   "(in-package :nodecode.evolved) (defun scribe-dep-a () :a)")
+  (nle:eval-string "(defun scribe-dep-b () :b)")
+  (let ((text (nlk:one-line (layer-file-text "tester.asd"))))
+    (is (search ":depends-on (\"nodecode\" \"root\")" text) "extra layer dependencies survive scribe rewrite")
+    (is (search "(:file \"scribe-dep-a\") (:file \"scribe-dep-b\")" text) "both components listed")))

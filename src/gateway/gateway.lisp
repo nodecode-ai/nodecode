@@ -1840,7 +1840,9 @@ recordBackgroundShellExitFact): skipped when the shell has no owning turn."
              :anchor-position position)))))))
 
 (defvar *background-exec-watcher* nil)
-(defstruct watchdog-progress completed-at seen http-failed)
+(defparameter *gateway-watchdog-http-failure-limit* 3
+  "Consecutive HTTP /healthz failures before latching the serving watchdog unhealthy.")
+(defstruct watchdog-progress completed-at seen (http-failures 0) http-failed)
 (defvar *gateway-watchdog-progress* nil
   "This watcher's progress. A retired worker may finish late, but only in its own record.")
 
@@ -1851,7 +1853,9 @@ watcher pass prove live. A native store wait is bounded by the external watchdog
     (when (and seconds progress *gateway-bound-port* (not (watchdog-progress-http-failed progress)))
       (let ((began (get-internal-real-time)) (budget (/ seconds 3)))
         ;; No redirects, pool, helper thread or provider-contacting doctor call.
-        ;; One failed request latches unhealthy: do not pile up stuck workers.
+        ;; Require consecutive HTTP failures before latching unhealthy so a transient
+        ;; GC pause does not permanently poison the listener, while a truly stuck
+        ;; listener still latches and avoids piling up wedged workers.
         (unless (ignore-errors
                   (multiple-value-bind (body status headers clipped)
                       (nlk:http :get (format nil "http://127.0.0.1:~d/healthz" *gateway-bound-port*)
@@ -1861,8 +1865,11 @@ watcher pass prove live. A native store wait is bounded by the external watchdog
                          (let ((answer (nlk:decode-json body :whole t)))
                            (and (hash-table-p answer) (eq t (gethash "ok" answer))
                                 (equal "gateway" (gethash "component" answer)))))))
-          (setf (watchdog-progress-http-failed progress) t)
+          (when (>= (incf (watchdog-progress-http-failures progress))
+                    *gateway-watchdog-http-failure-limit*)
+            (setf (watchdog-progress-http-failed progress) t))
           (return-from gateway-watchdog-pulse nil))
+        (setf (watchdog-progress-http-failures progress) 0)
         ;; The operational connection, not WITH-STORE-READER's independent one.
         ;; This is a read, not a requirement that events advance: idle is healthy.
         (when (ignore-errors
@@ -5611,7 +5618,10 @@ back after them (NLK:TRIM-MEMORY)."
               (with-handlers ((error (condition)
                                 (warn "the floor this boot stands on was not handed on: ~a" condition)))
                 (hand-failed-self))
-              (when trim (nlk:trim-memory))))
+              (when trim
+                (if (nlk::auto-image-pageout-allowed-p)
+                    (nlk:trim-memory)
+                    (nlk::collect-generation nlk::*collect-generation*)))))
         ;; however the pass ends -- a gateway stopped meanwhile starts
         ;; none -- its mark goes with it, and a later pass's stays
         (when (eq nlk::*cells-starting* sent)

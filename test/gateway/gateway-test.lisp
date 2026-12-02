@@ -4566,6 +4566,21 @@ request."
       (is (eq t nle::*fronted*)))
     (bt2:wait-on-semaphore nle::*serve-wake* :timeout 0)))
 
+(deftest front-stdin-validation-rejects-bogus-values-and-recognizes-ancestors ()
+  #-win32
+  (progn
+    (is (null (nle::front-stdin-valid-p "")) "empty value rejected")
+    (is (null (nle::front-stdin-valid-p "not-a-pid")) "non-numeric value rejected")
+    (is (null (nle::front-stdin-valid-p "0")) "zero pid rejected")
+    #+linux
+    (let ((ppid (nle::process-parent-pid (sb-posix:getpid))))
+      (is (and (integerp ppid) (plusp ppid)) "parent pid read from /proc")
+      (is (nle::front-pid-ancestor-p ppid 4) "direct parent is an ancestor")
+      (let ((gpid (nle::process-parent-pid ppid)))
+        (when (and (integerp gpid) (plusp gpid))
+          (is (nle::front-pid-ancestor-p gpid 4) "grandparent through setsid -w is an ancestor")))
+      (is (null (nle::front-pid-ancestor-p (sb-posix:getpid) 4)) "self is not its own ancestor"))))
+
 (deftest a-shell-tells-its-organism-first-and-waits-after (with-temp-directory (dir "front-told"))
   ;; TELL-FRONT says the reason the moment the shell knows it, before its
   ;; own teardown; a STOP-FRONT after it only waits, the reason said once.
@@ -7078,14 +7093,57 @@ scratch runtime directory."
                                    0)
           (is (null (nle::gateway-watchdog-pulse .03)) "late store success cannot revive an expired pass"))
         (dolist (failure '(:status :body :trailing :malformed :clipped :error))
-          (setf mode failure (nle::watchdog-progress-http-failed nle::*gateway-watchdog-progress*) nil)
-          (is (null (nle::gateway-watchdog-pulse)) "failed HTTP suppresses the beat")
-          (is (nle::watchdog-progress-http-failed nle::*gateway-watchdog-progress*) "failure is latched")
+          ;; A single transient HTTP failure suppresses this beat without permanently latching.
+          (setf mode failure
+                (nle::watchdog-progress-http-failures nle::*gateway-watchdog-progress*) 0
+                (nle::watchdog-progress-http-failed nle::*gateway-watchdog-progress*) nil)
+          (is (null (nle::gateway-watchdog-pulse)) "single failed HTTP suppresses the beat")
+          (is (= 1 (nle::watchdog-progress-http-failures nle::*gateway-watchdog-progress*)) "transient failure increments consecutive count")
+          (is (null (nle::watchdog-progress-http-failed nle::*gateway-watchdog-progress*)) "single transient failure does not permanently latch")
+          (setf mode :good
+                (nle::watchdog-progress-completed-at nle::*gateway-watchdog-progress*) (get-internal-real-time)
+                (nle::watchdog-progress-seen nle::*gateway-watchdog-progress*) nil)
+          (is (nle::gateway-watchdog-pulse) "healthy HTTP after a transient miss resets the counter and beats")
+          (is (= 0 (nle::watchdog-progress-http-failures nle::*gateway-watchdog-progress*)) "healthy HTTP resets consecutive failures to zero")
+          ;; Reaching the consecutive failure limit latches unhealthy and stops further probes.
+          (setf mode failure)
+          (dotimes (i nle::*gateway-watchdog-http-failure-limit*)
+            (is (null (nle::gateway-watchdog-pulse)) "consecutive failed HTTP suppresses the beat"))
+          (is (nle::watchdog-progress-http-failed nle::*gateway-watchdog-progress*) "consecutive failures latch unhealthy")
           (let ((before http-calls))
             (setf mode :good)
-            (is (null (nle::gateway-watchdog-pulse)) "a later call cannot revive this listener")
-            (is (= before http-calls) "no accumulating requests after a failed probe")))
-        (is (= 2 beats) "only the two newly completed healthy passes refreshed the watchdog")))))
+            (is (null (nle::gateway-watchdog-pulse)) "a latched listener cannot revive itself")
+            (is (= before http-calls) "no accumulating requests once latched")))
+        (is (= (+ 2 6) beats) "healthy passes and single-miss recoveries refreshed the watchdog")))))
+
+(deftest gateway-says-ready-after-start-gateway-opens-port
+    (with-temp-directory (dir "ready-after-port"))
+  (let ((events '()) (path (merge-pathnames "history.db" dir)))
+    (with-saved-globals ((nle::*gateway-stop-supervisor* nil) (nle::*gateway-run* nil)
+                        (nle::*serve-next* nil) (nle::*stopping* nil) (nle::*serving* nil))
+      (with-stubbed-fdefinitions
+          ((nle::stop-on-sigterm (state))
+           (nlk::systemd-watchdog-window () nil)
+           (nle::await-free-store (&rest args))
+           (nlk::store-lease-held-elsewhere-p (p) nil)
+           (nle::models-catalog-table () nil)
+           (nle::boot-owned-organism (&rest args)
+             (push :boot events)
+             (values "s-GATEWAY" "tok"))
+           (nlk:await-warm-verification () nil)
+           (nle::start-gateway (&rest args)
+             (push :port-open events)
+             42177)
+           (nle::say-gateway-ready ()
+             (push :ready events))
+           (nle::watch-front ()
+             (nle::serve-next :stop))
+           (nle::stop-gateway () nil)
+           (nlk:close-store () nil)
+           (nle::finish-gateway-stop-supervisor (&rest args) nil)
+           (nle::finish-stopped-gateway (p) :stopped))
+        (nle:serve-organism-candidate :wait t :store-path path)
+        (is (equal '(:boot :port-open :ready) (nreverse events)) "READY=1 fires after START-GATEWAY opens port")))))
 
 (deftest a-retired-watchers-late-completion-cannot-prove-its-successor
     (with-saved-globals ((nle::*background-exec-watcher* nil) (nle::*gateway-watchdog-progress* nil)))
