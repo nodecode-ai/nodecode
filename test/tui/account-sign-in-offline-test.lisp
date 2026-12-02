@@ -13,6 +13,10 @@
 ;;;;   4. The shell says the gateway's words alone, without its status and code in front.
 ;;;;
 ;;;; Loads after gateway-test: uses WITH-TEMP-GATEWAY and WITH-GATEWAY-HTTP.
+;;;;
+;;;; Claims 1 and 3 hold off Windows only: there dexador asks WinHTTP, which resolves names
+;;;; itself and never crosses usocket's resolver, so the stub below would let the request
+;;;; through to the real nodecode.ai.
 
 (in-package #:nodecode.test)
 
@@ -30,6 +34,7 @@ the path a real one runs up to the resolver."
                                      (funcall original name)))
        ,@body)))
 
+#-win32
 (deftest a-sign-in-asks-again-through-a-dns-blip-and-says-a-lasting-one-in-words ()
   (with-saved-globals ((nle::*account-lookup-pauses* '(0 0)))
     ;; a blip: two lookups fail for now, the third resolves and the request goes on
@@ -78,6 +83,7 @@ the path a real one runs up to the resolver."
         "connection reset")
       (is (= 1 polls) "a poll nodecode.ai may have answered ends the wait at once"))))
 
+#-win32
 (deftest the-sign-in-route-answers-nodecode-ai-not-reached-as-502-in-words ()
   (with-temp-gateway (port)
     (with-temp-file (nle::*auth-file-path* :setf t)
