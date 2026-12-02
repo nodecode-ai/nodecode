@@ -1808,8 +1808,11 @@ and the paths. Signals only what SCAN signals."
                                 (make-layer-child pid process input))))
                        home (get-internal-real-time) '())))))
       (let ((handle (and files (ignore-errors (launch files)))))
-        ;; its stdin closes on every path: a `trial' child that reads no form exits 70
-        (with-cleanup ((ignore-errors (close (layer-child-input (first (first handle))))))
+        ;; its stdin closes on every path: a `trial' child that reads no form exits 70.
+        ;; Guarded as the write below is: on Windows no child launches, HANDLE is
+        ;; always NIL, and SBCL 2.6.10 fails the file on the accessor called on it
+        (with-cleanup ((when handle
+                         (ignore-errors (close (layer-child-input (first (first handle)))))))
           (let ((paths (funcall scan)))
             (ignore-errors
              (let ((pending (remove-if (lambda (path)
