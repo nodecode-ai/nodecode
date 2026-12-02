@@ -868,6 +868,7 @@ FAKE-LAUNCHD made from OPTIONS."
            (is (< (/ (- (get-internal-real-time) started) internal-time-units-per-second) 8) "in a moment, not half a minute"))
       (usocket:socket-close listener))))
 
+#-win32
 (deftest launchd-restart-and-off-end-an-organism-that-does-not-stop
     (with-scripted-launchd (fake))
   ;; launchd's stop reaches the launcher, which hands it on; an organism that

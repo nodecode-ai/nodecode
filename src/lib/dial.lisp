@@ -537,6 +537,21 @@ keeps the stream alive."
 ;;; the one safe way to do that: the channels' platform sockets, the link
 ;;; cell's line to its relay, and a shell's own link to its gateway.
 
+(defun shut-down-socket-stream (stream)
+  "shutdown(2) both ways the socket under STREAM, TLS or plain, from any
+thread: a read parked on it wakes with EOF, and every stream and SSL
+structure stays valid for the thread that uses it. STREAM NIL, or one with
+no socket under it, is left alone."
+  (let* ((raw (if (typep stream 'cl+ssl::ssl-stream)
+                  (cl+ssl::ssl-stream-socket stream)
+                  stream))
+         (fd (and (streamp raw) (ignore-errors (cl+ssl:stream-fd raw)))))
+    (when (integerp fd)
+      (sb-alien:alien-funcall
+       (sb-alien:extern-alien
+        "shutdown" (function sb-alien:int sb-alien:int sb-alien:int))
+       fd 2))))
+
 (defun sever-websocket (ws &key (grace-seconds 3))
   "Disconnect WS from ANY thread without touching its stream state."
   ;;
@@ -568,17 +583,7 @@ keeps the stream alive."
              (eq reader (bt2:current-thread)))
          (ignore-errors (wsd:close-connection ws)))
         (t
-         ;; The raw socket fd under the transport stream, TLS or plain.
-         (let* ((stream (ignore-errors (wsd:socket ws)))
-                (raw (if (typep stream 'cl+ssl::ssl-stream)
-                         (cl+ssl::ssl-stream-socket stream)
-                         stream))
-                (fd (and (streamp raw) (cl+ssl:stream-fd raw))))
-           (when (integerp fd)
-             (sb-alien:alien-funcall
-              (sb-alien:extern-alien
-               "shutdown" (function sb-alien:int sb-alien:int sb-alien:int))
-              fd 2)))
+         (shut-down-socket-stream (ignore-errors (wsd:socket ws)))
          ;; Asked every millisecond: the reader closes within one of the
          ;; shutdown, and a shell's quit is what waits here.
          (wait-until (lambda () (eq (wsd:ready-state ws) :closed))
@@ -620,23 +625,57 @@ answer -- may take before it is given up as unanswered.")
                      (websocket-handshake-timeout-seconds condition)))))
 
 (defun call-with-handshake-bound (client thunk)
-  "THUNK, CLIENT's handshake, under a deadline of *WEBSOCKET-HANDSHAKE-SECONDS*:
-past it the socket the handshake opened is closed and
-WEBSOCKET-HANDSHAKE-TIMEOUT, an ERROR, is signaled. A deadline of an
-enclosing form that falls first is that form's, and passes through."
-  ;; The read thread the handshake starts runs under no deadline: a thread
-  ;; does not inherit the binding.
+  "THUNK, CLIENT's handshake, bounded by *WEBSOCKET-HANDSHAKE-SECONDS*: past it
+the handshake's socket is shut and WEBSOCKET-HANDSHAKE-TIMEOUT, an ERROR, is
+signaled. A deadline of an enclosing form that falls first is that form's,
+and passes through."
+  ;; Two ends, one bound. The deadline ends any wait SBCL's own fd waits
+  ;; check -- the dial, TLS, a read -- where a deadline ends a read; on
+  ;; Windows it does not (a parked read waits on), so a watcher shuts the
+  ;; socket at the bound, which wakes the read wherever it waits. The lock
+  ;; keeps the watcher's shutdown(2) off an fd this thread closed already:
+  ;; its number may name another socket by then. The read thread the
+  ;; handshake starts runs under neither: it begins after.
   (let* ((seconds *websocket-handshake-seconds*)
          (ends (+ (get-internal-real-time)
-                  (round (* seconds internal-time-units-per-second)))))
-    (handler-bind ((sb-sys:deadline-timeout
-                     (lambda (condition)
-                       (declare (ignore condition))
-                       (when (>= (get-internal-real-time) ends)
-                         (ignore-errors (close (wsd:socket client) :abort t))
-                         (error 'websocket-handshake-timeout :seconds seconds)))))
-      (sb-sys:with-deadline (:seconds seconds)
-        (funcall thunk)))))
+                  (round (* seconds internal-time-units-per-second))))
+         (lock (bt2:make-lock :name "websocket handshake bound"))
+         (finished (bt2:make-semaphore :name "websocket handshake finished"))
+         (done nil)
+         (cut nil)
+         (watcher (bt2:make-thread
+                   (lambda ()
+                     (unless (bt2:wait-on-semaphore finished :timeout seconds)
+                       (bt2:with-lock-held (lock)
+                         (unless done
+                           (setf cut t)
+                           (shut-down-socket-stream (ignore-errors (wsd:socket client)))))))
+                   :name "websocket handshake bound")))
+    (flet ((finish ()
+             (bt2:with-lock-held (lock) (setf done t)))
+           (give-up ()
+             (bt2:with-lock-held (lock)
+               (setf done t)
+               (ignore-errors (close (wsd:socket client) :abort t)))
+             (error 'websocket-handshake-timeout :seconds seconds)))
+      (unwind-protect
+           (multiple-value-prog1
+               (handler-bind ((sb-sys:deadline-timeout
+                                (lambda (condition)
+                                  (declare (ignore condition))
+                                  (when (>= (get-internal-real-time) ends) (give-up))))
+                              (error
+                                (lambda (condition)
+                                  (unless (typep condition 'websocket-handshake-timeout)
+                                    (when cut (give-up))))))
+                 (sb-sys:with-deadline (:seconds seconds)
+                   (funcall thunk)))
+             ;; a read the shut socket woke may have ended without an error
+             (finish)
+             (when cut (give-up)))
+        (finish)
+        (bt2:signal-semaphore finished)
+        (bt2:join-thread watcher)))))
 
 (defmethod wsd:start-connection :around ((client websocket-driver.ws.client:client)
                                          &key &allow-other-keys)
