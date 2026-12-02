@@ -7156,6 +7156,47 @@ cloudflare-workers-ai's and databricks' do: one in the path, one the host.")
     (is (equal "timeout" (nle::transport-failure-label (make-condition 'usocket:timeout-error)
                                                        "http://127.0.0.1:1/v1")) "any other failure keeps its label")))
 
+(deftest winhttp-failures-read-as-the-transport-vocabulary ()
+  ;; On Windows dexador speaks WinHTTP, whose failures below HTTP are one
+  ;; WINHTTP::WIN-ERROR with a code: unnamed, a provider's refused dial read
+  ;; `the request to ... failed (win-error)', never as transient, and a
+  ;; sign-in's name lookup that failed for now was not asked again. Each code
+  ;; the vocabulary has a class for is signalled as that class.
+  (let ((url "https://api.example.test:8443/v1/chat/completions"))
+    (flet ((failure (code &optional timeout) (nlk::winhttp-failure code url timeout))
+           (label (code) (nle::transport-failure-label (nlk::winhttp-failure code url) url)))
+      (is (typep (failure 12007) 'usocket:ns-error) "a name not resolved is a host error, as usocket's is")
+      (is (equal "name not resolved at api.example.test:8443" (label 12007)))
+      ;; WinHTTP says one code for a name not found and a resolver that failed for now
+      (is (nle::transient-transport-failure-p (failure 12007)) "a name not resolved is worth one more ask")
+      (is (typep (failure 12029) 'usocket:connection-refused-error))
+      (is (equal "nothing listens at api.example.test:8443" (label 12029)))
+      (is (typep (failure 12030) 'usocket:connection-reset-error))
+      (is (equal "connection reset" (label 12030)))
+      (is (nle::transient-transport-failure-p (failure 12030)) "a reset earns a second attempt, as everywhere")
+      (is (typep (failure 12002 30) 'nlk::http-timeout) "a timeout whose limit is known is the exchange's own")
+      (is (equal "api.example.test did not answer within 30 seconds" (princ-to-string (failure 12002 30))))
+      (is (equal "timeout" (label 12002)))
+      (is (equal "tls handshake refused" (label 12175)))
+      (is (not (nle::transient-transport-failure-p (failure 12175))) "a refused handshake answers the same way twice")
+      (is (null (failure 12345)) "a code with no class stays WinHTTP's own"))))
+
+#+win32
+(deftest a-provider-request-on-windows-reads-winhttp-s-failure-as-its-class ()
+  ;; The turn's request rides dexador's WinHTTP backend on Windows: a refused dial was a
+  ;; WIN-ERROR, a provider error that read `the request to ... failed (win-error)' and was never
+  ;; told from a host not found.
+  (flet ((post-failing (code)
+           (handler-case (nle::cancellable-post ("{}" "http://127.0.0.1:9/v1/chat/completions")
+                           (error 'winhttp::win-error :code code))
+             (error (condition) condition))))
+    (let ((refused (post-failing 12029)))
+      (is (typep refused 'nle::provider-connection-refused) (format nil "a refusal, named as one: ~a" refused))
+      (is (equal "nothing listens at 127.0.0.1:9 — is the server running?" (nle::provider-error-detail refused))))
+    (let ((unresolved (post-failing 12007)))
+      (is (typep unresolved 'nle::provider-path-down) (format nil "a name not resolved is the path down: ~a" unresolved))
+      (is (equal "name not resolved at 127.0.0.1:9" (nle::provider-error-detail unresolved))))))
+
 (deftest a-host-not-found-names-the-host-and-never-a-class ()
   ;; The import's check, offline, read `Anthropic not checked: PROVIDER-ERROR:
   ;; provider request failed [anthropic claude-opus-5-5]: host not found':
