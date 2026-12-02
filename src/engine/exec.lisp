@@ -1658,12 +1658,19 @@ closes (*EXIT-WAKE-RETRY*); a claim that does not wait drops the hold."
         (case (sb-ext:with-locked-hash-table (*exit-wake-holds*)
                 (let ((hold (gethash session-id *exit-wake-holds*)))
                   (cond ((null hold)
-                         (let ((timer (thread-timer
-                                       (lambda ()
-                                         (ignore-errors (funcall *exit-wake-retry* session-id)))
-                                       "exit-wake-hold" seconds)))
-                           (setf (gethash session-id *exit-wake-holds*)
-                                 (cons (deadline-after seconds) timer))
+                         ;; The deadline is read off the clock before the timer
+                         ;; is, so it is never later than the timer's own: when
+                         ;; the timer fires and claims again, the window has
+                         ;; closed. Read after, a claiming thread kept between
+                         ;; the two reads stamped a later deadline, the timer's
+                         ;; claim found the window open and held again, and no
+                         ;; timer was left to wake the session.
+                         (let* ((deadline (deadline-after seconds))
+                                (timer (thread-timer
+                                        (lambda ()
+                                          (ignore-errors (funcall *exit-wake-retry* session-id)))
+                                        "exit-wake-hold" seconds)))
+                           (setf (gethash session-id *exit-wake-holds*) (cons deadline timer))
                            :held))
                         ((< now (car hold)) :held)
                         (t :closed))))
