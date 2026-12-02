@@ -268,6 +268,12 @@ Run `/doctor`: it lists what is missing and prints a fix for each problem. To as
 
 </details>
 
+## AI disclosure
+
+Nodecode is written largely by running Nodecode. Generative AI was used extensively to write and modify the source, the tests and the documentation: the agents work inside the running image, one definition at a time, and what they define is kept and carried forward.
+
+Human direction decides what gets built; the machine decides what stays. Changes land by pull request and have to build on Linux, macOS and Windows and pass the core test suite, the Lean proofs, and the perf and scaling checks, so a change that regresses any of them does not land.
+
 <br>
 
 <sub>MIT; see [LICENSE](LICENSE). [NOTICE](NOTICE) carries the attribution for cl-tuition, which the terminal core builds on. The emblems are drawn in cells from other people's footage: the nautilus from video S2 of Barord et al., PLOS ONE 9(6): e100799, 2014, under CC BY 4.0, and John McCarthy from The Computer Chronicles, 1984, © Stewart Cheifet Productions. Every source is listed on [nodecode.ai/credits](https://nodecode.ai/credits). Also packaged on [Docker Hub](https://hub.docker.com/r/foresightlabs/nodecode), [Snapcraft](https://snapcraft.io/nodecode), [AUR](https://aur.archlinux.org/packages/nodecode-bin) and [vim.org](https://www.vim.org/scripts/script.php?script_id=6233), with official SDKs on [pkg.go.dev](https://pkg.go.dev/github.com/nodecode-ai/nodecode-go) and [Maven Central](https://central.sonatype.com/artifact/ai.nodecode/nodecode-java), listed on [CLiki](https://www.cliki.net/Nodecode) and archived on [Zenodo](https://zenodo.org/records/24610519) (`10.5281/zenodo.24610519`).</sub>
