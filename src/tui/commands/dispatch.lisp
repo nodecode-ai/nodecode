@@ -1335,21 +1335,27 @@ replaced."
 (defun gateway-live-facts (state)
   "What the organism serving STATE's store says of itself — its build,
 when it started, the lines on its standing board — as the plist
-NLK:GATEWAY-REPORT reads, or NIL when it does not answer."
+NLK:GATEWAY-REPORT reads; (:UNANSWERED SECONDS) when it did not answer in
+SECONDS, NIL when it answered with a refusal."
   ;; One GET of the identity route under this home's operator token, bounded
   ;; in seconds: a state printed on a wedged gateway must cost the operator a
-  ;; moment, not half a minute.
+  ;; moment, not half a minute. A refusal is an answer -- the organism runs --
+  ;; and leaves the line as it was; no answer at all is what the line says:
+  ;; a frozen gateway read `serving' (2026-12-02).
   (when-let (port (nlk:gateway-state-owner-port state))
-    (ignore-errors
-     (let ((identity (gateway-http-session-request
-                      port :get "/api/gateway/identity" nil
-                      (gateway-configured-operator-token)
-                      :connect-timeout 2 :read-timeout 3)))
-       (list :version (json-value identity :string "version")
-             :binary (json-value identity :string "build")
-             :started-at (json-value identity :integer "started_at")
-             :notices (loop for notice across (json-array identity "notices")
-                            when (stringp notice) collect notice))))))
+    (let ((seconds 3))
+      (handler-case
+          (let ((identity (gateway-http-session-request
+                           port :get "/api/gateway/identity" nil
+                           (gateway-configured-operator-token)
+                           :connect-timeout 2 :read-timeout seconds)))
+            (list :version (json-value identity :string "version")
+                  :binary (json-value identity :string "build")
+                  :started-at (json-value identity :integer "started_at")
+                  :notices (loop for notice across (json-array identity "notices")
+                                 when (stringp notice) collect notice)))
+        (gateway-http-error () nil)
+        (error () (list :unanswered seconds))))))
 
 ;;; --- /context gathering -----------------------------------------------------
 ;;; The one place the shells and the headless surface turn live state plus

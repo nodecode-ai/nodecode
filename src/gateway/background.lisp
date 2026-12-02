@@ -1065,11 +1065,75 @@ unless FORCE (REFUSE-FROM-INSIDE)."
        (manager-run "daemon-reload")
        (manager-run "reset-failed" unit))
       (:launchd
-       (delete-file file)
-       (multiple-value-bind (out err status argv) (manager-run "bootout" (launchd-target unit))
-         (unless (or (eql status 0) (not (agent-loaded-p unit)))
-           (gateway-fail "~{~a~^ ~} failed~@[: ~a~]" argv (answer-line err out)))))))
+       (let ((organism (stopped-organism (gateway-state :home home))))
+         (delete-file file)
+         (call-ending-a-stuck-organism
+          organism home
+          (lambda ()
+            (multiple-value-bind (out err status argv) (manager-run "bootout" (launchd-target unit))
+              (unless (or (eql status 0) (not (agent-loaded-p unit)))
+                (gateway-fail "~{~a~^ ~} failed~@[: ~a~]" argv (answer-line err out))))))))))
   (gateway-state :home home))
+
+;;; --- a stop that reaches a frozen organism -----------------------------------
+;;; launchd stops an agent by signalling the process it started -- the
+;;; launcher -- and past ExitTimeOut kills that process alone. The launcher
+;;; hands the stop on to the organism; an organism that cannot take it --
+;;; frozen, its runtime wedged -- outlived the launcher's kill holding the
+;;; store and its port, the organism launchd started next waited behind it
+;;; for good, and `gateway restart' said the gateway restarted (2026-12-02,
+;;; macOS). systemd needs none of this: its stop ends the unit's whole group,
+;;; by SIGKILL past TimeoutStopSec.
+
+(defparameter *gateway-stop-seconds* 15
+  "How long a restart or an off under launchd gives the organism it stops
+to let the store go before killing it.")
+
+(defun store-held-by-p (pid home)
+  "Whether PID holds HOME's store now."
+  (multiple-value-bind (verdict holder) (store-death-verdict (home-store-path home))
+    (and (eq verdict :live) (eql holder pid))))
+
+(defun stopped-organism (state)
+  "The organism a stop of STATE's gateway is meant to end: the pid serving
+its store, unless that is this process, or NIL."
+  (let ((pid (and (gateway-serving-p state) state.owner-pid)))
+    (and pid (not (eql pid (sb-posix:getpid))) pid)))
+
+(defun call-ending-a-stuck-organism (pid home thunk)
+  "THUNK, a stop launchd carries out, with PID -- the organism that held
+HOME's store -- killed when it still holds the store *GATEWAY-STOP-SECONDS*
+after THUNK began. => THUNK's values. A PID that holds the store past its
+kill is a GATEWAY-ERROR."
+  (unless pid
+    (return-from call-ending-a-stuck-organism (funcall thunk)))
+  ;; Watched beside THUNK, not after it: launchctl may wait out the
+  ;; launcher's ExitTimeOut before it returns, and the kill is what ends that
+  ;; wait. An organism that takes its stop lets the store go in seconds and
+  ;; the watch ends there; one THUNK failed for is left alone.
+  (let* ((ends (deadline-after *gateway-stop-seconds*))
+         (state (list :watching))
+         (watcher (bt2:make-thread
+                   (lambda ()
+                     (wait-until (lambda () (or (not (eq (car state) :watching))
+                                                (not (store-held-by-p pid home))))
+                                 ends 0.1)
+                     (when (and (eq (car state) :watching) (store-held-by-p pid home))
+                       #-win32 (ignore-errors (sb-posix:kill pid sb-posix:sigkill))
+                       (setf (car state) :killed)))
+                   :name "gateway stop watch")))
+    (multiple-value-prog1
+        (let ((returned nil))
+          (unwind-protect (multiple-value-prog1 (funcall thunk) (setf returned t))
+            (unless returned
+              (setf (car state) :abandoned))))
+      (bt2:join-thread watcher)
+      (when (eq (car state) :killed)
+        (wait-until (lambda () (not (store-held-by-p pid home))) (deadline-after 5) 0.1)
+        (when (store-held-by-p pid home)
+          (gateway-fail "pid ~d did not stop and still holds the store after it was killed" pid))
+        (format *error-output* "~&gateway: pid ~d did not stop in ~ds, so it was killed~%"
+                pid *gateway-stop-seconds*)))))
 
 (defun gateway-restart (&key (home *home*) (program (organism-binary)) force)
   "Restart HOME's gateway on what its unit would run now: the unit
@@ -1095,10 +1159,13 @@ moved — so it comes back on this build, with the config as it is now."
          (manager-or-fail "restart" state.unit))
         (:launchd
          (when text (install-gateway-launcher))
-         (cond ((and text (write-unit state.file text))
-                (boot-out-agent state.unit)
-                (manager-or-fail "bootstrap" (launchd-domain) (uiop:native-namestring state.file)))
-               (t (manager-or-fail "kickstart" "-k" (launchd-target state.unit)))))))
+         (call-ending-a-stuck-organism
+          (stopped-organism state) home
+          (lambda ()
+            (cond ((and text (write-unit state.file text))
+                   (boot-out-agent state.unit)
+                   (manager-or-fail "bootstrap" (launchd-domain) (uiop:native-namestring state.file)))
+                  (t (manager-or-fail "kickstart" "-k" (launchd-target state.unit)))))))))
     (gateway-state :home home)))
 
 (defun gateway-start-argv (&optional (home *home*))
@@ -1187,6 +1254,13 @@ and the one thing to do about it when there is one."
              state.result (gateway-verb-hint command "logs")))
     ((member state.active '("inactive" "deactivating") :test #'equal)
      (format nil "on, but stopped — ~a starts it" (gateway-verb-hint command "restart")))
+    ;; the organism holds the store and its port, and answered nothing:
+    ;; frozen, wedged, stopped -- not serving, whatever its unit says
+    ((and (gateway-serving-p state) (getf live :unanswered))
+     (format nil "on, but not answering — pid ~d~@[ holds port ~d and~] did not answer in ~ds; ~
+                  ~a ends it and starts it again"
+             state.owner-pid state.owner-port (getf live :unanswered)
+             (gateway-verb-hint command "restart")))
     ((gateway-serving-p state)
      (let ((started (getf live :started-at)))
        (format nil "on — serving: pid ~d~@[, port ~d~]~@[, up ~a~]~@[, build ~a~]~@[ (binary ~a)~]"
@@ -1208,7 +1282,8 @@ waiting on a shell, starting, stopped, failed, off — whether it starts at
 login and outlives a logout, its unit, and, while it serves, the lines the
 organism keeps standing (a bot's state among them)."
   ;; LIVE is what the serving organism says of itself, a plist of :VERSION,
-  ;; :STARTED-AT (unix seconds) and :NOTICES, or NIL; COMMAND how the calling
+  ;; :STARTED-AT (unix seconds) and :NOTICES, (:UNANSWERED SECONDS) when it
+  ;; answered nothing, or NIL; COMMAND how the calling
   ;; shell spells the command, which every hint quotes.
   (let ((rows (list (list "gateway" (gateway-summary state :live live :command command)))))
     (when (eq state.installed :ours)

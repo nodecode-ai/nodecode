@@ -843,3 +843,60 @@ FAKE-LAUNCHD made from OPTIONS."
         (is (null (nlk::systemd-watchdog-window)) "invalid arming is refused"))
       (setf usec "30000000" socket nil)
       (is (null (nlk::systemd-watchdog-window)) "without a socket there is no watchdog to notify"))))
+
+;;; A gateway that holds its store and its port and answers nothing --
+;;; frozen, wedged, stopped -- read `on - serving' (2026-12-02, macOS).
+
+(deftest gateway-report-says-a-silent-gateway-is-not-answering ()
+  (let ((state (nlk::make-gateway-state :unit "nodecode-gateway.service" :supported t
+                                        :installed :ours :enabled t :active "active"
+                                        :sub "running" :main-pid 42 :owner-pid 42
+                                        :owner-port 9100 :linger t)))
+    (is-carrying (text (nlk:gateway-report state :live '(:unanswered 3)
+                                                 :command "nodecode gateway"))
+      "on, but not answering — pid 42 holds port 9100 and did not answer in 3s"
+      "`nodecode gateway restart' ends it"
+      (:absent "serving"))))
+
+(deftest gateway-live-facts-of-a-silent-gateway-say-so ()
+  (multiple-value-bind (listener port) (silent-listener)
+    (unwind-protect
+         (let ((started (get-internal-real-time))
+               (facts (nle::gateway-live-facts
+                       (nlk::make-gateway-state :owner-pid 42 :owner-port port))))
+           (is (equal '(:unanswered 3) facts) "a port that takes the connect and answers nothing")
+           (is (< (/ (- (get-internal-real-time) started) internal-time-units-per-second) 8) "in a moment, not half a minute"))
+      (usocket:socket-close listener))))
+
+(deftest launchd-restart-and-off-end-an-organism-that-does-not-stop
+    (with-scripted-launchd (fake))
+  ;; launchd's stop reaches the launcher, which hands it on; an organism that
+  ;; cannot take it outlived the launcher's kill holding the store, and
+  ;; `gateway restart' said the gateway restarted. A sleeping child stands in
+  ;; for it: it ignores nothing, it is simply never told.
+  (flet ((stuck-organism ()
+           (sb-ext:run-program "/bin/sleep" '("600") :wait nil)))
+    (nlk:gateway-on :program +test-binary+)
+    (dolist (stop (list (lambda () (nlk:gateway-restart :program +test-binary+))
+                        (lambda () (nlk:gateway-off))))
+      (let ((organism (stuck-organism))
+            (nlk::*gateway-stop-seconds* 1))
+        (unwind-protect
+             (let ((pid (sb-ext:process-pid organism)))
+               ;; the scripted launcher's child, its organism, is a thousand pids on
+               (loop for agent being the hash-values of (fake-launchd-agents fake)
+                     do (setf (fake-agent-pid agent) (- pid 1000)))
+               (with-stubbed-fdefinition (nlk::store-death-verdict (path)
+                                          (declare (ignore path))
+                                          (if (sb-ext:process-alive-p organism)
+                                              (values :live pid 9100)
+                                              (values :clean-shutdown nil nil)))
+                 (let ((said (with-output-to-string (*error-output*)
+                               (funcall stop))))
+                   (nlk:wait-until (lambda () (not (sb-ext:process-alive-p organism)))
+                                   (nlk:deadline-after 3) 0.05)
+                   (is (not (sb-ext:process-alive-p organism)) "the organism that held the store past the stop is ended")
+                   (is (search (format nil "pid ~d did not stop in 1s, so it was killed" pid) said) "and the stop says so"))))
+          (when (sb-ext:process-alive-p organism)
+            (sb-ext:process-kill organism 9))
+          (sb-ext:process-wait organism))))))

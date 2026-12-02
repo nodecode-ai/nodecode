@@ -664,15 +664,16 @@ session the shell ended on, or NIL when it never attached."
               ;; ENSURE is the session ensure of the lap in flight: (DONE . OUTCOME),
               ;; OUTCOME :ENSURED, the condition it failed with, or NIL
               ;; while it runs. Every other flag and stamp starts NIL.
+              ;; UNANSWERED: this lap's handshake had no answer at all.
               with (outage-started failure-reported last-resurrect shutdown-reported
                     ensure ensure-reported unresolved-since unresolved-reported
-                    starting-reported) = nil
+                    starting-reported unanswered unanswered-reported) = nil
               ;; An attach ends the outage: the next one walks the ladder from its start.
               with reset-outage = (lambda ()
                                     (setf delay *sync-backoff-base-seconds* failures 0
                                           outage-started nil failure-reported nil
                                           resurrect-attempts 0 last-resurrect nil
-                                          shutdown-reported nil))
+                                          shutdown-reported nil unanswered-reported nil))
               ;; A spawn the ladder may make now: counted and stamped, => true.
               with resurrect = (lambda (failures elapsed)
                                  (when (resurrection-due-p
@@ -899,12 +900,18 @@ session the shell ended on, or NIL when it never attached."
                    (wsd:on :close ws
                            (lambda (&key &allow-other-keys)
                              ;; A hang-up by this shell's own teardown (STOP)
-                             ;; is no disconnect: the loop it would tell is gone.
-                             (unless (or permanent stop)
+                             ;; is no disconnect: the loop it would tell is gone;
+                             ;; nor is a handshake nobody answered (UNANSWERED):
+                             ;; no connection was lost.
+                             (unless (or permanent stop unanswered)
                                (report-transport-error program nil "gateway disconnected"))
                              (bt2:signal-semaphore closed)))
+                   (setf unanswered nil)
                    (with-handlers ((error (condition)
-                                     (unless permanent
+                                     (setf unanswered (typep condition 'nlk::websocket-handshake-timeout))
+                                     ;; once the silent owner is named, its
+                                     ;; notice stands until it answers again
+                                     (unless (or permanent (and unanswered unanswered-reported))
                                        (report-transport-error program nil "~a" condition))))
                      (nlk:note-boot-phase "ws-dialing")
                      (wsd:start-connection ws)
@@ -983,6 +990,21 @@ session the shell ended on, or NIL when it never attached."
                        (multiple-value-bind (verdict owner-pid)
                            (nlk::store-death-verdict store-path)
                          (case verdict
+                           ;; The owner holds the store and its port and
+                           ;; answered nothing: frozen, wedged, stopped. No
+                           ;; lap of this ladder mends that, and the shell
+                           ;; said only `setting up...' while it waited
+                           ;; (2026-12-02): it says who, once, and what
+                           ;; ends it.
+                           (:live
+                            (when (and unanswered (not unanswered-reported))
+                              (setf unanswered-reported t failure-reported t)
+                              (report-transport-error
+                               program :failed "the gateway (pid ~a) holds this ~
+store but did not answer in ~ds; ~:[end that process to let another nodecode take ~
+it over~;`nodecode gateway restart' ends it and starts it again~]"
+                               owner-pid nlk::*websocket-handshake-seconds*
+                               (nlk:gateway-installed-p))))
                            (:clean-shutdown
                             (cond
                               ;; The gateway supervises this store: a clean
