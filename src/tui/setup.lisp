@@ -1293,7 +1293,7 @@ sign-in still waiting in the browser."
                                          (login (and (not failure) (json-value value :object "login")))
                                          (state (and login (json-value login :string "state"))))
                (when (ours model)
-                 (cond (failure (back model (format nil "nodecode.ai sign-in: ~a" failure)))
+                 (cond (failure (back model (account-sign-in-text failure)))
                        ((and (not started) (equal state "waiting"))
                         (setf started t)
                         (say (list (format nil "~:[Open~;Opened~] ~a" (eq t (json-value login :boolean "opened"))

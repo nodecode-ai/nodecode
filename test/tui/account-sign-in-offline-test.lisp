@@ -132,12 +132,68 @@ the path a real one runs up to the resolver."
           (is (null nle::*account-login*) "no sign-in is left waiting"))))))
 
 (deftest the-shell-says-the-sign-in-refusal-in-the-gateway-s-words (with-temp-store ())
-  (let ((model (make-frame-model 100 30)) (answer nil))
-    (with-stubbed-fdefinition (nle::gateway-model-http-call (model method path body)
+  (let ((model (make-frame-model 100 30)) (answer nil) (seen-timeout nil))
+    (with-stubbed-fdefinition (nle::gateway-model-http-call (model method path body &key read-timeout)
+                                (setf seen-timeout read-timeout)
                                 (error 'nle::gateway-http-error :status 502 :code "upstream_unreachable"
                                        :detail "nodecode.ai not reached (temporary DNS failure); try again."))
       (nle::account-login-from-shell model "api" :then (lambda (model value)
                                                          (declare (ignore model))
                                                          (setf answer value))))
+    (is (and seen-timeout (> seen-timeout 30))
+        (format nil "shell read-timeout outlasts account-claim's 30s budget (~s)" seen-timeout))
     (is (equal "nodecode.ai not reached (temporary DNS failure); try again." (nle::off-loop-failure answer))
         (format nil "the words alone, not the status and code in front: ~s" answer))))
+
+(deftest a-slow-dns-outage-stays-within-the-exchange-timeout ()
+  ;; Blocking getaddrinfo calls against a blackholed DNS server spend ~12s each before returning
+  ;; EAI_AGAIN. Retrying without a shared wall-clock budget ran past 30s and timed out the shell
+  ;; against 127.0.0.1.
+  (with-saved-globals ((nle::*account-lookup-pauses* '(1 2)))
+    (flet ((run-slow (lookup-seconds timeout)
+             (let ((now 0) (tries 0) (waits '()))
+               (with-stubbed-fdefinition (nlk:http (&rest args)
+                                           (declare (ignore args))
+                                           (incf tries)
+                                           (incf now lookup-seconds)
+                                           (error 'usocket:ns-try-again-error :host-or-ip "nodecode.ai"))
+                 (let ((text (refusal-text error
+                               (nle::account-exchange :post "https://nodecode.ai/api/link" nil timeout 8192
+                                                      :clock (lambda () now)
+                                                      :wait (lambda (s) (push s waits) (incf now s))))))
+                   (values text tries now (nreverse waits)))))))
+      ;; 12s per lookup inside 30s: try 1 (12s) + pause 1s + try 2 (25s), stops before a 3rd try would hit 39s
+      (multiple-value-bind (text tries elapsed waits) (run-slow 12 30)
+        (is-carrying (text text) "nodecode.ai not reached (temporary DNS failure); try again.")
+        (is (= 2 tries) (format nil "two 12s lookups fit 30s, a third would not (~d)" tries))
+        (is (= 25 elapsed) (format nil "ended at 25s inside the 30s budget (~ds)" elapsed))
+        (is (equal '(1) waits)))
+      ;; 20s per lookup inside 30s: one lookup alone leaves no room for another
+      (multiple-value-bind (text tries elapsed waits) (run-slow 20 30)
+        (is-carrying (text text) "temporary DNS failure")
+        (is (= 1 tries))
+        (is (= 20 elapsed))
+        (is (null waits)))
+      ;; short remaining claim window (2s) with fast EAI_AGAIN never sleeps past it
+      (multiple-value-bind (text tries elapsed waits) (run-slow 0.05 2)
+        (is-carrying (text text) "temporary DNS failure")
+        (is (= 2 tries))
+        (is (<= elapsed 2) (format nil "stayed within 2s budget (~,2fs)" elapsed))
+        (is (equal '(1) waits))))))
+
+(deftest setup-sign-in-dns-failure-fits-an-80-column-panel-whole (with-setup-box ((format nil "{}~%")))
+  (with-frame-model (model 80 24 :session-id "setup-sign-in-80col")
+    (let ((captured-then nil))
+      (with-stubbed-fdefinition (nle::account-login-from-shell (model mode &key then)
+                                  (declare (ignore model mode))
+                                  (setf captured-then then)
+                                  nil)
+        (run-setup model)
+        (dialog-keys model :enter)
+        (funcall captured-then model
+                 (list :error "nodecode.ai not reached (temporary DNS failure); try again."))
+        (let* ((rows (nle::compose-frame model))
+               (said (nle::status-said model)))
+          (is (equal "sign-in: nodecode.ai not reached (temporary DNS failure); try again." said))
+          (is (rows-carry-p "sign-in: nodecode.ai not reached (temporary DNS failure); try again." rows) "fits 80-col panel whole")
+          (is (not (rows-carry-p "nodecode.ai sign-in: nodecode.ai" rows)) "no duplicate host"))))))
