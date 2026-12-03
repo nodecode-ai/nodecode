@@ -45,41 +45,70 @@ upstream_timeout, upstream_refused), CAUSE the failure below HTTP when there was
 now (EAI_AGAIN: the resolver timed out, the network is still coming up), one try per entry.
 Nothing left this machine, so a POST is asked again as safely as a GET.")
 
-(defun account-exchange (method url bearer timeout max-bytes &key body json (host "nodecode.ai"))
+(defun account-clock ()
+  "Seconds on the monotonic clock a claim's deadline is kept on."
+  (/ (get-internal-real-time) internal-time-units-per-second))
+
+(defun account-sign-in-text (detail)
+  "Sign-in failure DETAIL as one notice line, without repeating `nodecode.ai' when DETAIL already
+starts with it so the notice fits an 80-column setup panel whole."
+  (let ((text (princ-to-string detail)))
+    (if (uiop:string-prefix-p "nodecode.ai" text)
+        (format nil "sign-in: ~a" text)
+        (format nil "nodecode.ai sign-in: ~a" text))))
+
+(defun account-exchange (method url bearer timeout max-bytes
+                         &key body json (host "nodecode.ai") (clock #'account-clock) (wait #'sleep))
   "One bounded exchange with nodecode.ai at URL, BEARER its authorization, JSON a content-type
 header, BODY the JSON it sends: (values REPLY STATUS), REPLY NIL when it is no JSON. A name lookup
-that failed for now is tried again after each of *ACCOUNT-LOOKUP-PAUSES*; nothing else is retried.
-A failure below HTTP is an ACCOUNT-UPSTREAM-ERROR that says it in words, HOST the name it says
-was not reached or did not answer."
+that failed for now is tried again after each of *ACCOUNT-LOOKUP-PAUSES* while TIMEOUT still has
+room for the pause and another try; nothing else is retried. A failure below HTTP is an
+ACCOUNT-UPSTREAM-ERROR that says it in words, HOST the name it says was not reached or did not
+answer."
   ;; Without the words, a resolver that timed out once surfaced as the condition's printed self,
   ;; `Condition USOCKET:NS-TRY-AGAIN-ERROR was signalled.', and the gateway's sign-in route, which
-  ;; takes any error for the request's own fault, answered it 400 invalid_request.
-  (let ((pauses *account-lookup-pauses*))
+  ;; takes any error for the request's own fault, answered it 400 invalid_request. Keeping every
+  ;; try inside one TIMEOUT deadline prevents slow blocking lookups (e.g. 12s per EAI_AGAIN) from
+  ;; running past the shell's gateway read timeout and surfacing as a 127.0.0.1 timeout.
+  (let ((pauses *account-lookup-pauses*)
+        (deadline (+ (funcall clock) timeout)))
     (loop
-      (handler-case
-          (return
-            (bind (((bytes status _ truncated)
-                    (sb-sys:with-deadline (:seconds timeout)
-                      (nlk:http method url
-                                :content (and body (shasht:write-json body nil))
-                                :headers (with-user-agent
-                                          (append (and json '(("content-type" . "application/json")))
-                                                  (when bearer (list (cons "authorization" (format nil "Bearer ~a" bearer))))))
-                                :timeout timeout :max-bytes max-bytes :binary t))))
-              (values (and (not truncated) (ignore-errors (nlk:decode-json bytes))) status)))
-        (sb-sys:deadline-timeout ()
+      (let* ((attempt-start (funcall clock))
+             (left (- deadline attempt-start)))
+        (unless (plusp left)
           (error 'account-upstream-error :code "upstream_timeout"
                                          :detail (format nil "~a did not answer within ~ds." host timeout)))
-        ((or usocket:socket-error usocket:ns-error cl+ssl::ssl-error nlk:tls-refused stream-error) (condition)
-          ;; WinHTTP says one code for a name not found and a resolver that failed for now
-          ;; (NLK:NAME-NOT-RESOLVED), so on Windows a name that is not found is asked again too.
-          (if (and pauses (typep condition '(or usocket:ns-try-again-error nlk:name-not-resolved)))
-              (sleep (pop pauses))
-              (error 'account-upstream-error
-                     :code "upstream_unreachable" :cause condition
-                     :detail (format nil "~a not reached (~a)~:[~;; try again~]." host
-                                     (transport-failure-label condition)
-                                     (transient-transport-failure-p condition)))))))))
+        (let ((budget (max 1 (ceiling left))))
+          (handler-case
+              (return
+                (bind (((bytes status _ truncated)
+                        (sb-sys:with-deadline (:seconds budget)
+                          (nlk:http method url
+                                    :content (and body (shasht:write-json body nil))
+                                    :headers (with-user-agent
+                                              (append (and json '(("content-type" . "application/json")))
+                                                      (when bearer (list (cons "authorization" (format nil "Bearer ~a" bearer))))))
+                                    :timeout budget :max-bytes max-bytes :binary t))))
+                  (values (and (not truncated) (ignore-errors (nlk:decode-json bytes))) status)))
+            (sb-sys:deadline-timeout ()
+              (error 'account-upstream-error :code "upstream_timeout"
+                                             :detail (format nil "~a did not answer within ~ds." host timeout)))
+            ((or usocket:socket-error usocket:ns-error cl+ssl::ssl-error nlk:tls-refused stream-error) (condition)
+              ;; WinHTTP says one code for a name not found and a resolver that failed for now
+              ;; (NLK:NAME-NOT-RESOLVED), so on Windows a name that is not found is asked again too.
+              (let* ((now (funcall clock))
+                     (spent (max 0 (- now attempt-start)))
+                     (remaining (- deadline now))
+                     (pause (first pauses)))
+                (if (and pauses
+                         (typep condition '(or usocket:ns-try-again-error nlk:name-not-resolved))
+                         (>= (- remaining pause) (max 0.5 spent)))
+                    (funcall wait (pop pauses))
+                    (error 'account-upstream-error
+                           :code "upstream_unreachable" :cause condition
+                           :detail (format nil "~a not reached (~a)~:[~;; try again~]." host
+                                           (transport-failure-label condition)
+                                           (transient-transport-failure-p condition))))))))))))
 
 (defun account-login-request (method path body poll timeout)
   "One bounded exchange with the account machine-link API; no POST retries."
@@ -171,10 +200,6 @@ sign-in page with the code already in it for a mode."
       (error 'account-upstream-error
              :detail "nodecode.ai answered with an invalid account claim; nothing was saved."))
     (list :id id :poll poll :code shown :confirm confirm :life life :every every)))
-
-(defun account-clock ()
-  "Seconds on the monotonic clock a claim's deadline is kept on."
-  (/ (get-internal-real-time) internal-time-units-per-second))
 
 (defparameter *account-poll-outage-seconds* 60
   "How long ACCOUNT-AWAIT asks on through polls that never left this machine -- nodecode.ai's name
@@ -593,7 +618,7 @@ A sign-in already waiting is answered again, not claimed twice."
                        (broadcast-account-changed "signed_in" text)
                        (notice text)))
                  (error (condition)
-                   (let ((text (format nil "nodecode.ai sign-in: ~a" condition)))
+                   (let ((text (account-sign-in-text condition)))
                      (settle :failed text)
                      (notice text :level :warning))))))
            login))))
@@ -1032,7 +1057,10 @@ then the one the sign-in ended on (ACCOUNT-LOGIN-WATCH)."
   (off-loop model
             ;; A refusal is said by its words, as the gateway wrote them: the status and code in
             ;; front (`Gateway HTTP 502 (upstream_unreachable): ...') crowd the one row it has.
-            (lambda () (handler-case (gateway-model-http-call model :post "/api/gateway/account/login" (json-object "mode" mode))
+            ;; The read timeout outlasts ACCOUNT-CLAIM's 30s budget so slow blocking lookups land
+            ;; as the gateway's 502/504 message instead of a 127.0.0.1 shell timeout.
+            (lambda () (handler-case (gateway-model-http-call model :post "/api/gateway/account/login"
+                                                              (json-object "mode" mode) :read-timeout 45)
                          (gateway-http-error (refusal) (list :error (gateway-http-error-detail refusal)))))
             (lambda (model value)
               (let* ((failure (off-loop-failure value))
