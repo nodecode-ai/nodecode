@@ -32,6 +32,20 @@ nodecode 0.1.17+121590a33
 The version comes first and the build label, the commit the release was built from, follows the `+`. An installed build moves to a new release by itself, between turns. `nodecode update` moves it now. See [Updates](updates.mdx).
 
 {/* source: tools/release/publish.sh */}
+## 0.1.21
+
+Linux, macOS (Apple Silicon and Intel) and Windows. Changes since 0.1.20 (`cd3f6f56f`).
+
+- Sign-in to `nodecode.ai` now retries temporary DNS failures (`EAI_AGAIN` / WinHTTP `12007`) inside one monotonic timeout budget, waits out brief outages while you approve in the browser, answers HTTP `502` with plain-English wording instead of a raw Lisp condition under `400`, gives the shell read-timeout headroom over the claim budget, and fits the setup error whole on 80-column terminals (#622, #624, #627).
+- Windows WinHTTP failures below HTTP (name resolution, connection refused/reset, timeouts, and refused TLS handshakes) now map into the transport failure vocabulary so retries and error messages match Linux and macOS (#624).
+- Frozen or unresponsive gateways are now detected and recoverable: `nodecode gateway` reports `on, but not answering` instead of `serving`, WebSocket handshakes in the shell, RPC, ACP, and provider streams are bounded to 10 s instead of stalling on `setting up...`, and `gateway restart`/`off` escalate past a wedged process (#619).
+- Workspace snapshot stores no longer stage a nodecode home or profile directory, sweep orphaned temporary pack files left by interrupted repacks, and `gateway restart` preserves the service unit's working folder (#625).
+- Windows stdio severance now keeps SBCL's standard stream handles intact across descriptor moves, fixing intermittent handle errors during headless restarts and profile switches (#626).
+- Held command exit wakes now stamp their deadline before arming their timer, fixing a race under load where a held wake could miss firing (#618).
+- Source builds on SBCL 2.6.10 and 2.6.11 now compile cleanly across Linux, macOS, and Windows: terminal size reads via `sb-posix:ioctl` (#616), cell name conflicts read via `sb-impl` (#617), and Windows cell layer compile cleanup is guarded (#621).
+- Release archives now publish to Bunny Storage without restarting the web container, and `/docs/install` and `/docs/cyber` add official package manager, SDK, and editor plugin links (#609, #610, #611, #612).
+
+{/* source: tools/release/publish.sh */}
 ## 0.1.20
 
 Linux, macOS (Apple Silicon and Intel) and Windows. Changes since 0.1.19 (`c4e35b465`).
