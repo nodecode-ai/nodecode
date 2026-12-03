@@ -1976,17 +1976,53 @@ GetStdHandle see what the C runtime descriptors now see."
         for fd from 0
         do (%set-std-handle which (sb-win32::get-osfhandle fd))))
 
+#+win32
+(defvar *std-stream-handles* '()
+  "SBCL's std streams, each with the handle of its own it reads or writes
+through since %STDIO-ONTO first moved a descriptor under it.")
+
+#+win32
+(defun %std-streams-follow-fds (&key first)
+  "Give SBCL's std streams -- *STDIN*, *STDOUT* and *STDERR* -- handles of
+their own: with FIRST, each stream that holds none yet a duplicate of the
+handle it reads or writes now; else each a duplicate of the handle behind
+descriptor 0, 1 or 2, the one it held before closed."
+  ;; SBCL opens each std stream on the very HANDLE the C runtime keeps behind
+  ;; descriptor 0, 1 or 2 (GetStdHandle). A dup2 onto the descriptor closes
+  ;; that handle and duplicates its source into a new one, which takes the
+  ;; closed one's value only when no other thread opened a handle in between.
+  ;; When one did, the stream wrote through a closed handle -- `Couldn't write
+  ;; to standard output: The handle is invalid' -- or through one that now
+  ;; named another thread's file. A handle of the stream's own is closed by
+  ;; nothing but this.
+  (let ((me (sb-win32::get-current-process)))
+    (loop for stream in (list sb-impl::*stdin* sb-impl::*stdout* sb-impl::*stderr*)
+          for fd from 0
+          for held = (assoc stream *std-stream-handles*)
+          when (and (typep stream 'sb-sys:fd-stream) (not (and first held)))
+            do (multiple-value-bind (duplicated own)
+                   (sb-win32::duplicate-handle
+                    me (if first (sb-sys:fd-stream-fd stream) (sb-win32::get-osfhandle fd))
+                    me 0 nil sb-win32::+duplicate-same-access+)
+                 (when duplicated
+                   (setf (sb-sys:fd-stream-fd stream) own)
+                   (cond (held (sb-win32::close-handle (cdr held))
+                               (setf (cdr held) own))
+                         (t (push (cons stream own) *std-stream-handles*))))))))
+
 (defun %stdio-onto (fds &key quietly)
   "Lisp's own buffered output flushed through, then the descriptors FDS moved
-onto 0, 1 and 2 in turn, the std handles following on Windows; QUIETLY a
-move that refuses is passed over."
+onto 0, 1 and 2 in turn, the std handles and SBCL's std streams following on
+Windows; QUIETLY a move that refuses is passed over."
   (ignore-errors (finish-output *standard-output*))
   (ignore-errors (finish-output *error-output*))
+  #+win32 (when fds (ignore-errors (%std-streams-follow-fds :first t)))
   (loop for fd in fds
         for target from 0
         do (if quietly (ignore-errors (sb-posix:dup2 fd target)) (sb-posix:dup2 fd target)))
   #+win32 (when fds
-            (if quietly (ignore-errors (%std-handles-follow-fds)) (%std-handles-follow-fds))))
+            (if quietly (ignore-errors (%std-handles-follow-fds)) (%std-handles-follow-fds))
+            (ignore-errors (%std-streams-follow-fds))))
 
 (defvar *severed-stdio* nil
   "Duplicates of the process's own descriptors 0, 1 and 2 while the outermost
@@ -2008,7 +2044,8 @@ keystrokes), fds 1 and 2 append to LOG-PATH."
   ;; opened or any syscall refuses: with no controlling terminal there is no
   ;; viewport to protect, and the log must never eat the only visible output.
   ;; On Windows the terminal is CONOUT$ and the null device NUL, and the three
-  ;; std handles follow the descriptors both ways.
+  ;; std handles follow the descriptors both ways, as do SBCL's std streams,
+  ;; each through a handle of its own (%STD-STREAMS-FOLLOW-FDS).
   (with-cleanup (;; Stray Lisp-stream buffers flush into whatever fd 1/2 point at now
                  ;; (the log when severed), then the fds move back. Restoring a saved
                  ;; fd onto an unmoved original (the partial-severance states) is a
