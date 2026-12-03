@@ -775,6 +775,8 @@ FAKE-LAUNCHD made from OPTIONS."
     (is (nlk:gateway-off-p) "the operator's off is remembered")
     (is (uiop:string-prefix-p "off (you turned it off)" (nlk::gateway-summary state)))))
 
+;; WorkingDirectory= is a systemd unit's, and systemd is Linux's.
+#-win32
 (deftest a-gateway-keeps-its-units-folder-and-never-starts-in-a-home (with-scripted-systemd (fake))
   ;; A `gateway restart' run from inside one profile's home rewrote six other
   ;; profiles' units to run there: their lanes' tools then wrote into that
