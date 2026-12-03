@@ -140,7 +140,7 @@ Files Nodecode makes for itself. A new profile starts without them, and an expor
 | `mcp/` | MCP servers' error logs, `mcp/<name>.stderr.log`. |
 | `link/state.json` | This machine's name at its relay, and the browsers let in. |
 | `backups/` | `/backup`'s archives, each with a `.json` note. |
-| `snapshots/` | `/snapshot`'s snapshots, a folder each: the program with this organism's memory, and a `manifest.json`. A snapshot holds your keys. No export, clone or backup carries it. |
+| `snapshots/` | `/snapshot`'s snapshots, a folder each: the program with this organism's memory, and a `manifest.json`. A snapshot holds your keys. No export, clone or backup carries it. Undo's stores sit here too, one git repository per folder a session edits. See [Sessions and undo](sessions.mdx). |
 | `context/` | Each session's working context copy. |
 | `changes-seen` | The release whose Latest changes `/settings` last showed. |
 | `team/`, `boards/`, `chrome-extension/`, `chrome-screenshots/` | Written by the team, board and chrome cells. |
@@ -413,7 +413,6 @@ After `/models` in the default home: still a link, one key.
 
 | Path | Holds |
 | --- | --- |
-| `<project>/.nodecode/workspace_snapshots` | Snapshots for undo, in each folder a session edits. Never in your home folder or `/`. See [Sessions and undo](sessions.mdx). |
 | `~/.local/share/nodecode/` | The installed releases. On Windows, `%LOCALAPPDATA%\Programs\nodecode`. See [Install](install.mdx). |
 | `~/.local/bin/<profile>` | The command `profile create` writes for a profile. |
 | `nodecode-gateway.service` | The background gateway, in `~/.config/systemd/user/`. A named profile's is `nodecode-gateway-NAME.service`. On macOS, a plist in `~/Library/LaunchAgents/` and its log in `~/Library/Logs/nodecode/`. |

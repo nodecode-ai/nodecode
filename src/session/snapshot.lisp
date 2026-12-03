@@ -364,7 +364,9 @@ environment names (SystemRoot, ProgramFiles, ProgramData on Windows)."
                  (and account (equal canonical-root (canonical account))))
                ;; no directory, or the filesystem root alone
                (null (rest (pathname-directory canonical-root)))
-               (system-directory-p canonical-root))
+               (system-directory-p canonical-root)
+               ;; Nor is a nodecode home, this one or another profile's.
+               (nodecode-home-folder-p canonical-root))
            (values nil :workspace-too-large))
           (t (open-snapshot-store root (snapshot-git-dir canonical-root) session-id)))))))
 
@@ -1399,11 +1401,34 @@ handler AFTER the head move commits and outside any store transaction."
 
 ;;; --- retention / repack lane ---------------------------------------------
 
+(defun sweep-temporary-packs (store)
+  "Delete the files a killed git left in STORE's pack folder: a pack it was
+writing (tmp_pack_, tmp_idx_, tmp_rev_) or had not yet renamed (.tmp-),
+unwritten past RUN-SNAPSHOT-GIT's walltime bound. => how many."
+  ;; The bound kills a repack's whole tree, so the pack it was writing stays
+  ;; behind under its temporary name; with gc.auto=0 no prune ever takes it,
+  ;; and a store too large to repack in time left one more at every attempt:
+  ;; 39 GB of them in one store. No git of ours runs past the bound, so an
+  ;; older one is a dead process's; a younger one may be a live capture's.
+  (let ((swept 0))
+    (dolist (path (with-handlers ((error () nil))
+                    (uiop:directory-files (snapshot-store-file store "objects/pack/")))
+                  swept)
+      (let ((name (file-namestring path))
+            (age (ignore-errors (- (get-universal-time) (file-write-date path)))))
+        (when (and (or (uiop:string-prefix-p "tmp_" name)
+                       (uiop:string-prefix-p ".tmp-" name))
+                   (integerp age) (> age +snapshot-git-timeout-seconds+)
+                   (ignore-errors (delete-file path)))
+          (incf swept))))))
+
 (defun repack-store (store)
-  "Collapse loose objects into packfile delta chains."
+  "Collapse loose objects into packfile delta chains, first sweeping what a
+killed git left in the pack folder (SWEEP-TEMPORARY-PACKS)."
   ;; -a -d deletes only
   ;; loose objects that just became packed, never unreachable ones — this lane
   ;; never prunes. => T, or NIL on any failure (logged, never signalled).
+  (sweep-temporary-packs store)
   (with-handlers ((error (condition)
                     (warn "snapshot repack skipped: ~a" condition)
                     nil))

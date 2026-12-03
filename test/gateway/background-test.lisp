@@ -775,6 +775,31 @@ FAKE-LAUNCHD made from OPTIONS."
     (is (nlk:gateway-off-p) "the operator's off is remembered")
     (is (uiop:string-prefix-p "off (you turned it off)" (nlk::gateway-summary state)))))
 
+;; WorkingDirectory= is a systemd unit's, and systemd is Linux's.
+#-win32
+(deftest a-gateway-keeps-its-units-folder-and-never-starts-in-a-home (with-scripted-systemd (fake))
+  ;; A `gateway restart' run from inside one profile's home rewrote six other
+  ;; profiles' units to run there: their lanes' tools then wrote into that
+  ;; home and every checkpoint staged it.
+  (flet ((folder () (ppcre:register-groups-bind (path)
+                            ("(?m)^WorkingDirectory=(.*)$" (uiop:read-file-string (nlk:gateway-unit-path)))
+                          path))
+         (bare (path) (string-right-trim "/" (uiop:native-namestring path))))
+    (with-temp-directory (own "own-folder")
+      (with-temp-directory (other "other-home")
+        (write-temp-file (merge-pathnames "history.db" other))
+        (uiop:with-current-directory (own)
+          (nlk:gateway-on :program +test-binary+))
+        (is (equal (bare own) (folder)) "a new unit runs where it was turned on")
+        (uiop:with-current-directory (other)
+          (nlk:gateway-restart :program "/b/nodecode"))
+        (is (search "/b/nodecode" (uiop:read-file-string (nlk:gateway-unit-path))) "the restart rewrote the unit")
+        (is (equal (bare own) (folder)) "and kept its folder, wherever it was run from")
+        (nlk:gateway-off)
+        (uiop:with-current-directory (other)
+          (nlk:gateway-on :program +test-binary+))
+        (is (equal (bare (or (nlk::account-home) (user-homedir-pathname))) (folder)) "a unit turned on from inside a nodecode home runs in the account's home folder")))))
+
 (deftest launchd-gateway-restart-kickstarts-or-reloads (with-scripted-launchd (fake))
   (nlk:gateway-on :program +test-binary+)
   (setf (fake-launchd-calls fake) '())

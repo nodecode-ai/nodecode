@@ -506,6 +506,32 @@ home by (GATEWAY-OWN-LABEL), else the first -- and EXTRA the rest."
               (format nil "systemctl --user disable --now ~a.service" label))
           (uiop:escape-sh-token (uiop:native-namestring path))))
 
+(defun unit-working-directory (path &aux (text (and path (ignore-errors (uiop:read-file-string path)))))
+  "The folder the systemd gateway unit file at PATH runs in, its
+WorkingDirectory= line as GATEWAY-UNIT-TEXT wrote it, or NIL when it names
+none."
+  ;; A LaunchAgent always runs in the account's home folder.
+  (let ((named (and text
+                    (loop for line in (lines text)
+                          when (uiop:string-prefix-p "WorkingDirectory=" line)
+                            return (ppcre:regex-replace-all
+                                    "%%" (string-left-trim "-" (string-trim " " (subseq line 17))) "%")))))
+    (and (plusp (length named)) named)))
+
+(defun gateway-working-directory (state &aux (kept (and (eq (gateway-state-installed state) :ours)
+                                                         (unit-working-directory (gateway-state-file state)))))
+  "The folder STATE's gateway runs in: the one its unit already names, so a
+`gateway on' or `restart' run from elsewhere -- another profile's shell, an
+agent's tool in another home -- never moves it; for a new unit, the folder
+this command runs in, unless that is a nodecode home (NODECODE-HOME-FOLDER-P),
+where the account's home folder stands in."
+  ;; A restart from inside one profile's home rewrote six other profiles'
+  ;; units to run there, and their lanes' tools then wrote and checkpointed
+  ;; that home.
+  (cond ((and kept (uiop:directory-exists-p kept) (not (nodecode-home-folder-p kept))) kept)
+        ((nodecode-home-folder-p (uiop:getcwd)) (or (account-home) (user-homedir-pathname)))
+        (t (uiop:getcwd))))
+
 (defun gateway-unit-text (&key (manager *service-manager*) (home *home*) (program (organism-binary))
                             (launcher (and (eq manager :launchd) (gateway-launcher-path)))
                             (path (uiop:getenv "PATH")) (user-home (uiop:getenv "HOME"))
@@ -1007,7 +1033,8 @@ running after a logout."
        (unless program
          (gateway-fail "this image is not the nodecode executable, so there is no binary ~
                         for the unit to run"))
-       (let ((text (gateway-unit-text :home home :program program)))
+       (let ((text (gateway-unit-text :home home :program program
+                                      :working-directory (gateway-working-directory state))))
          (ecase *service-manager*
            (:systemd
             (when (write-unit state.file text)
@@ -1146,7 +1173,8 @@ moved — so it comes back on this build, with the config as it is now."
       (gateway-fail "the gateway is off; `gateway on' starts it"))
     (unless force
       (refuse-from-inside state home "restart"))
-    (let ((text (and program (gateway-unit-text :home home :program program))))
+    (let ((text (and program (gateway-unit-text :home home :program program
+                                                :working-directory (gateway-working-directory state)))))
       ;; launchd reads the file once: a changed agent is booted out and bootstrapped again
       (ecase *service-manager*
         (:systemd
