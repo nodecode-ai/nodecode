@@ -1210,7 +1210,7 @@ corrupt, or owner thread exited without unlocking')."
 ;; handle in that moment, the stream said `Couldn't write to standard output:
 ;; The handle is invalid' from then on (a Windows CI shard, the rest of its
 ;; tests). The stubbed dup2 is that thread, every time: descriptor 1 closed,
-;; and NUL opened until it holds the closed handle's value, before the move.
+;; and handles taken until one holds the closed handle's value, before the move.
 #+win32
 (deftest a-std-stream-writes-on-when-another-thread-takes-its-old-handle ()
   (with-temp-file (log :type "log")
@@ -1229,14 +1229,21 @@ corrupt, or owner thread exited without unlocking')."
                          (mapc #'sb-posix:close (cons log-fd saved)))
         (with-stubbed-fdefinition (sb-posix:dup2 (from to)
                                     (when (eql to 1)
-                                      (let ((handle (sb-win32::get-osfhandle 1)))
+                                      ;; Windows hands a freed handle value out
+                                      ;; again only after the ones freed before
+                                      ;; it: duplicates are taken until it is.
+                                      (let ((handle (sb-win32::get-osfhandle 1))
+                                            (me (sb-win32::get-current-process)))
                                         (sb-posix:close 1)
-                                        (loop repeat 64
-                                              for fd = (sb-posix:open "NUL" sb-posix:o-rdonly)
-                                              do (push fd taken)
-                                              until (setf stolen (eql (sb-win32::get-osfhandle fd) handle)))))
+                                        (loop repeat 50000
+                                              for new = (nth-value 1 (sb-win32::duplicate-handle
+                                                                      me (sb-win32::get-osfhandle log-fd) me 0 nil
+                                                                      sb-win32::+duplicate-same-access+))
+                                              while new
+                                              do (push new taken)
+                                              until (setf stolen (eql new handle)))))
                                     (prog1 (funcall original from to)
-                                      (mapc #'sb-posix:close taken)
+                                      (mapc #'sb-win32::close-handle taken)
                                       (setf taken '())))
           (nlk::%stdio-onto (list (first saved) log-fd)))
         (setf refused (handler-case (progn (write-line marker sb-impl::*stdout*)
