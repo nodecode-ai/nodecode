@@ -711,29 +711,117 @@ layer's overrides the release now stands over."
 
 (defvar *update-poller* nil)
 
-(defun refresh-hub-installs (&key apply)
+(defvar *hub-restart-pending* '()
+  "Loaded hub cell names whose folder on disk moved on to a pin this image
+could not converge live: kept across checks so the standing notice never
+clears until the image converges or restarts.")
+
+(defun hub-restart-notice (pending)
+  "The standing sentence for hub cells in PENDING waiting on a restart."
+  (let ((launch (if (restart-way)
+                    "the gateway's restart, once no turn is running"
+                    "the next restart")))
+    (format nil "~{~a~^, ~} moved on to the hub's pin; ~a loads ~:[it~;them~]"
+            pending launch (rest pending))))
+
+(defun converge-hub-cell (name old-dir new-dir &key idle)
+  "Make this image agree with moved hub cell NAME (OLD-DIR -> NEW-DIR) when
+NAME is loaded here: hot definitions go live between turns and a started cell
+restarts to rebind its hooks; boot-state changes leave the image alone and
+record NAME in *HUB-RESTART-PENDING*.
+=> (values STATUS DETAIL): :UNLOADED, :LIVE or :RESTART."
+  (let ((cell (nlk:find-cell name)))
+    (unless (and cell (eq (nlk:cell-state cell) :loaded))
+      (return-from converge-hub-cell (values :unloaded nil)))
+    (handler-case
+        (let* ((plan (nlk::classify-cell-upgrade old-dir new-dir))
+               (verdict (getf plan :verdict)))
+          (case verdict
+            (:same
+             (nlk::note-hub-cell-loaded cell)
+             (setf *hub-restart-pending* (remove name *hub-restart-pending* :test #'string=))
+             (values :live nil))
+            (:hot
+             (call-with-turns-held (lambda () (nlk::converge-cell plan new-dir)) :idle idle)
+             (when-let (primary (first (nlk:cell-systems cell)))
+               (when-let (start (nlk::exported-start-cell primary))
+                 (setf (nlk::cell-start cell) start)))
+             (nlk::note-hub-cell-loaded cell)
+             (setf *hub-restart-pending* (remove name *hub-restart-pending* :test #'string=))
+             (when (and (nlk:cell-started-p cell) (fboundp 'restart-started-cell))
+               (restart-started-cell name "updated from the hub"))
+             (values :live nil))
+            (otherwise
+             (pushnew name *hub-restart-pending* :test #'string=)
+             (values :restart (nlk::upgrade-plan-line plan)))))
+      (error (condition)
+        (pushnew name *hub-restart-pending* :test #'string=)
+        (values :restart (princ-to-string condition))))))
+
+(defun reconcile-stale-hub-cells (&key apply)
+  "Fold any loaded hub cells whose folder on disk already moved past what this
+image loaded into *HUB-RESTART-PENDING*, and under APPLY schedule a restart
+once idle when this organism can restart itself. => pending names."
+  (dolist (name (nlk::stale-loaded-hub-cells))
+    (pushnew name *hub-restart-pending* :test #'string=))
+  (setf *hub-restart-pending*
+        (remove-if-not (lambda (name)
+                         (let ((cell (nlk:find-cell name)))
+                           (and cell (eq (nlk:cell-state cell) :loaded))))
+                       *hub-restart-pending*))
+  (when (and apply *hub-restart-pending* (restart-way))
+    (restart-when-idle (format nil "~{~a~^, ~}" *hub-restart-pending*)
+                       :reason "a hub cell update"))
+  *hub-restart-pending*)
+
+(defun refresh-hub-installs (&key apply idle)
   "The hub clones this home holds moved on to what stands for them now
-(NLK:REFRESH-HUB-CLONES) when APPLY, else only found; either said in the
-standing `hub-cells' notice. => that sentence, or NIL when none moves."
+(NLK:REFRESH-HUB-CLONES) when APPLY, else only found; loaded clones converge
+live when hot, or wait for a restart (scheduled once idle when this organism
+can restart itself), and the standing `hub-cells' notice stays until none
+waits. => that sentence, or NIL when nothing moved or waits."
   ;; Nodecode's index is read here, beside the release check, so a fix the
   ;; hub takes up reaches a box on the same cadence as a release (nodecode
-  ;; #112). What moves loads at the next restart: the running image keeps
-  ;; the code it loaded.
-  (multiple-value-bind (moved failed)
-      (nlk:refresh-hub-clones :hub (lambda () (ignore-errors (nlk:hub-cells :community nil)))
-                              :apply apply)
-    (let ((text (cond (failed
-                       (format nil "~{~a~^; ~}"
-                               (loop for (name . why) in failed
-                                     collect (format nil "~a stays at its hub clone: ~a" name why))))
-                      ((and moved apply)
-                       (format nil "~{~a~^, ~} moved on to the hub's pin; the next restart loads ~:[it~;them~]"
-                               moved (rest moved)))
-                      (moved
-                       (format nil "the hub moved ~{~a~^, ~} on: `nodecode update' takes ~:[it~;them~]"
-                               moved (rest moved))))))
-      (nlk:note-standing "hub-cells" text (if failed :warning :info))
-      text)))
+  ;; #112). Converging loaded hub clones live (and restarting once idle when a
+  ;; clone cannot converge or already drifted on disk) keeps a hot-upgraded
+  ;; gateway from running an older hub cell in memory alongside newer core code.
+  (let ((live '())
+        (disk-only '()))
+    (multiple-value-bind (moved failed)
+        (nlk:refresh-hub-clones
+         :hub (lambda () (ignore-errors (nlk:hub-cells :community nil)))
+         :apply apply
+         :on-moved (when apply
+                     (lambda (name aside target)
+                       (case (converge-hub-cell name aside target :idle idle)
+                         (:live (push name live))
+                         (:unloaded (push name disk-only))))))
+      (let* ((live (nreverse live))
+             (disk-only (nreverse disk-only))
+             (pending (reconcile-stale-hub-cells :apply apply))
+             (fail-text (when failed
+                          (format nil "~{~a~^; ~}"
+                                  (loop for (name . why) in failed
+                                        collect (format nil "~a stays at its hub clone: ~a" name why)))))
+             (pending-text (when pending (hub-restart-notice pending)))
+             (live-text (when live
+                          (format nil "~{~a~^, ~} updated from the hub and ~:[is~;are~] live"
+                                  live (rest live))))
+             (disk-text (when disk-only
+                          (format nil "~{~a~^, ~} moved on to the hub's pin; the next launch loads ~:[it~;them~]"
+                                  disk-only (rest disk-only))))
+             (ask-text (when (and moved (not apply))
+                         (format nil "the hub moved ~{~a~^, ~} on: `nodecode update' takes ~:[it~;them~]"
+                                 moved (rest moved))))
+             (notice (cond (fail-text (if pending-text
+                                          (format nil "~a; ~a" fail-text pending-text)
+                                          fail-text))
+                           (pending-text pending-text)
+                           (ask-text ask-text)))
+             (parts (remove nil (list fail-text live-text disk-text pending-text ask-text)))
+             (text (when parts (format nil "~{~a~^; ~}" parts))))
+        (nlk:note-standing "hub-cells" notice (if failed :warning :info))
+        text))))
 
 (defun check-for-update ()
   "One look at the channel: nothing while the pointer names this image's own
@@ -743,7 +831,7 @@ else the update, applied in `auto' mode, staged and said in `ask' mode."
   ;; so a running gateway that began before there was a reader to start gets
   ;; one at the next look.
   (start-release-feed)
-  (ignore-errors (refresh-hub-installs :apply (string= "auto" (update-settings))))
+  (ignore-errors (refresh-hub-installs :apply (string= "auto" (update-settings)) :idle t))
   (bind (((mode channel) (update-settings)) ((latest reason) (latest-release :channel channel)))
     ;; `nodecode update VERSION' holds this home at VERSION (UPGRADE-ORGANISM
     ;; :HOLD): the channel is left alone until `nodecode update' lifts it, and
@@ -1238,6 +1326,9 @@ frame, each folding it by converging its own image on the same tree
   ;; UPGRADE-ORGANISM: an image of the release before calls this past its own
   ;; converge, and the definition it finds is the release's.
   (ignore-errors (restart-channels-when-idle version))
+  (ignore-errors
+    (when-let (pending (reconcile-stale-hub-cells :apply (string= "auto" (update-settings))))
+      (nlk:note-standing "hub-cells" (hub-restart-notice pending) :info)))
   (or (ignore-errors
        (nth-value 1
                   (broadcast-organism
@@ -1319,16 +1410,19 @@ move, and how to install."
   (if (and (not *installed-build*) (not installed))
       (no-install-text version)
       (let* ((result (upgrade-organism :version version :check t))
-             (to (getf result :to)))
-        ;; The next launch runs the release -- whole, so what the classifier
-        ;; made of it is no news here -- unless the window this was typed in
-        ;; keeps an older PATH, which UPDATE-TEXT says instead.
-        (cond ((or check (eq :current (getf result :applied))) (update-answer-text result))
-              (t (link-release to)
-                 ;; the hold the organism's own update takes (UPGRADE-ORGANISM :HOLD)
-                 (if version (hold-release to) (lift-hold))
-                 (format nil "~:[updated to ~a~;~a is installed already~]~:[: the next launch runs it~;~]"
-                         (equal installed to) (release-name to) (stale-window-text)))))))
+             (to (getf result :to))
+             (base
+              ;; The next launch runs the release -- whole, so what the classifier
+              ;; made of it is no news here -- unless the window this was typed in
+              ;; keeps an older PATH, which UPDATE-TEXT says instead.
+              (cond ((or check (eq :current (getf result :applied))) (update-answer-text result))
+                    (t (link-release to)
+                       ;; the hold the organism's own update takes (UPGRADE-ORGANISM :HOLD)
+                       (if version (hold-release to) (lift-hold))
+                       (format nil "~:[updated to ~a~;~a is installed already~]~:[: the next launch runs it~;~]"
+                               (equal installed to) (release-name to) (stale-window-text)))))
+             (hub (and (not check) (ignore-errors (refresh-hub-installs :apply t)))))
+        (format nil "~a~@[~%~a~]" base hub))))
 
 (defun update-text (words)
   "`nodecode update [VERSION] [--check]': the organism serving this home
