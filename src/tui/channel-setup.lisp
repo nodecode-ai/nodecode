@@ -409,18 +409,38 @@ it named that the platform did not offer kept; nothing changed keeps it."
                              (format nil "~a: ~a" (channel-setup-field-label setup.field) text)))))
 
 (defun channel-setup-round-end (model setup)
-  "Past the last field: a complete section starts its channel; one still
-needing something is asked again, at most three passes."
+  "Past the last field: a complete section starts its channel, switched on
+first when it is off (CHANNEL-SETUP-SWITCH-ON); one still needing something
+is asked again, at most three passes."
   (channel-setup-read
    model setup
    (lambda (model setup)
      (let ((needs (json-value setup.section :string "needs")))
-       (cond ((equal needs "complete") (channel-setup-launch model setup))
+       (cond ((equal needs "complete") (channel-setup-switch-on model setup))
              ((< setup.round 3)
               (channel-setup-fold setup (format nil "~a still needs ~a" (channel-setup-label setup) needs) nil)
               (channel-setup-fields model setup))
              (t (channel-setup-fold setup (format nil "~a is not started: ~a" (channel-setup-label setup) needs) nil)
                 (setf setup.step :done)))))))
+
+(defun channel-setup-switch-on (model setup)
+  "Start the complete section's channel, switching it on first when it says
+\"enabled\": false -- the veto an import leaves on a bot that was off or held
+in its home, or one written by hand. Setting the channel up is asking for
+it, and the restart skips a vetoed section: it would end on no lane, the
+veto never named."
+  (multiple-value-bind (on present) (json-value setup.section :boolean "enabled")
+    (if (or on (not present))
+        (channel-setup-launch model setup)
+        (channel-setup-ask
+         model setup
+         (lambda () (channel-setup-call setup :post "/api/gateway/config"
+                                        (json-object "path" (concatenate 'vector setup.path #("enabled")) "value" t)))
+         (lambda-ignoring (model answer)
+           (channel-setup-fold setup (format nil "~a was off (\"enabled\": false): on now"
+                                             (json-value setup.section :string "key")))
+           (channel-setup-launch model setup))
+         "Switching it on…"))))
 
 (defun channel-setup-launch (model setup)
   "Start the channels again and wait for this one to say how it stands."
