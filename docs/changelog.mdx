@@ -32,6 +32,16 @@ nodecode 0.1.17+121590a33
 The version comes first and the build label, the commit the release was built from, follows the `+`. An installed build moves to a new release by itself, between turns. `nodecode update` moves it now. See [Updates](updates.mdx).
 
 {/* source: tools/release/publish.sh */}
+## 0.1.22
+
+Linux, macOS (Apple Silicon and Intel) and Windows. Changes since 0.1.21 (`7f31fef2b`).
+
+- Updated hub cells (such as `nc://claude-code`) now converge live into a running gateway between turns and restart started cells so hooks rebind immediately, schedule a restart when idle if boot state or prior disk drift needs one, refresh behind hub clones during offline `nodecode update`, and follow migrated hub repositories (`nodecode-ai/addons` to `nodecode-ai/cells`) and subfolder moves. Fixes `0.1.18+` users whose gateway kept running older `claude-code` code in memory and hit Anthropic's `Found 5` `cache_control` limit (#636).
+- First-launch setup now surfaces an unresponsive gateway right on the setup sheet instead of hanging on `setting up...`, the footer switches from `setting up...` to `disconnected` once gateway sync fails, and unresponsive-gateway wording in the TUI banner, `nodecode gateway status`, and `/gateway` is tightened and profile-aware (#634, #635).
+- Channel kit and Discord cells (`01ba679`): bot mentions (`@BotName`, `<@id>`) and wake words quoted inside inline code spans or fenced code blocks no longer wake bots or rewrite into live mentions, a bot only joins a Discord thread after opening it, answering in it, or running a command there (and stops when removed), and parallel table renders no longer collide on temp filenames (#629, #630, #631).
+- Docs updates: `/docs/cyber` adds `CLAUDE_CODE_MAX_CONTEXT_TOKENS=1048576` and `CLAUDE_CODE_AUTO_MODE_SERVER=0` to the Claude Code block so Cyber v1 starts without a model warning or held auto-mode tool call (#637), and `/docs/pricing` reflects Saturday-Sunday weekend pricing (#632) and the 6-declines-per-hour checkout limit (#633).
+
+{/* source: tools/release/publish.sh */}
 ## 0.1.21
 
 Linux, macOS (Apple Silicon and Intel) and Windows. Changes since 0.1.20 (`cd3f6f56f`).
