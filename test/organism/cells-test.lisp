@@ -2180,3 +2180,83 @@ BIN/pids/ first, and is the real git for anything else. => its native path."
                 (is (< took 2) (format nil "the lock was waited on for what was left: ~,1f s" took))
                 (is (search "ran out while waiting for another cell's fetch to finish" text) text))
               (bt2:join-thread holder))))))))
+
+(deftest cells-hub-clone-follows-migrated-repository-and-subfolder ()
+  ;; Pre-Oct-22 hub clones (such as nodecode-claude-code) recorded
+  ;; https://github.com/nodecode-ai/addons and a root path; once the hub moved
+  ;; to https://github.com/nodecode-ai/cells under providers/<name>, an exact
+  ;; git+path check stranded them forever. Migrated repository aliases and
+  ;; same-repo subfolder moves now count as behind while unrelated repos still
+  ;; do not.
+  (with-temp-trees ((home "hub-migrate-home"))
+    (let* ((root (merge-pathnames "cells/" home))
+           (name "nl-hub-migrated")
+           (folder (merge-pathnames (format nil "~a/" name) root))
+           (marker (merge-pathnames ".hub" folder))
+           (old-commit (make-string 40 :initial-element #\1))
+           (new-commit (make-string 40 :initial-element #\2)))
+      (ensure-directories-exist folder)
+      (with-open-file (out marker :direction :output :if-exists :supersede)
+        (write-line "https://github.com/nodecode-ai/addons" out)
+        (write-line old-commit out)
+        (write-line name out))
+      (is (equal old-commit
+                 (nlk:hub-clone-behind name
+                                       (hub-offer name "https://github.com/nodecode-ai/cells" new-commit
+                                                  :path (format nil "providers/~a" name))
+                                       root)))
+      (is (null (nlk:hub-clone-behind name
+                                      (hub-offer name "https://example.org/other.git" new-commit
+                                                 :path name)
+                                      root)))
+      ;; same repo, subfolder reorganized at same or new commit
+      (with-open-file (out marker :direction :output :if-exists :supersede)
+        (write-line "https://github.com/nodecode-ai/cells" out)
+        (write-line old-commit out)
+        (write-line name out))
+      (is (equal old-commit
+                 (nlk:hub-clone-behind name
+                                       (hub-offer name "https://github.com/nodecode-ai/cells" old-commit
+                                                  :path (format nil "providers/~a" name))
+                                       root))))))
+
+(deftest cells-stale-loaded-hub-cells-detects-disk-drift ()
+  ;; A loaded hub cell whose disk folder moved past what this image loaded is
+  ;; detected both through *LOADED-HUB-PINS* and, for an image that booted
+  ;; before *LOADED-HUB-PINS* existed, through CELL-CONTENT-KEY.
+  (with-temp-trees ((remote "stale-hub-remote") (home "stale-hub-home") (pcache "stale-hub-pcache"))
+    (let* ((root (merge-pathnames "cells/" home))
+           (name (format nil "nl-hub-stale-~36r" (random (expt 36 6)))))
+      (multiple-value-bind (git old) (hub-fixture-repository remote name)
+        (let* ((new (flet ((git (&rest args)
+                             (string-trim '(#\Newline)
+                                          (nlk::run-checked (append (list "git" "-C" git "-c" "user.name=nl" "-c" "user.email=nl@nl"
+                                                                          "-c" "commit.gpgsign=false")
+                                                                    *fixture-git-config* args)
+                                                            (lambda (err) (error "git ~a: ~a" (first args) err))))))
+                      (alexandria:write-string-into-file
+                       (format nil "(defpackage #:~a (:use #:cl) (:export #:start-cell))~%(in-package #:~a)~%(defun start-cell (config) (declare (ignore config)) :v2)~%"
+                               name name)
+                       (merge-pathnames "cell.lisp" (uiop:ensure-directory-pathname git))
+                       :if-exists :supersede)
+                      (git "add" "-A")
+                      (git "commit" "--quiet" "-m" "v2")
+                      (git "rev-parse" "HEAD"))))
+          (is (hub-install (hub-offer name git old) root))
+          (with-saved-globals ((nlk::*cells-directory* root)
+                               (nlk::*cells* '())
+                               (nlk::*peripheral-cache-directory* pcache)
+                               (nlk::*image-stamp* "stale-test"))
+            (let ((asdf:*central-registry* asdf:*central-registry*)
+                  (asdf::*immutable-systems* asdf::*immutable-systems*))
+              (nlk:load-cells :root root)
+              (is (null (nlk::stale-loaded-hub-cells root)) "freshly loaded hub cell is not stale")
+              ;; Replace folder on disk without converging in RAM
+              (nlk:move-hub-clone (hub-offer name git new) root)
+              (is (equal (list name) (nlk::stale-loaded-hub-cells root)) "tracked *LOADED-HUB-PINS* detects disk move")
+              ;; Simulate an image that booted before *LOADED-HUB-PINS* existed
+              (remhash name nlk::*loaded-hub-pins*)
+              (is (equal (list name) (nlk::stale-loaded-hub-cells root)) "CELL-CONTENT-KEY detects prior disk drift")
+              ;; Marking loaded brings it back into sync
+              (nlk::note-hub-cell-loaded (nlk:find-cell name) root)
+              (is (null (nlk::stale-loaded-hub-cells root)) "noted loaded clears stale state"))))))))

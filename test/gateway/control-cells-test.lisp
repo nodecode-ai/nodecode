@@ -442,21 +442,43 @@ ASK its terminal: (TEXT CODE STREAM PREVIEW), PREVIEW what it printed first."
                   (is (equal (format nil "~a moved from ~a to ~a; ~a is on" name (short fix) (short next) name) text)))
                 (is (equal next (pin)))
                 (is (eq :loaded (nlk::cell-state (nlk:find-cell name))) "loaded in the organism")
-                ;; one it has loaded moves, and runs the code it loaded until a restart
-                (let ((last (commit "fix-three.txt")))
-                  (is (search (format nil "~a moved from ~a to ~a; ~a is on; it runs ~a until the next restart"
-                                      name (short next) (short last) name (short next))
-                              (first (add-answer port #'never name "--yes"))))
-                  (is (equal last (pin)))
+                ;; one it has loaded converges live when its changes are hot
+                (let ((hot (progn
+                             (alexandria:write-string-into-file
+                              (format nil "(defpackage #:~a (:use #:cl) (:export #:start-cell #:live-val))~%(in-package #:~a)~%(defstruct cell-rec a)~%(defun live-val () :hot-live)~%(defun start-cell (config) (declare (ignore config)) nil)~%"
+                                      name name)
+                              (merge-pathnames "cell.lisp" (uiop:ensure-directory-pathname git))
+                              :if-exists :supersede)
+                             (commit "fix-three.txt"))))
+                  (let ((answer (first (add-answer port #'never name "--yes"))))
+                    (is (search (format nil "~a moved from ~a to ~a; ~a is on"
+                                        name (short next) (short hot) name)
+                                answer))
+                    (is (not (search "until the next restart" answer)) "hot cell update goes live without waiting for restart"))
+                  (is (equal hot (pin)))
                   (is (probe-file (merge-pathnames "fix-three.txt" folder)))
-                  ;; a pin the repository lacks: refused, and the folder stays as it was
-                  (push (make-string 40 :initial-element #\0) pins)
-                  (is (search (format nil "~a stays at ~a: " name (short last))
-                              (refusal-text nle::gateway-http-error (add-answer port #'never name "--yes"))))
-                  (is (equal last (pin)))
-                  (is (probe-file (merge-pathnames "fix-three.txt" folder)))
-                  (let ((home (uiop:pathname-parent-directory-pathname nlk::*cells-directory*)))
-                    (is (null (probe-file (merge-pathnames ".cell-staging/" home))) "nothing is left aside")))))))))))
+                  (is (eq :hot-live (funcall (find-symbol "LIVE-VAL" (string-upcase name)))) "converged function runs live")
+                  ;; a boot-state change (changed defstruct) waits for the next restart
+                  (let ((held (progn
+                                (alexandria:write-string-into-file
+                                 (format nil "(defpackage #:~a (:use #:cl) (:export #:start-cell #:live-val))~%(in-package #:~a)~%(defstruct cell-rec a b)~%(defun live-val () :held-only)~%(defun start-cell (config) (declare (ignore config)) nil)~%"
+                                         name name)
+                                 (merge-pathnames "cell.lisp" (uiop:ensure-directory-pathname git))
+                                 :if-exists :supersede)
+                                (commit "fix-four.txt"))))
+                    (is (search (format nil "~a moved from ~a to ~a; ~a is on; it runs ~a until the next restart"
+                                        name (short hot) (short held) name (short hot))
+                                (first (add-answer port #'never name "--yes"))))
+                    (is (equal held (pin)))
+                    (is (eq :hot-live (funcall (find-symbol "LIVE-VAL" (string-upcase name)))) "boot-state change keeps old code")
+                    ;; a pin the repository lacks: refused, and the folder stays as it was
+                    (push (make-string 40 :initial-element #\0) pins)
+                    (is (search (format nil "~a stays at ~a: " name (short held))
+                                (refusal-text nle::gateway-http-error (add-answer port #'never name "--yes"))))
+                    (is (equal held (pin)))
+                    (is (probe-file (merge-pathnames "fix-four.txt" folder)))
+                    (let ((home (uiop:pathname-parent-directory-pathname nlk::*cells-directory*)))
+                      (is (null (probe-file (merge-pathnames ".cell-staging/" home))) "nothing is left aside"))))))))))))
 
 (deftest control-cells-add-says-a-wait-that-lasts-and-not-one-that-ends-sooner ()
   ;; `nodecode add' says on stderr what it waits on once that has lasted

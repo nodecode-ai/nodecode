@@ -58,26 +58,78 @@ store's DDL is applied at open, not at eval.")
 ;; *EVENTS-SCHEMA* splices the open turns' and the directory's in when it is
 ;; read, so a change to either leaves its text as it was: each is named here.
 
-(defun tree-systems (root &aux (parent (uiop:pathname-parent-directory-pathname (truename root)))
-                               forms unreadable)
-  "=> (values FORMS UNREADABLE): each form of the .asd files under ROOT's
-parent -- the organism's own and each shipped cell's -- read as data, as
-(ASD-DIRECTORY . FORM) in file and text order; and the .asd files that did
-not read."
-  (dolist (path (sort (directory (merge-pathnames "**/*.asd" parent)) #'string< :key #'namestring))
-    (with-handlers ((error () (push (enough-namestring path parent) unreadable)))
-      (let ((*package* (find-package "ASDF-USER")) (*read-eval* nil) (read '()))
-        (with-open-file (in path)
-          (loop for form = (read in nil in) until (eq form in)
-                do (push (cons (uiop:pathname-directory-pathname path) form) read)))
-        (setf forms (revappend read forms)))))
-  (values (nreverse forms) unreadable))
+(defun defsystem-name (form)
+  "The lowercased name of FORM when it is a DEFSYSTEM form, else NIL."
+  (when (and (consp form) (consp (cdr form)) (symbolp (first form))
+             (string= (first form) "DEFSYSTEM") (stringp (second form)))
+    (string-downcase (second form))))
 
-(defun tree-lisp-files (root &aux files systems (ordered '()) (visited '()))
+(defun form-depends-on (form &aux names)
+  "Every system name mentioned in FORM's :DEPENDS-ON clauses, lowercased."
+  (labels ((take (entry)
+             (when-let (name (cond ((typep entry '(or string symbol)) (string entry))
+                                   ((consp entry) (find-if #'stringp entry))))
+               (pushnew (string-downcase name) names :test #'string=)))
+           (walk (tree)
+             (when (consp tree)
+               (loop for (key value) on tree
+                     when (and (eq key :depends-on) (listp value))
+                       do (mapc #'take value))
+               (do ((rest tree (cdr rest))) ((atom rest)) (walk (car rest))))))
+    (walk form)
+    (nreverse names)))
+
+(defun primary-system-forms (forms primary-names)
+  "The subset of FORMS reachable via :DEPENDS-ON from PRIMARY-NAMES: keeps a
+cell's primary systems and any helper subsystems they depend on while leaving
+unloaded test systems like `<cell>/test` out."
+  (let ((by-name (make-hash-table :test 'equal))
+        (seen (make-hash-table :test 'equal))
+        (kept '()))
+    (dolist (entry forms)
+      (when-let (name (defsystem-name (cdr entry)))
+        (setf (gethash name by-name) entry)))
+    (labels ((visit (name)
+               (unless (gethash name seen)
+                 (when-let (entry (gethash name by-name))
+                   (setf (gethash name seen) t)
+                   (push entry kept)
+                   (dolist (dep (form-depends-on (cdr entry)))
+                     (visit dep))))))
+      (mapc #'visit primary-names))
+    (nreverse kept)))
+
+(defun tree-systems (root &key in-root
+                     &aux (base (if in-root
+                                    (truename root)
+                                    (uiop:pathname-parent-directory-pathname (truename root))))
+                     forms unreadable)
+  "=> (values FORMS UNREADABLE): each form of the .asd files under ROOT's
+parent (or directly in ROOT under IN-ROOT, filtered to primary systems and
+their internal dependencies) read as data, as (ASD-DIRECTORY . FORM) in file
+and text order; and the .asd files that did not read."
+  (let ((paths (if in-root
+                   (sort (asd-files base) #'string< :key #'namestring)
+                   (sort (directory (merge-pathnames "**/*.asd" base)) #'string< :key #'namestring))))
+    (dolist (path paths)
+      (with-handlers ((error () (push (enough-namestring path base) unreadable)))
+        (let ((*package* (find-package "ASDF-USER")) (*read-eval* nil) (read '()))
+          (with-open-file (in path)
+            (loop for form = (read in nil in) until (eq form in)
+                  do (push (cons (uiop:pathname-directory-pathname path) form) read)))
+          (setf forms (revappend read forms)))))
+    (let ((ordered (nreverse forms)))
+      (values (if in-root
+                  (primary-system-forms ordered (mapcar (lambda (path) (string-downcase (pathname-name path))) paths))
+                  ordered)
+              unreadable))))
+
+(defun tree-lisp-files (root &key in-root &aux files systems (ordered '()) (visited '()))
   "The .lisp files under ROOT as namestrings relative to it, in load order:
 every one a DEFSYSTEM of TREE-SYSTEMS names, in its component order, each
-system after those it depends on; then the rest, sorted. NIL when ROOT is
-not a directory."
+system after those it depends on; then the rest, sorted (under IN-ROOT, only
+the primary systems' declared components, or top-level .lisp files when none
+are declared). NIL when ROOT is not a directory."
   ;; Sorted alone, engine/exec.lisp would be evaluated before the
   ;; package.lisp export it reads and the image would refuse the release:
   ;; the .asd is the load order, a directory only
@@ -86,10 +138,10 @@ not a directory."
     (setf files (sort (mapcar (lambda (path) (enough-namestring path root))
                               (directory (merge-pathnames "**/*.lisp" root)))
                       #'string<)
-          systems (loop for (directory . form) in (tree-systems root)
-                        when (and (consp form) (consp (cdr form)) (symbolp (first form))
-                                  (string= (first form) "DEFSYSTEM") (stringp (second form)))
-                          collect (list* (string-downcase (second form)) directory (cddr form))))
+          systems (loop for (directory . form) in (tree-systems root :in-root in-root)
+                        for name = (defsystem-name form)
+                        when name
+                          collect (list* name directory (cddr form))))
     (labels ((option (plist key) (loop for (k v) on plist by #'cddr when (eq k key) return v))
              (under (name base &rest keys)
                (uiop:merge-pathnames* (apply #'uiop:parse-unix-namestring name keys) base))
@@ -113,24 +165,21 @@ not a directory."
                              (under (option plist :pathname) (second system) :ensure-directory t)
                              (second system)))))))
       (mapc #'visit (mapcar #'first systems))
-      (append (reverse ordered) (remove-if (lambda (file) (member file ordered :test #'string=)) files)))))
+      (if in-root
+          (or (reverse ordered)
+              (sort (mapcar (lambda (path) (enough-namestring path root))
+                            (directory (merge-pathnames "*.lisp" root)))
+                    #'string<))
+          (append (reverse ordered) (remove-if (lambda (file) (member file ordered :test #'string=)) files))))))
 
-(defun tree-dependencies (root &aux names)
+(defun tree-dependencies (root &key in-root &aux names)
   "=> (values NAMES UNREADABLE): every system TREE-SYSTEMS' forms depend on,
 lowercase strings, and the .asd files that did not read."
-  (labels ((take (entry)
-             (when-let (name (cond ((typep entry '(or string symbol)) (string entry))
-                                   ((consp entry) (find-if #'stringp entry))))
-               (pushnew (string-downcase name) names :test #'string=)))
-           (walk (tree)
-             (when (consp tree)
-               (loop for (key value) on tree
-                     when (and (eq key :depends-on) (listp value))
-                       do (mapc #'take value))
-               (do ((rest tree (cdr rest))) ((atom rest)) (walk (car rest))))))
-    (multiple-value-bind (forms unreadable) (tree-systems root)
-      (mapc (lambda (form) (walk (cdr form))) forms)
-      (values names unreadable))))
+  (multiple-value-bind (forms unreadable) (tree-systems root :in-root in-root)
+    (dolist (form forms)
+      (dolist (name (form-depends-on (cdr form)))
+        (pushnew name names :test #'string=)))
+    (values names unreadable)))
 
 (defun form-lambda-list (body package)
   "The lambda list of the definition BODY read under PACKAGE, or :UNREADABLE."
@@ -188,8 +237,8 @@ when new), cannot go live in this image -- or NIL when it can."
       (dolist (name (split-words group))
         (pushnew (string-upcase name) names :test #'string=)))))
 
-(defun classify-upgrade (old-root new-root &aux held gone floor dependents expanders unloaded
-                                                symbols (changed 0) (added 0) (removed 0))
+(defun classify-upgrade (old-root new-root &key in-root &aux held gone floor dependents expanders unloaded
+                                                             symbols (changed 0) (added 0) (removed 0))
   "Read the tree at NEW-ROOT against the one at OLD-ROOT -- the tree this
 image loaded from -- and say what an upgrade onto NEW-ROOT does to this
 image, evaluating nothing."
@@ -208,8 +257,8 @@ image, evaluating nothing."
   ;;   :files      (:changed N :added N :removed N :unloaded N)
   (let* ((old-root (truename old-root))
          (new-root (truename new-root))
-         (old-files (tree-lisp-files old-root))
-         (new-files (tree-lisp-files new-root))
+         (old-files (tree-lisp-files old-root :in-root in-root))
+         (new-files (tree-lisp-files new-root :in-root in-root))
          (texts (make-hash-table :test 'equal))
          (old-texts (make-hash-table :test 'equal))
          (definitions (make-hash-table :test 'equal))
@@ -329,8 +378,8 @@ image, evaluating nothing."
                               (not (ppcre:scan use text :start (second entry) :end (third entry))))
                     (push (take file entry) dependents))))))))
       ;; the .asd gate: a system this image never loaded is a new binary
-      (multiple-value-bind (new-systems unreadable) (tree-dependencies new-root)
-        (let ((old-systems (tree-dependencies old-root))
+      (multiple-value-bind (new-systems unreadable) (tree-dependencies new-root :in-root in-root)
+        (let ((old-systems (tree-dependencies old-root :in-root in-root))
               ;; read under the load lock, as UNAVAILABLE-SYSTEMS does: a
               ;; load beside redefines the systems this walks (xa-203)
               (loaded (mapcar #'string-downcase
@@ -485,6 +534,59 @@ once every definition is live: a reason it answers puts the image back."
       (setf *source-root* (truename root))
       (forget-shipped-definitions))
     (when version (setf *effective-version* version))
+    (values count files)))
+
+(defun file-text-or-nil (path)
+  "UTF-8 text of PATH when it exists, else NIL."
+  (when (probe-file path)
+    (uiop:read-file-string path :external-format :utf-8)))
+
+(defun classify-cell-upgrade (old-root new-root)
+  "Classify moving one loaded cell folder from OLD-ROOT to NEW-ROOT: primary
+system components only (never test systems), holding vendored bundle changes."
+  (let* ((plan (classify-upgrade old-root new-root :in-root t))
+         (old-bundle (file-text-or-nil (merge-pathnames "vendor/bundle.lisp" (truename old-root))))
+         (new-bundle (file-text-or-nil (merge-pathnames "vendor/bundle.lisp" (truename new-root)))))
+    (unless (equal old-bundle new-bundle)
+      (setf (getf plan :held)
+            (append (getf plan :held)
+                    (list (cons "vendor/bundle.lisp" "a vendored bundle loads at boot")))
+            (getf plan :verdict) :restart))
+    plan))
+
+(defun converge-cell (plan root &aux (count 0) (files 0))
+  "Make this image agree with one cell folder at ROOT along PLAN from
+CLASSIFY-CELL-UPGRADE: all or nothing, never touching *SOURCE-ROOT* or
+*EFFECTIVE-VERSION*. Refuses :RESTART plans via UPGRADE-REFUSAL.
+=> (values COUNT FILES) evaluated."
+  (unless (member (getf plan :verdict) '(:hot :same))
+    (upgrade-fail "~a" (upgrade-plan-line plan)))
+  (let* ((root-truename (truename root))
+         (log (snapshot-definitions (getf plan :symbols)))
+         (locked *floor-locked*)
+         (*source-loaded-names* '()))
+    (when locked (unlock-floor))
+    (with-cleanup ((when locked (lock-floor)))
+      (with-handlers ((error (condition)
+                        (restore-definitions log)
+                        (if (typep condition 'upgrade-refusal)
+                            (error condition)
+                            (upgrade-fail "~a" condition))))
+        (let ((*error-output* (make-broadcast-stream))
+              (*standard-output* (make-broadcast-stream))
+              (*staged-source-root* root-truename))
+          (loop for (file . pairs) in (getf plan :hot)
+                do (bind (((_ live held)
+                           (load-source (merge-pathnames file root-truename) :only pairs)))
+                     (when held
+                       (upgrade-fail "~a: ~a - ~a" file
+                                     (car (first held)) (cdr (first held))))
+                     (when (< (length live) (length pairs))
+                       (upgrade-fail "~a: ~d of ~d definition~:p did not evaluate"
+                                     file (- (length pairs) (length live))
+                                     (length pairs)))
+                     (incf count (length live))
+                     (incf files))))))
     (values count files)))
 
 (defun record-upgrade (session-id &key from to mode line held)
