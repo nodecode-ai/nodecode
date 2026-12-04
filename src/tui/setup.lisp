@@ -554,6 +554,17 @@ of zero is left out, all but the first."
   (apply #'open-picker-dialog model "Setup" '() (lambda (model value) (declare (ignore model value)) nil)
          :empty-label "" options))
 
+(defun setup-link-failure (model)
+  "What MODEL's shell last said went wrong with its link to the gateway, while
+that link is down -- the ladder's `did not answer', a refused dial -- else NIL."
+  ;; The composer status holds it (GW-TRANSPORT-ERROR-MSG), and an attach
+  ;; takes it down (GW-CONNECTION-MSG).
+  (let ((status (active-status model)))
+    (and status (composer-status-error-p status)
+         (typep model 'gateway-chat-model)
+         (not (eq (gateway-model-sync-lifecycle model) :connected))
+         (composer-status-text status))))
+
 (defun setup-import-wait (model run subtitle thunk continuation &key importing)
   "A work panel off the loop; live progress and completion belong to this dialog."
   (let ((first-run (setup-first-run-p run))
@@ -561,15 +572,27 @@ of zero is left out, all but the first."
         (begun (get-internal-real-time))
         (current subtitle) (recent '())
         (dialog nil) (returned nil) (result nil))
-    (labels ((work-summary (mark)
-               (cons (list (make-seg :text mark :tone :dialog-accent)
-                           (make-seg :text (format nil "  ~a" current) :tone :foreground))
-                     (loop for (status . label) in recent
-                           collect (list (make-seg :text (if (equal status "imported") "✓" "!")
-                                                  :tone (if (equal status "imported") :dialog-accent :danger))
-                                         (make-seg :text (format nil "  ~a" label) :tone :muted)))))
-             (paint (mark)
-               (setf (picker-dialog-summary-rows dialog) (work-summary mark)
+    (labels ((work-summary (model mark)
+               (append
+                (cons (list (make-seg :text mark :tone :dialog-accent)
+                            (make-seg :text (format nil "  ~a" current) :tone :foreground))
+                      (loop for (status . label) in recent
+                            collect (list (make-seg :text (if (equal status "imported") "✓" "!")
+                                                   :tone (if (equal status "imported") :dialog-accent :danger))
+                                          (make-seg :text (format nil "  ~a" label) :tone :muted))))
+                ;; A first launch waits here for its gateway's first replay,
+                ;; and this sheet stands where the composer was, with no key
+                ;; row: a gateway that holds the store and answers nothing
+                ;; read `Looking for other coding agents...' for good, its
+                ;; notice behind the sheet (2026-12-04). The sheet says it,
+                ;; whole, until the link attaches.
+                (when-let (failure (setup-link-failure model))
+                  (loop for line in (wrapped-lines failure (max 12 (- (setup-panel-width model) 3)))
+                        for first = t then nil
+                        collect (list (make-seg :text (if first "!" " ") :tone :danger)
+                                      (make-seg :text (format nil "  ~a" line) :tone :danger))))))
+             (paint (model mark)
+               (setf (picker-dialog-summary-rows dialog) (work-summary model mark)
                      (picker-dialog-header-rows dialog) (+ 2 (length (picker-dialog-summary-rows dialog)))))
              (progress-on-loop (model event)
                (if (not (eq dialog (chat-model-dialog model)))
@@ -583,7 +606,7 @@ of zero is left out, all but the first."
                                                  0 (min 4 (1+ (length recent)))))
                             (when (equal current (format nil "Importing ~a" label))
                               (setf current subtitle))))
-                     (paint (status-mark (elapsed-ms begun (get-internal-real-time)) :search))
+                     (paint model (status-mark (elapsed-ms begun (get-internal-real-time)) :search))
                      nil)))
              (report (event)
                ;; Workers only post immutable response values. Model reads,
@@ -604,7 +627,7 @@ of zero is left out, all but the first."
       (open-setup-panel model
        :context (if first-run "Preparing Nodecode" (setup-context run :import "Import"))
        :subtitle subtitle
-       :summary-rows (when (or first-run importing) (work-summary (status-mark 0 :search)))
+       :summary-rows (when (or first-run importing) (work-summary model (status-mark 0 :search)))
        :header-rows (when (or first-run importing) 3)
        :footer-hints (if (or first-run importing) :none '(("esc" . "cancel")))
        :kind :setup-import
@@ -613,11 +636,12 @@ of zero is left out, all but the first."
                   (lambda (model dialog)
                     (or (finish model)
                         (let* ((elapsed (elapsed-ms begun (get-internal-real-time)))
-                               (mark (status-mark elapsed :search)))
-                          (unless (equal shown mark)
-                            (setf shown mark)
+                               (mark (status-mark elapsed :search))
+                               (now (list mark (setup-link-failure model))))
+                          (unless (equal shown now)
+                            (setf shown now)
                             (if (or first-run importing)
-                                (paint mark)
+                                (paint model mark)
                                 (setf (picker-dialog-title dialog) (format nil "Setup  ~a" mark)))
                             t))))))
       (setf dialog (chat-model-dialog model))
