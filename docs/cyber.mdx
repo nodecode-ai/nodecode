@@ -51,10 +51,14 @@ All three answered on 2026-11-10 against this endpoint. Beside them the key answ
 export ANTHROPIC_BASE_URL=https://api.nodecode.ai
 export ANTHROPIC_AUTH_TOKEN=sk-nc-...
 export ANTHROPIC_MODEL=nodecode-cyber-v1
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS=1048576
+export CLAUDE_CODE_AUTO_MODE_SERVER=0
 claude
 ```
 
 No `/v1` on this base URL: the client adds it. [API keys](https://nodecode.ai/account/keys) shows the same lines.
+
+The last two lines keep Claude Code 2.1.323 from stopping to warn. It does not know `nodecode-cyber-v1`, so without the first it opens with "Model isn't recognized · context assumed to be 1m tokens". Auto mode's server-side checks run only on Anthropic's own API, so without the second the first tool call waits on a notice about [classifier billing](https://code.claude.com/docs/en/auto-mode-classifier-billing) until you press Enter. Auto mode works the same either way: Claude Code makes its own checks.
 
 ### Codex CLI
 
