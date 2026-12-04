@@ -2585,39 +2585,280 @@ sendto, pread, pwrite, waitid, poll, __semwait_signal (nanosleep's), kevent,
 kevent64, kevent_qos, pselect and the _nocancel twin of each; then __ulock_wait
 and __ulock_wait2, the futex.")
 
+;;; The classification compares the interrupted pc -- or, for a ulock wait, the
+;;; return address -- with where the runtime's own wait lives: libc's SYSCALL
+;;; on x86-64 Linux, the runtime's FUTEX_WAIT on arm64 Darwin. Resolving that
+;;; by name inside the handler would call DLADDR, which takes the loader's
+;;; lock, and cons the name, on top of a thread that may hold malloc's lock.
+;;; So it is resolved once, here, before any handler runs; a saved image
+;;; resolves it again at its start, because ASLR moves it at every exec.
+
 #+(or (and linux x86-64) (and darwin arm64))
-(defun %pc-function-name (pc)
-  "The name of the exported C function PC is in, or NIL."
-  (sb-alien:with-alien ((info (sb-alien:array sb-sys:system-area-pointer 4)))
-    (unless (zerop (sb-alien:alien-funcall
-                    (sb-alien:extern-alien "dladdr" (function sb-alien:int sb-sys:system-area-pointer
-                                                             (* (sb-alien:array sb-sys:system-area-pointer 4))))
-                    pc (sb-alien:addr info)))
-      (let ((name (sb-alien:deref info 2)))
-        (unless (zerop (sb-sys:sap-int name))
-          (sb-alien::c-string-to-string name :latin-1 'character))))))
+(defvar *futex-wait-code* nil
+  "Where the runtime's own park is, resolved outside every interruption:
+on x86-64 Linux the address of the SYSCALL instruction in libc's SYSCALL;
+on arm64 Darwin the half-open range (START . END) of the runtime's FUTEX_WAIT.
+NIL until resolved, and in a saved image until its start resolves it again.")
+
+#+(and linux x86-64)
+(defun %dlsym-default (name)
+  "NAME's address in the global scope, or NIL."
+  ;; RTLD_DEFAULT is NULL on Linux.
+  (let ((symbol (sb-alien:alien-funcall
+                 (sb-alien:extern-alien "dlsym"
+                                        (function sb-sys:system-area-pointer
+                                                  sb-sys:system-area-pointer
+                                                  sb-alien:c-string))
+                 (sb-sys:int-sap 0) name)))
+    (unless (zerop (sb-sys:sap-int symbol)) symbol)))
+
+#+(and darwin arm64)
+(defun %dlsym-default (name)
+  "NAME's address in the global scope, or NIL."
+  ;; Darwin's RTLD_DEFAULT is (void *)-2, not NULL.
+  (let ((symbol (sb-alien:alien-funcall
+                 (sb-alien:extern-alien "dlsym"
+                                        (function sb-sys:system-area-pointer
+                                                  sb-sys:system-area-pointer
+                                                  sb-alien:c-string))
+                 (sb-sys:int-sap (ldb (byte 64 0) -2)) name)))
+    (unless (zerop (sb-sys:sap-int symbol)) symbol)))
+
+#+(and linux x86-64)
+(defun resolve-futex-wait-code ()
+  "Resolve *FUTEX-WAIT-CODE*: the SYSCALL instruction in libc's SYSCALL.
+A failure leaves it NIL, which classifies a futex park as unsafe rather than
+refusing a boot."
+  (setf *futex-wait-code*
+        (ignore-errors
+         (let ((start (%dlsym-default "syscall")))
+           (when start
+             ;; SYSCALL is a handful of moves and one `syscall' (0F 05); the
+             ;; first one in its first 64 bytes is the instruction a thread
+             ;; parked in it has pc on.
+             (loop for offset from 0 below 64
+                   when (and (= #x0f (sb-sys:sap-ref-8 start offset))
+                             (= #x05 (sb-sys:sap-ref-8 start (1+ offset))))
+                     do (return (+ (sb-sys:sap-int start) offset))))))))
+
+#+(and darwin arm64)
+(defun %uleb128 (sap offset limit)
+  "The ULEB128 at SAP+OFFSET, read no further than LIMIT.
+=> (values VALUE NEXT-OFFSET), or NIL when the bytes run out."
+  (let ((value 0) (shift 0) (position offset))
+    (loop
+      (when (>= position limit) (return nil))
+      (let ((byte (sb-sys:sap-ref-8 sap position)))
+        (incf position)
+        (setf value (logior value (ash (logand byte #x7f) shift)))
+        (when (zerop (logand byte #x80))
+          (return (values value position)))
+        (incf shift 7)
+        (when (> shift 63) (return nil))))))
+
+#+(and darwin arm64)
+(defconstant +macho-64-magic+ #xfeedfacf
+  "The magic every 64-bit Mach-O image begins with.")
+
+#+(and darwin arm64)
+(defconstant +lc-segment-64+ #x19
+  "LC_SEGMENT_64: a segment's name, vmaddr and file range.")
+
+#+(and darwin arm64)
+(defconstant +lc-function-starts+ #x26
+  "LC_FUNCTION_STARTS: the __LINKEDIT offset and size of the function starts.")
+
+#+(and darwin arm64)
+(defun %macho-segment-name (header offset)
+  "The segment name at HEADER+OFFSET, a 16-byte field that ends at its first
+zero byte, read no further than those 16 bytes."
+  (let ((name (make-string 16))
+        (length 0))
+    (loop for i from 0 below 16
+          for byte = (sb-sys:sap-ref-8 header (+ offset i))
+          until (zerop byte)
+          do (setf (char name i) (code-char byte)
+                   length (1+ i)))
+    (subseq name 0 length)))
+
+#+(and darwin arm64)
+(defun %macho-function-starts (header &optional limit)
+  "The offsets from HEADER at which its image's functions start, read from
+LC_FUNCTION_STARTS, or NIL when the header carries none or does not hold
+together. LIMIT, the bytes of HEADER that may be read, is the header and the
+commands its sizeofcmds names by default."
+  ;; The data is a run of ULEB128 deltas, each the distance from the last
+  ;; start, beginning at zero. It lies in __LINKEDIT, whose file offset maps
+  ;; to the image by its own segment, not by the header's: __DATA's zero-fill
+  ;; puts the two out of step. Every command and every field read is held
+  ;; inside the header's own sizeofcmds, so a truncated or malformed header
+  ;; answers NIL instead of reading past what it declared.
+  (when (and (or (null limit) (<= 32 limit))
+             (= +macho-64-magic+ (sb-sys:sap-ref-32 header 0)))
+    (let ((ncmds (sb-sys:sap-ref-32 header 16))
+          (limit (or limit (+ 32 (sb-sys:sap-ref-32 header 20))))
+          (text-vmaddr nil)
+          (linkedit nil)
+          (data nil)
+          (offset 32))
+      (dotimes (i ncmds)
+        (when (> (+ offset 8) limit) (return))
+        (let ((cmd (sb-sys:sap-ref-32 header offset))
+              (size (sb-sys:sap-ref-32 header (+ offset 4))))
+          (when (or (< size 8) (> (+ offset size) limit)) (return))
+          (cond
+            ((= cmd +lc-segment-64+)
+             ;; segname, vmaddr, fileoff and filesize end at offset 56; a
+             ;; command smaller than 72 holds no whole segment.
+             (when (>= size 72)
+               (let ((name (%macho-segment-name header (+ offset 8)))
+                     (vmaddr (sb-sys:sap-ref-64 header (+ offset 24)))
+                     (fileoff (sb-sys:sap-ref-64 header (+ offset 40)))
+                     (filesize (sb-sys:sap-ref-64 header (+ offset 48))))
+                 (cond ((string= name "__TEXT") (setf text-vmaddr vmaddr))
+                       ((string= name "__LINKEDIT")
+                        (setf linkedit (list vmaddr fileoff filesize)))))))
+            ((= cmd +lc-function-starts+)
+             ;; dataoff and datasize end at offset 16.
+             (when (>= size 16)
+               (setf data (cons (sb-sys:sap-ref-32 header (+ offset 8))
+                                (sb-sys:sap-ref-32 header (+ offset 12)))))))
+          (incf offset size)))
+      (when (and text-vmaddr linkedit data)
+        (let* ((dataoff (car data))
+               (datasize (cdr data))
+               (linkedit-vmaddr (first linkedit))
+               (linkedit-fileoff (second linkedit))
+               (linkedit-filesize (third linkedit)))
+          (when (and (>= linkedit-vmaddr text-vmaddr)
+                     (<= linkedit-fileoff dataoff)
+                     (<= (+ dataoff datasize) (+ linkedit-fileoff linkedit-filesize)))
+            (let* ((base (sb-sys:sap+ header
+                                      (+ (- linkedit-vmaddr text-vmaddr)
+                                         (- dataoff linkedit-fileoff))))
+                   (address 0)
+                   (starts '()))
+              (loop with position = 0
+                    do (multiple-value-bind (delta next) (%uleb128 base position datasize)
+                         (unless (and delta (plusp delta)) (return))
+                         (setf position next)
+                         (incf address delta)
+                         (push address starts)))
+              (nreverse starts))))))))
+
+#+(and darwin arm64)
+(defun resolve-futex-wait-code ()
+  "Resolve *FUTEX-WAIT-CODE*: the half-open range of the runtime's FUTEX_WAIT.
+A failure leaves it NIL, which classifies a futex park as unsafe rather than
+refusing a boot."
+  (setf *futex-wait-code*
+        (ignore-errors
+         (let ((symbol (%dlsym-default "futex_wait"))
+               (header (sb-alien:alien-funcall
+                        (sb-alien:extern-alien "_dyld_get_image_header"
+                                               (function sb-sys:system-area-pointer
+                                                         sb-alien:unsigned-int))
+                        0)))
+           (when (and symbol header)
+             (let* ((start (sb-sys:sap-int symbol))
+                    (offset (- start (sb-sys:sap-int header)))
+                    (starts (%macho-function-starts header)))
+               (loop for (begin end) on starts
+                     when (and end (= begin offset))
+                       do (return (cons start (+ (sb-sys:sap-int header) end))))))))))
+
+#+(or (and linux x86-64) (and darwin arm64))
+(defun forget-futex-wait-code ()
+  "Forget where the runtime's own park is: ASLR moves it at the next exec."
+  (setf *futex-wait-code* nil))
+
+#+(or (and linux x86-64) (and darwin arm64))
+(pushnew 'forget-futex-wait-code sb-ext:*save-hooks*)
+
+#+(or (and linux x86-64) (and darwin arm64))
+(pushnew 'resolve-futex-wait-code sb-ext:*init-hooks*)
+
+;; The test image and the builder are not restored from a core, so they
+;; resolve here; a saved image resolves at its start instead.
+#+(or (and linux x86-64) (and darwin arm64))
+(resolve-futex-wait-code)
+
+#+(or (and linux x86-64) (and darwin arm64))
+(progn
+  ;; The runtime's own accessors return a SAP or an alien pointer, each a heap
+  ;; object; building one inside a handler would cons on top of whatever lock
+  ;; the interrupted thread holds. These return the address itself as an
+  ;; integer, and the reads below wrap it in a dynamic-extent SAP that stays
+  ;; on the stack.
+  (sb-alien:define-alien-routine ("os_context_pc" %context-pc-word) sb-alien:unsigned
+    (context sb-sys:system-area-pointer))
+  (sb-alien:define-alien-routine ("os_context_register_addr" %context-register-address)
+      sb-alien:unsigned
+    (context sb-sys:system-area-pointer)
+    (index sb-alien:int))
+  (sb-alien:define-alien-routine ("os_context_flags_addr" %context-flags-address)
+      sb-alien:unsigned
+    (context sb-sys:system-area-pointer)))
+
+#+(or (and linux x86-64) (and darwin arm64))
+(defun %context-register-word (context index)
+  "The low 32 bits of register INDEX, read as a fixnum.
+A register read whole may hold a word wider than a fixnum -- the -EINTR a
+broken wait leaves in the result register is one -- and boxing it would cons
+on top of whatever lock the interrupted thread holds. Every value this
+classification reads (a system call number, its result, errno) fits 32 bits."
+  (let ((sap (sb-sys:int-sap (%context-register-address context index))))
+    (declare (dynamic-extent sap))
+    (sb-sys:sap-ref-32 sap 0)))
+
+#+(or (and linux x86-64) (and darwin arm64))
+(defun %context-register-long (context index)
+  "The whole register INDEX, read without consing."
+  (let ((sap (sb-sys:int-sap (%context-register-address context index))))
+    (declare (dynamic-extent sap))
+    (sb-sys:sap-ref-64 sap 0)))
+
+#+(and darwin arm64)
+(defun %context-flags (context)
+  "The flags register, read without consing."
+  (let ((sap (sb-sys:int-sap (%context-flags-address context))))
+    (declare (dynamic-extent sap))
+    (sb-sys:sap-ref-32 sap 0)))
+
+#+(or (and linux x86-64) (and darwin arm64))
+(defun %pc-in-code-p (address)
+  "Whether ADDRESS lies in a Lisp code object, asked of the runtime by
+address: CODE-HEADER-FROM-PC would build a SAP and cons. The lookup runs as
+that function ran it, code pages pinned and the collector held off."
+  (sb-sys:with-code-pages-pinned (:dynamic)
+    (sb-sys:without-gcing
+      (plusp (sb-alien:alien-funcall
+              (sb-alien:extern-alien "lisp_component_ptr_from_pc"
+                                     (function sb-alien:unsigned sb-alien:unsigned))
+              address)))))
 
 (defun interruption-may-unwind-p (&aux (context sb-kernel:*current-internal-error-context*))
   "Inside an interruption, true when unwinding out of it strands no C
 library's lock: its thread was running Lisp code, or was parked in a system
 call that waits (+WAITING-SYSCALLS+)."
-  ;; Nothing here may call malloc: this can run on top of a malloc that holds
-  ;; its arena's lock, and the lock is not recursive. dladdr does not.
+  ;; Nothing here may take a lock or cons: this can run on top of a malloc
+  ;; that holds its arena's lock, and the lock is not recursive. What it
+  ;; compares with was resolved before any handler ran (*FUTEX-WAIT-CODE*).
   #+(and linux x86-64)
   (or (null context)                    ; run outside a signal: Lisp
-      (let* ((context (sb-alien:sap-alien context (* sb-sys:os-context-t)))
-             (pc (sb-vm:context-pc context))
-             (address (sb-sys:sap-int pc))
-             (result (sb-vm:context-register context sb-vm::rax-offset)))
+      (let* ((address (%context-pc-word context))
+             (result (%context-register-word context sb-vm::rax-offset)))
         (flet ((syscall-at (offset)
                  ;; the two bytes of `syscall' (0F 05), read only inside pc's page
-                 (let ((byte (+ (logand address #xfff) offset)))
-                   (and (<= 0 byte) (<= (+ byte 2) #x1000)
-                        (= #x0f (sb-sys:sap-ref-8 pc offset))
-                        (= #x05 (sb-sys:sap-ref-8 pc (1+ offset)))))))
-          (or (and (sb-di::code-header-from-pc pc) t)
+                 (let ((sap (sb-sys:int-sap address)))
+                   (declare (dynamic-extent sap))
+                   (let ((byte (+ (logand address #xfff) offset)))
+                     (and (<= 0 byte) (<= (+ byte 2) #x1000)
+                          (= #x0f (sb-sys:sap-ref-8 sap offset))
+                          (= #x05 (sb-sys:sap-ref-8 sap (1+ offset))))))))
+          (or (%pc-in-code-p address)
               ;; A wait the signal broke: the call returned -EINTR, pc past it.
-              (and (= result (- (ash 1 64) 4)) (syscall-at -2))
+              (and (= result #xfffffffc) (syscall-at -2))
               ;; A wait the kernel will restart: pc back on the call, and the
               ;; result register holding its number again. A futex only from
               ;; libc's syscall(), which is how the runtime sleeps; glibc's own
@@ -2625,39 +2866,42 @@ call that waits (+WAITING-SYSCALLS+)."
               (and (member result +waiting-syscalls+)
                    (syscall-at 0)
                    (or (/= result 202)
-                       (equal (%pc-function-name pc) "syscall")))))))
+                       (eql address *futex-wait-code*)))))))
   ;; arm64 Darwin: `svc #0x80' (D4001001) traps with the call's number in x16.
   ;; A wait the signal broke returns past it with EINTR, the carry flag set and
   ;; errno in x0 -- the ulock waits answer -EINTR in x0 instead; a wait the
-  ;; kernel will restart has pc back on the svc. A ulock wait only from the
-  ;; runtime's futex_wait, which is how it sleeps, named by lr since the stub is
-  ;; a leaf: os_unfair_lock waits there too, malloc's among them, inside
-  ;; whatever lock its caller holds.
+  ;; kernel will restart has pc back on the svc. A ulock wait is safe only from
+  ;; the runtime's futex_wait, which is how it sleeps: os_unfair_lock waits
+  ;; there too, malloc's among them, inside whatever lock its caller holds.
+  ;; The stub is a leaf, so lr names its caller, and it is compared with the
+  ;; range resolved before any handler ran.
   #+(and darwin arm64)
   (or (null context)                    ; run outside a signal: Lisp
-      (let* ((context (sb-alien:sap-alien context (* sb-sys:os-context-t)))
-             (pc (sb-vm:context-pc context))
-             (address (sb-sys:sap-int pc))
-             (call (sb-vm:context-register context 16))
-             (result (sb-vm:context-register context 0))
+      (let* ((address (%context-pc-word context))
+             (call (%context-register-word context 16))
+             (result (%context-register-word context 0))
+             (lr (%context-register-long context sb-vm::lr-offset))
              (ulock (member call '(515 544))))
         (flet ((svc-at (offset)
                  ;; the four bytes of `svc #0x80', read only inside pc's page
-                 (let ((byte (+ (logand address #xfff) offset)))
-                   (and (<= 0 byte) (<= (+ byte 4) #x1000)
-                        (= #xd4001001 (sb-sys:sap-ref-32 pc offset))))))
-          (or (and (sb-di::code-header-from-pc pc) t)
+                 (let ((sap (sb-sys:int-sap address)))
+                   (declare (dynamic-extent sap))
+                   (let ((byte (+ (logand address #xfff) offset)))
+                     (and (<= 0 byte) (<= (+ byte 4) #x1000)
+                          (= #xd4001001 (sb-sys:sap-ref-32 sap offset)))))))
+          (or (%pc-in-code-p address)
               (and (member call +waiting-syscalls+)
                    (or (and (svc-at -4)
                             (if ulock
-                                (= result (- (ash 1 64) 4))
+                                (= result #xfffffffc)
                                 (and (= result 4)
-                                     (nth-value 1 (sb-vm::context-overflow-carry-flags context)))))
+                                     (logbitp 29 (%context-flags context)))))
                        (svc-at 0))
                    (or (not ulock)
-                       (equal (%pc-function-name
-                               (sb-sys:int-sap (sb-vm:context-register context sb-vm::lr-offset)))
-                              "futex_wait")))))))
+                       (let ((range *futex-wait-code*))
+                         (and range
+                              (<= (car range) lr)
+                              (< lr (cdr range))))))))))
   #-(or (and linux x86-64) (and darwin arm64))
   (progn context t))
 
@@ -2711,6 +2955,14 @@ THREAD stayed inside C code for WITHIN seconds and FUNCTION did not run."
   ;; (WITHOUT-INTERRUPTS, a guarded SQLite call): at least a twentieth of a
   ;; second, so WITHIN 0 makes one delivery and a probe that may skip a pass
   ;; asks that.
+  ;;
+  ;; A saved image resolves the runtime's wait at its start; a caller here in
+  ;; a fresh image, or in one whose start could not, resolves it now, where
+  ;; no handler runs.
+  #+(or (and linux x86-64) (and darwin arm64))
+  (when (and (null *futex-wait-code*)
+             (null sb-kernel:*current-internal-error-context*))
+    (resolve-futex-wait-code))
   (let ((native (if (typep thread 'sb-thread:thread) thread (bt2:thread-native-thread thread)))
         (deadline (+ (get-internal-real-time) (* within internal-time-units-per-second))))
     (loop
@@ -2743,7 +2995,12 @@ strands nothing (INTERRUPT-THREAD-SAFELY, whose answer this is)."
 
 ;;; Libraries end their own threads through BT2:DESTROY-THREAD -- the
 ;;; websocket client its reader on every close, clack its acceptor -- so the
-;;; entry itself goes through TERMINATE-THREAD-SAFELY. Idempotent: a reload
+;;; entry itself goes through TERMINATE-THREAD-SAFELY. A caller that assumed
+;;; the thread was dead may find it alive when the delivery could not land;
+;;; each caller that does is safe anyway: the websocket client closes the
+;;; socket first, so its reader ends on its own, clack's stop goes on to the
+;;; gateway's quiesce, which refuses a save beside a thread it cannot stop,
+;;; and %THREADS-RELEASED-P joins and asks again. Idempotent: a reload
 ;;; replaces the advice rather than stacking it.
 (when (sb-int:encapsulated-p 'bt2:destroy-thread 'safe-point)
   (sb-int:unencapsulate 'bt2:destroy-thread 'safe-point))

@@ -1,0 +1,462 @@
+Thread creation, joining and the collector's semaphores: keep stop-for-GC
+out of pthread_create and pthread_join, and park the handler on a Mach
+semaphore.
+
+Both samples are one deadlock. In the production one (macOS 27.2.1 arm64)
+the collecting thread sits in gc_stop_the_world -> pthread_kill ->
+_os_unfair_lock_lock_slow -> __ulock_wait2 while fourteen Lisp threads are
+parked in sig_stop_for_gc_handler -> thread_wait_until_not ->
+_dispatch_semaphore_wait_slow. The local reproduction shows the rest: the
+main thread and a thread that creates pthreads are in _pthread_create + 928
+-> _os_unfair_lock_lock_slow, three threads are in _pthread_terminate + 240
+-> _os_unfair_lock_lock_slow, and the collecting thread is in pthread_kill
++ 160 -> _os_unfair_lock_lock_slow.
+
+pthread_create, pthread_kill and pthread_exit all take the thread library's
+process-wide lock, and so do pthread_setname_np and pthread_join. A
+SIG_STOP_FOR_GC delivered while a thread holds that lock parks the thread in
+sig_stop_for_gc_handler, still holding it; every other thread that
+afterwards enters one of those calls waits on the lock, the collecting
+thread among them, so it never reaches gc_start_the_world and the parked
+threads never resume. The runtime already blocks the blockable signals
+around pthread_kill (sb_thread_kill) and at the start of unregister_thread,
+which covers pthread_exit and _pthread_terminate. create_lisp_thread called
+pthread_create with them enabled; it now blocks them and restores the mask
+as soon as the call returns, as sb_thread_kill does. sb_set_os_thread_name
+does the same around pthread_setname_np -- every named thread calls it from
+its trampoline with stop-for-GC already enabled.
+
+pthread_join needs more than blocking the signals around the call. A thread
+that is exiting first pushes itself onto *joinable-threads* from
+handle-thread-exit, in Lisp, which signals its exit semaphore, and only
+later reaches unregister_thread in new_thread_trampoline. A thread that
+pops it from that list and joins it can therefore enter pthread_join while
+the exiting thread is still in Lisp and still stoppable for GC: the
+collector stops it and waits for it, the exiting thread waits for the
+collector, and the joiner waits in pthread_join with SIG_STOP_FOR_GC
+blocked -- a three-way deadlock that reproduced under the churn test. The
+runtime now records when a thread has finished unregistering:
+new_thread_trampoline sets extra_thread_data.unregistered after
+unregister_thread returns, with the thread already DEAD, unlinked from
+all_threads and unstoppable for the rest of its exit path. sb_thread_join
+takes the struct pointer along with the pthread_t and waits, with the
+signals deliverable, until that flag is set, so it can answer a collection
+meanwhile; every hundredth slow pass it also asks the OS with
+sb_thread_kill(thread, 0) whether the thread still exists, and an ESRCH --
+the thread gone without the flag -- goes on to the join rather than spin
+forever. Only then does it block the blockable signals and call
+pthread_join, which is now guaranteed to finish. create_lisp_thread clears
+the flag because the struct is reused, and primitive-join passes the
+struct's address on Darwin.
+
+The child inherits the blocked mask. It restores the creator's saved mask
+at the top of new_thread_trampoline, before init_new_thread links it into
+all_threads: a linked thread whose SIG_STOP_FOR_GC is blocked would take
+the collector's signal only as a pending one, never change state, and leave
+gc_stop_the_world waiting for it forever. The mask restored is the one the
+child would have inherited without the blocking, so nothing else about a
+new thread's signal state changes.
+
+The park itself was unsafe too. thread_wait_until_not waits on state_sem, a
+GCD dispatch semaphore, and dispatch_semaphore_wait is not
+async-signal-safe: it takes libdispatch's own locks, which a thread that
+has already been stopped can hold. darwin-os.h now always uses Mach
+semaphores for the runtime's os_sem_t, the path builds defining
+LISP_FEATURE_USE_DARWIN_POSIX_SEMAPHORES already used; semaphore_wait is a
+trap into the kernel and safe in a signal handler. darwin-os.c keeps the
+KERN_ABORTED restart, treats KERN_TERMINATED from semaphore_wait, and the
+KERN_INVALID_NAME a second wait on the destroyed name answers, as the
+benign wake they are when unregister_thread destroys the semaphores under a
+waiter, and tests os_sem_destroy's kern_return_t against KERN_SUCCESS
+instead of -1, which it can never return; a semaphore already gone
+(KERN_INVALID_NAME or KERN_TERMINATED) is not an error there either. Every
+kern_return_t failure reports mach_error_string(ret), not strerror(errno),
+which names an unrelated C error. The dispatch header had also been
+declaring free for arm64-darwin-os.c, which includes stdlib.h itself now.
+
+--- a/src/runtime/thread.h
++++ b/src/runtime/thread.h
+@@ -101,6 +101,20 @@
+     // and allocation switches back and forth between arena and heap.
+     page_index_t mixed_page_hint;
+     page_index_t cons_page_hint;
++#ifdef LISP_FEATURE_DARWIN
++    // The mask the creator held before CREATE-LISP-THREAD blocked the
++    // blockable signals around pthread_create. The child inherits the blocked
++    // mask and restores this one at the top of new_thread_trampoline, before
++    // it can run Lisp or be stopped for GC.
++    sigset_t start_mask;
++    bool start_mask_valid;
++    // Set by new_thread_trampoline once unregister_thread has returned:
++    // this thread is DEAD, unlinked from all_threads, has the blockable
++    // signals blocked for the rest of its exit path, and will not be
++    // stopped for GC again. sb_thread_join waits for this before it enters
++    // pthread_join. The struct is reused, so create_lisp_thread clears it.
++    int unregistered;
++#endif
+ };
+ #define thread_extra_data(thread) \
+   ((struct extra_thread_data*)((char*)(thread) + dynamic_values_bytes))
+--- a/src/runtime/thread.c
++++ b/src/runtime/thread.c
+@@ -21,6 +21,7 @@
+ #endif
+ #include <stddef.h>
+ #include <errno.h>
++#include <time.h>
+ #include <sys/types.h>
+ #ifndef LISP_FEATURE_WIN32
+ #include <sys/wait.h>
+@@ -416,6 +417,15 @@
+ unregister_thread(struct thread *th,
+                   init_thread_data __attribute__((unused)) *scribble)
+ {
++    /* Blocking here also protects the rest of the exit path: from this point
++     * on this thread cannot be stopped for GC, so it may hold the thread
++     * library's locks through pthread_exit and _pthread_terminate without a
++     * collector waiting on it. A stop-for-GC that arrives later stays
++     * pending; the thread is DEAD and unlinked below, so no collector will
++     * wait for it, and the pending signal disappears with the thread. The
++     * _pthread_terminate stalls seen in the field were threads waiting on a
++     * lock held by another thread that had been stopped inside
++     * pthread_create, not by a thread stopped in its exit path. */
+     block_blockable_signals(0);
+ #ifdef LISP_FEATURE_PERMGEN
+     lispobj my_remset = th->remset;
+@@ -509,6 +519,20 @@
+     struct thread* th = arg;
+     ASSOCIATE_OS_THREAD(th);
+ 
++#ifdef LISP_FEATURE_DARWIN
++    /* create_lisp_thread blocked the blockable signals around
++     * pthread_create and this thread inherited that mask. Put back the
++     * creator's mask before init_new_thread links this thread into
++     * all_threads: a linked thread whose SIG_STOP_FOR_GC is blocked would
++     * accept the collector's signal only as a pending one, never change
++     * state, and leave gc_stop_the_world waiting for it forever. */
++    struct extra_thread_data *data = thread_extra_data(th);
++    if (data->start_mask_valid) {
++        thread_sigmask(SIG_SETMASK, &data->start_mask, NULL);
++        data->start_mask_valid = 0;
++    }
++#endif
++
+ #ifdef LISP_FEATURE_SB_SAFEPOINT
+     init_thread_data scribble;
+     // This "scribble" thing is really quite pointless because the original sigset_t
+@@ -568,6 +592,15 @@
+     funcall1(startfun, (lispobj)lispthread); // both pinned
+     // Close the GC region and unlink from all_threads
+     unregister_thread(th, SCRIBBLE);
++#ifdef LISP_FEATURE_DARWIN
++    /* unregister_thread left this thread DEAD, unlinked from all_threads,
++     * with the blockable signals blocked for the rest of the exit path, so
++     * no gc_stop_the_world will wait for it and it can no longer park in
++     * _pthread_exit or _pthread_terminate. Tell a joiner it may now enter
++     * pthread_join: the struct stays valid until that join returns, which
++     * is the only thing that frees it. */
++    __atomic_store_n(&thread_extra_data(th)->unregistered, 1, __ATOMIC_RELEASE);
++#endif
+ 
+     return 0;
+ }
+@@ -600,7 +633,19 @@
+     pthread_set_name_np(pthread_self(), name);
+ #endif
+ #if defined LISP_FEATURE_DARWIN && defined LISP_FEATURE_OS_PROVIDES_PTHREAD_SETNAME_NP
+-    if (vector_len(v) < 64) pthread_setname_np(name);
++    /* pthread_setname_np takes the thread library's process-wide lock, the
++     * same one pthread_create and pthread_kill take, and this runs in the
++     * new thread with stop-for-GC already enabled: a collection could park
++     * it here holding the lock, and every later pthread_create, pthread_kill
++     * or pthread_exit in the process would wait on it. Block the blockable
++     * signals for the call, as create_lisp_thread does around
++     * pthread_create. */
++    if (vector_len(v) < 64) {
++        sigset_t old;
++        block_blockable_signals(&old);
++        pthread_setname_np(name);
++        thread_sigmask(SIG_SETMASK, &old, NULL);
++    }
+ #endif
+ }
+ 
+@@ -857,8 +902,36 @@
+      * number of slots needed to hold the type. But we'd have other problems too: pthread_join
+      * and pthread_kill are called from Lisp, but we can't pass structs by value. Anyway, the
+      * cast to (pthread_t*) proves that monkey business was and is going on */
++#ifdef LISP_FEATURE_DARWIN
++    /* pthread_create takes the thread library's process-wide locks. A
++     * SIG_STOP_FOR_GC delivered while this thread holds one of them parks it
++     * in sig_stop_for_gc_handler, and every other thread that afterwards
++     * enters pthread_create, pthread_kill or pthread_exit blocks on that
++     * lock, including the collecting thread, which cannot make progress
++     * until this one acknowledges the stop: that is the deadlock seen in
++     * the field. Block the blockable signals around the call, as
++     * sb_thread_kill does around pthread_kill, and restore the mask as soon
++     * as it returns. A stop that arrives meanwhile stays pending and is
++     * delivered by the thread_sigmask below.
++     *
++     * The child inherits the blocked mask, so it would be invisible to
++     * stop-for-GC once linked. It restores this saved mask at the top of
++     * new_thread_trampoline, ending up with exactly the mask it would have
++     * inherited without the blocking here. */
++    struct extra_thread_data *data = thread_extra_data(arg);
++    sigset_t old;
++    block_blockable_signals(&old);
++    data->start_mask = old;
++    data->start_mask_valid = 1;
++    data->unregistered = 0;
++    int result = pthread_create((pthread_t*)&instance->uw_os_thread,
++                                &new_lisp_thread_attr, START_ROUTINE, arg);
++    thread_sigmask(SIG_SETMASK, &old, NULL);
++    return result;
++#else
+     return pthread_create((pthread_t*)&instance->uw_os_thread,
+                           &new_lisp_thread_attr, START_ROUTINE, arg);
++#endif
+ }
+ #endif
+ 
+@@ -875,8 +948,60 @@
+     thread_sigmask(SIG_SETMASK, &old, NULL);
+     return ret;
+ }
++#ifdef LISP_FEATURE_DARWIN
++/* pthread_join takes the thread library's process-wide lock too, as its
++ * disassembly shows (_os_unfair_lock_lock_with_options around the joiner
++ * list), and primitive-join calls it with stop-for-GC enabled. A thread
++ * parked inside it would leave every later pthread_create, pthread_kill or
++ * pthread_exit waiting on the lock, the collecting thread among them.
++ *
++ * Blocking the signals for the whole call is not enough: the thread being
++ * joined pushed itself onto *joinable-threads* before it reached
++ * unregister_thread, so it can still be stopped for GC. A collector that
++ * stops it waits for it, and it waits for the joiner, which holds
++ * SIG_STOP_FOR_GC blocked in pthread_join: a three-way deadlock. So wait
++ * first, with the signals deliverable, until the thread has finished
++ * unregistering -- it is then DEAD, unlinked from all_threads and cannot
++ * be stopped again -- and only then block them and join. c_thread is the
++ * struct the exiting thread sets the flag in; without one, join directly.
++ *
++ * *joinable-threads* only ever receives Lisp threads that passed
++ * handle-thread-exit and are about to run unregister_thread, so
++ * unregistered becomes 1 before the trampoline returns. As a safety net
++ * against an anomalous exit that never sets it (the OS thread gone while
++ * the struct stays), every hundredth slow pass asks the OS whether the
++ * thread still exists; ESRCH means it is gone, so the join proceeds
++ * instead of spinning forever. */
++int sb_thread_join (void *c_thread, pthread_t thread, void **retval) {
++    if (c_thread) {
++        struct thread *th = (struct thread *)c_thread;
++        int spins = 0;
++        while (!__atomic_load_n(&thread_extra_data(th)->unregistered,
++                                __ATOMIC_ACQUIRE)) {
++            if (++spins <= 100) {
++                sched_yield();
++            } else {
++                struct timespec pause = { 0, 100000 }; /* 100 microseconds */
++                nanosleep(&pause, NULL);
++                /* Every hundredth slow pass (about 10 ms), sb_thread_kill
++                 * with signal 0 asks whether the thread still exists. It
++                 * blocks the blockable signals around pthread_kill, so this
++                 * probe never parks inside the thread library. ESRCH: the
++                 * OS thread is gone without the flag, join it below. */
++                if (spins % 100 == 0 && sb_thread_kill(thread, 0) == ESRCH)
++                    break;
++            }
++        }
++    }
++    sigset_t old;
++    block_blockable_signals(&old);
++    int ret = pthread_join(thread, retval);
++    thread_sigmask(SIG_SETMASK, &old, NULL);
++    return ret;
++}
+ #endif
+ #endif
++#endif
+ 
+ int
+ thread_yield()
+--- a/src/runtime/darwin-os.h
++++ b/src/runtime/darwin-os.h
+@@ -36,11 +36,13 @@
+ 
+ void darwin_init(void);
+ 
+-#if defined(LISP_FEATURE_SB_THREAD) && !defined(LISP_FEATURE_USE_DARWIN_POSIX_SEMAPHORES)
+-#define USE_DARWIN_GCD_SEMAPHORES
+-#include <dispatch/dispatch.h>
+-typedef dispatch_semaphore_t os_sem_t;
+-#elif defined LISP_FEATURE_SB_THREAD
++#if defined(LISP_FEATURE_SB_THREAD)
++/* The collector's stop signal handler parks on these semaphores
++ * (sig_stop_for_gc_handler -> thread_wait_until_not), and
++ * dispatch_semaphore_wait is not async-signal-safe: it takes libdispatch's
++ * locks, which a thread the collector has already stopped can hold. Mach
++ * semaphores are a trap into the kernel and safe there; the builds that
++ * define LISP_FEATURE_USE_DARWIN_POSIX_SEMAPHORES already used them. */
+ #define CANNOT_USE_POSIX_SEM_T
+ #include <mach/semaphore.h>
+ typedef semaphore_t os_sem_t;
+--- a/src/runtime/darwin-os.c
++++ b/src/runtime/darwin-os.c
+@@ -22,6 +22,7 @@
+ #include <signal.h>
+ #include <limits.h>
+ #include <mach-o/dyld.h>
++#include <mach/mach_error.h>
+ #include <stdio.h>
+ #include <errno.h>
+ #include <dlfcn.h>
+@@ -59,33 +60,6 @@
+ }
+ 
+ 
+-#if defined LISP_FEATURE_SB_THREAD && defined USE_DARWIN_GCD_SEMAPHORES
+-
+-inline void
+-os_sem_init(os_sem_t *sem, unsigned int value)
+-{
+-    if (!(*sem = dispatch_semaphore_create(value)))
+-        lose("os_sem_init(%p): %s", sem, strerror(errno));
+-}
+-
+-inline void
+-os_sem_wait(os_sem_t *sem)
+-{
+-    dispatch_semaphore_wait(*sem, DISPATCH_TIME_FOREVER);
+-}
+-
+-void
+-os_sem_post(os_sem_t *sem)
+-{
+-    dispatch_semaphore_signal(*sem);
+-}
+-
+-void
+-os_sem_destroy(os_sem_t *sem)
+-{
+-    dispatch_release(*sem);
+-}
+-
+ #ifdef LISP_FEATURE_SB_FUTEX
+ // ulock (~futex) junk from xnu.  timeout=0 means wait forever
+ int __ulock_wait(uint32_t operation, void *addr, uint64_t value, uint32_t timeout);             // timeout in us
+@@ -149,13 +123,14 @@
+ }
+ #endif
+ 
+-#elif defined LISP_FEATURE_SB_THREAD && defined CANNOT_USE_POSIX_SEM_T
++#if defined LISP_FEATURE_SB_THREAD && defined CANNOT_USE_POSIX_SEM_T
+ 
+ inline void
+ os_sem_init(os_sem_t *sem, unsigned int value)
+ {
+-    if (KERN_SUCCESS!=semaphore_create(mach_task_self(), sem, SYNC_POLICY_FIFO, (int)value))
+-        lose("os_sem_init(%p): %s", sem, strerror(errno));
++    kern_return_t ret = semaphore_create(mach_task_self(), sem, SYNC_POLICY_FIFO, (int)value);
++    if (KERN_SUCCESS!=ret)
++        lose("os_sem_init(%p): %d, %s", sem, (int)ret, mach_error_string(ret));
+ }
+ 
+ inline void
+@@ -174,27 +149,59 @@
+          * GC, so we complain before retrying.
+          */
+     case KERN_OPERATION_TIMED_OUT:
+-        fprintf(stderr, "os_sem_wait(%p): %s", sem, strerror(errno));
++        fprintf(stderr, "os_sem_wait(%p): %s\n", sem, mach_error_string(ret));
+         /* This is analogous to POSIX EINTR. */
+     case KERN_ABORTED:
++        /* A signal interrupted the wait before it consumed the semaphore;
++         * the post is still there, so wait again. */
+         goto restart;
++    case KERN_TERMINATED:
++        /* unregister_thread destroys state_sem and state_not_stopped_sem
++         * while a thread may still be waking in thread_wait_until_not.
++         * The wait then ends with the semaphore gone: a benign wake, not a
++         * lost post. The caller re-reads th->state_word.state and leaves
++         * when the thread is DEAD. */
++        return;
++    case KERN_INVALID_NAME:
++        /* The same wake one step later: a waiter woken with KERN_TERMINATED
++         * loops back and waits on state_sem, which unregister_thread has
++         * destroyed too, and a wait on a destroyed semaphore's name answers
++         * KERN_INVALID_NAME (measured on macOS 27). The thread is gone, so
++         * the caller's state read is the answer. */
++        return;
+     default:
+-        lose("os_sem_wait(%p): %lu, %s", sem, (long unsigned)ret, strerror(errno));
++        lose("os_sem_wait(%p): %lu, %s", sem, (long unsigned)ret, mach_error_string(ret));
+     }
+ }
+ 
+ void
+ os_sem_post(os_sem_t *sem)
+ {
+-    if (KERN_SUCCESS!=semaphore_signal(*sem))
+-        lose("os_sem_post(%p): %s", sem, strerror(errno));
++    /* The caller of os_sem_wait posts the semaphore the wait returned from
++     * (set_thread_state and gc_stop_the_world post state_sem;
++     * thread_wait_until_not posts state_sem before parking on
++     * state_not_running_sem or state_not_stopped_sem), and
++     * unregister_thread may have destroyed it under the waiter in the
++     * meantime. semaphore_signal then answers KERN_INVALID_NAME or
++     * KERN_TERMINATED: the same benign teardown race os_sem_wait and
++     * os_sem_destroy accept, with the post lost along with the semaphore
++     * and no thread left waiting on it. */
++    kern_return_t ret = semaphore_signal(*sem);
++    if (ret != KERN_SUCCESS && ret != KERN_INVALID_NAME && ret != KERN_TERMINATED)
++        lose("os_sem_post(%p): %d, %s", sem, (int)ret, mach_error_string(ret));
+ }
+ 
+ void
+ os_sem_destroy(os_sem_t *sem)
+ {
+-    if (-1==semaphore_destroy(mach_task_self(), *sem))
+-        lose("os_sem_destroy(%p): %s", sem, strerror(errno));
++    /* semaphore_destroy returns a kern_return_t, KERN_SUCCESS (0) on
++     * success, never -1. A semaphore already gone is not an error: teardown
++     * is idempotent and runs concurrently with a waking waiter, and both
++     * KERN_INVALID_NAME (no such semaphore) and KERN_TERMINATED (destroyed
++     * under waiters) say the same thing. */
++    kern_return_t ret = semaphore_destroy(mach_task_self(), *sem);
++    if (ret != KERN_SUCCESS && ret != KERN_INVALID_NAME && ret != KERN_TERMINATED)
++        lose("os_sem_destroy(%p): %d, %s", sem, (int)ret, mach_error_string(ret));
+ }
+ 
+ #endif
+--- a/src/runtime/arm64-darwin-os.c
++++ b/src/runtime/arm64-darwin-os.c
+@@ -1,6 +1,7 @@
+ #include "thread.h"
+ #include "gc.h"
+ #include "code.h"
++#include <stdlib.h>             /* free, which <dispatch/dispatch.h> used to declare */
+ void set_thread_stack(void *address) {
+     /* KLUDGE: There is no interface to change the stack location of
+        the initial thread, and without that backtrace(3) returns zero
+--- a/src/code/target-thread.lisp
++++ b/src/code/target-thread.lisp
+@@ -1874,8 +1874,17 @@
+         (alien-funcall wait os-thread #xffffffff)
+         (alien-funcall close os-thread)))
+     #-win32
+-    (with-alien ((join (function int unsigned unsigned) :extern "pthread_join"))
+-      (alien-funcall join (thread-os-thread thread) 0) ; no result pointer
++    (with-alien ((join (function int
++                                #+darwin system-area-pointer
++                                unsigned unsigned) :extern
++                        ;; pthread_join takes the thread library's
++                        ;; process-wide lock, which the collector must not
++                        ;; stop a thread inside. On Darwin sb_thread_join
++                        ;; waits, with stop-for-GC still deliverable, until
++                        ;; the thread has finished unregistering, and only
++                        ;; then holds the blockable signals for the join.
++                        #+darwin "sb_thread_join" #-darwin "pthread_join"))
++      (alien-funcall join #+darwin c-thread (thread-os-thread thread) 0) ; no result pointer
+       (setf (thread-os-thread thread) 0))
+     (cond (dispose
+            (free-thread-struct c-thread)
