@@ -105,6 +105,20 @@ them spells the message out."
     (is (null (search "no /v1/messages" text)) "the gateway serves the Messages wire")
     (is (null (search "no /v1/responses" text)) "and the Responses wire")))
 
+(deftest cyber-docs-claude-code-block-names-the-window-and-keeps-the-checks-its-own ()
+  ;; docs/cyber.mdx's Claude Code block, as written, opened Claude Code 2.1.323 with "Model
+  ;; nodecode-cyber-v1 isn't recognized" and held the first tool call on auto mode's
+  ;; classifier-billing notice: Cyber v1 cannot run Anthropic's server-side checks.
+  (let* ((text (uiop:read-file-string (asdf:system-relative-pathname "nodecode" "docs/cyber.mdx")))
+         (start (search "### Claude Code" text))
+         (section (and start (subseq text start (search (format nil "~%### ") text :start2 (1+ start))))))
+    (is section "docs/cyber.mdx has a Claude Code section")
+    (when section
+      (is-carrying section
+        ("export ANTHROPIC_MODEL=nodecode-cyber-v1" "the block names the model")
+        ("export CLAUDE_CODE_MAX_CONTEXT_TOKENS=1048576" "and its real window, so no unrecognized-model warning")
+        ("export CLAUDE_CODE_AUTO_MODE_SERVER=0" "and asks for no server-side checks, so no held tool call")))))
+
 (deftest help-indexes-verbs-and-topics-and-answers-a-miss-with-the-index ()
   (is-carrying (index (nle:help))
     (dolist (verb nle::*help-verbs*)
