@@ -1816,8 +1816,8 @@ what the walk sends off the loop, newest first, and only a first job runs."
   ;; status the sheet stood in front of -- `Looking for other coding agents...'
   ;; for good, no word of the gateway (2026-12-04).
   (let ((completion nil) (continued 0)
-        (silent "the gateway (pid 4242) holds this store but did not answer in 10s; `nodecode gateway restart' ends it and starts it again"))
-    (with-frame-model (model 100 30 :session-id "first-launch-silent")
+        (silent "Gateway not responding (pid 4242) - run nodecode gateway restart"))
+    (with-frame-model (model 52 30 :session-id "first-launch-silent")
       (with-stubbed-fdefinition (nle::off-loop (model thunk then)
                                  (setf completion then))
         (nle::setup-import-wait model (nle::make-setup-run :steps '(:provider :model :effort))
@@ -1829,13 +1829,13 @@ what the walk sends off the loop, newest first, and only a first job runs."
         (funcall (nle::picker-dialog-on-tick dialog) model dialog)
         (is (eq dialog model.dialog) "the walk still waits for the gateway")
         (is (zerop continued))
-        (is (row-carrying "did not answer in 10s" (nle::compose-frame model)) "the sheet says the gateway that does not answer")
+        (is (row-carrying "Gateway not responding (pid 4242)" (nle::compose-frame model)) "the sheet says the gateway is not responding")
         (is (row-carrying "nodecode gateway restart" (nle::compose-frame model)) "and what ends it, wrapped rather than cut")
         ;; The gateway answers again: the link's failure is over (GW-CONNECTION-MSG).
         (nle::show-status model nil)
         (setf (nle::gateway-model-sync-lifecycle model) :connected)
         (funcall (nle::picker-dialog-on-tick dialog) model dialog)
-        (is (not (row-carrying "did not answer" (nle::compose-frame model))) "an answered gateway takes the line down")
+        (is (not (row-carrying "not responding" (nle::compose-frame model))) "an answered gateway takes the line down")
         (is (row-carrying "Looking for other coding agents" (nle::compose-frame model)))))))
 
 
