@@ -139,7 +139,7 @@ renderer, the program loop.")
    ;; (gateway/background.lisp) ---
    #:*service-manager* #:*unit-directory* #:*unit-runner*
    #:*gateway-watchdog-seconds* #:systemd-notify #:systemd-ready
-   #:systemd-watchdog #:gateway-label #:gateway-unit-name #:gateway-unit-path
+   #:systemd-watchdog #:gateway-label #:gateway-command-name #:gateway-unit-name #:gateway-unit-path
    #:gateway-unit-duplicates #:unit-removal-command
    #:gateway-log-path #:gateway-unit-text #:gateway-on #:gateway-off
    #:gateway-off-p #:gateway-restart #:gateway-start #:gateway-start-argv

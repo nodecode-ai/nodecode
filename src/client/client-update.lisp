@@ -37,6 +37,21 @@ thread reads it and clears this place.")
 
 ;;; --- update method for gateway-chat-model -------------------------------
 
+(defun transport-error-status-text (text)
+  "Format TEXT from GW-TRANSPORT-ERROR-MSG for the status bar without
+repeating `Gateway` when TEXT already starts with the gateway."
+  (let* ((trimmed (string-left-trim '(#\Space #\Tab) (or text "")))
+         (body (if (and (>= (length trimmed) 11)
+                        (string-equal trimmed "the gateway" :end1 11))
+                   (subseq trimmed 4)
+                   trimmed)))
+    (if (and (>= (length body) 7)
+             (string-equal body "gateway" :end1 7)
+             (or (= (length body) 7)
+                 (not (alphanumericp (char body 7)))))
+        (concatenate 'string "Gateway" (subseq body 7))
+        (format nil "Gateway error: ~a" trimmed))))
+
 (defun key-msg-matches-p (model action msg)
   "Whether the key press MSG dispatches ACTION under MODEL's keymap."
   (model-key-matches-p model action (nlt:key-event-code msg) (nlt:key-event-mod msg)))
@@ -452,7 +467,7 @@ thread reads it and clears this place.")
        ;; An outage this shell asked for -- a heap save -- is said as what it
        ;; waits on, not as a fault (EXPECTED-OUTAGE-TEXT, /image).
        (let ((expected (and (not (eq verdict :permanent)) (expected-outage-text))))
-         (show-status model (or expected (format nil "Gateway error: ~a" (gw-transport-error-msg-text msg)))
+         (show-status model (or expected (transport-error-status-text (gw-transport-error-msg-text msg)))
                       :error-p (not expected)))
        (setf model.sync-lifecycle
              (case verdict ((:permanent) :failed) ((nil) :reconnecting) (t verdict)))

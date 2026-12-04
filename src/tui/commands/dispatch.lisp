@@ -1770,7 +1770,8 @@ rests, both screens."
 
 (defun footer-identity (model)
   "The footer's provider/model identity => (values PROVIDER MODEL-ID STATE),
-STATE one of :CONFIGURED, :UNCONFIGURED (nothing chose the target) or
+STATE one of :CONFIGURED, :UNCONFIGURED (nothing chose the target),
+:FAILED (gateway connection failed before any target landed), or
 :PENDING (this shell has not learned its target yet). The gateway footer
 mirrors the turn binding (RUN's session-selection overlay)."
   ;; STATE is :UNCONFIGURED when nothing chose the target
@@ -1790,7 +1791,7 @@ mirrors the turn binding (RUN's session-selection overlay)."
   ;; this shell's target, and neither the process globals nor a stale answer
   ;; may stand in for it.
   (if (eq model.model-facts :unresolved)
-      (values nil nil :pending)
+      (values nil nil (if (eq model.sync-lifecycle :failed) :failed :pending))
       (let ((facts (gateway-model-facts model)))
         (values (getf facts :provider) (getf facts :model)
                 (if (getf facts :unconfigured) :unconfigured :configured)))))

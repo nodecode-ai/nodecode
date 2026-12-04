@@ -492,7 +492,7 @@ the unit folder: what another naming of the same home left there."
       (is (says (nlk:gateway-report failed :command "/gateway")
                 "on, but it failed (exit-code) — its log in /gateway says why"))
       (is (says (nlk:gateway-report failed :command "nodecode gateway")
-                "on, but it failed (exit-code) — `nodecode gateway logs' says why")))
+                "on, but it failed (exit-code) — `nodecode gateway logs` says why")))
     (is (reports "restarting after it exited"
                  :installed :ours :enabled t :active "activating" :sub "auto-restart"))
     (is (reports "does not start at login" :installed :ours :enabled nil :active "active"))
@@ -879,9 +879,17 @@ FAKE-LAUNCHD made from OPTIONS."
                                         :owner-port 9100 :linger t)))
     (is-carrying (text (nlk:gateway-report state :live '(:unanswered 3)
                                                  :command "nodecode gateway"))
-      "on, but not answering — pid 42 holds port 9100 and did not answer in 3s"
-      "`nodecode gateway restart' ends it"
-      (:absent "serving"))))
+      "on, not responding: pid 42, port 9100 - run nodecode gateway restart"
+      (:absent "serving") (:absent "not answering") (:absent "holds") (:absent "ends it"))
+    (is-carrying (text (nlk:gateway-report state :live '(:unanswered 3)
+                                                 :command "nodecode -p work gateway"))
+      "on, not responding: pid 42, port 9100 - run nodecode -p work gateway restart")
+    (is-carrying (text (nlk:gateway-report state :live '(:unanswered 3)
+                                                 :command "/gateway"))
+      "on, not responding: pid 42, port 9100 - restart in /gateway"))
+  (is (equal "nodecode gateway" (nlk:gateway-command-name (nlk::default-home))) "default home omits -p")
+  (let ((profile-dir (merge-pathnames "work/" nlk::*profiles-directory*)))
+    (is (equal "nodecode -p work gateway" (nlk:gateway-command-name profile-dir)) "named profile includes -p NAME")))
 
 (deftest gateway-live-facts-of-a-silent-gateway-say-so ()
   (multiple-value-bind (listener port) (silent-listener)
@@ -922,7 +930,7 @@ FAKE-LAUNCHD made from OPTIONS."
                    (nlk:wait-until (lambda () (not (sb-ext:process-alive-p organism)))
                                    (nlk:deadline-after 3) 0.05)
                    (is (not (sb-ext:process-alive-p organism)) "the organism that held the store past the stop is ended")
-                   (is (search (format nil "pid ~d did not stop in 1s, so it was killed" pid) said) "and the stop says so"))))
+                   (is (search (format nil "pid ~d did not stop after 1s (killed)" pid) said) "and the stop says so"))))
           (when (sb-ext:process-alive-p organism)
             (sb-ext:process-kill organism 9))
           (sb-ext:process-wait organism))))))
