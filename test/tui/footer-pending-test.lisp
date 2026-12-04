@@ -525,3 +525,24 @@
               (is (not (getf (gethash new nle::*session-search*) :awaiting)) "the matching completion fills its own panel"))
             (click-sessions)
             (is (null (nle::chat-model-dialog model)))))))))
+
+(deftest failed-gateway-shows-disconnected-footer-and-no-double-prefix ()
+  (is-each (nle::transport-error-status-text)
+    ("Gateway not responding (pid 42) - run nodecode gateway restart"
+     "Gateway not responding (pid 42) - run nodecode gateway restart"
+     "gateway-prefixed error is not doubled")
+    ("gateway disconnected" "Gateway disconnected" "lowercase gateway is capitalized once")
+    ("the gateway stopped; attaching again when it is back"
+     "Gateway stopped; attaching again when it is back"
+     "leading article before gateway is dropped")
+    ("fixture dropped" "Gateway error: fixture dropped" "generic transport error keeps its prefix"))
+  (with-frame-model (model 100 30 :session-id "footer-failed")
+    (nle:update model
+                (make-instance 'nle::gw-transport-error-msg
+                               :text "Gateway not responding (pid 42) - run nodecode gateway restart"
+                               :verdict :failed))
+    (let ((rows (nle::compose-frame model)))
+      (is (rows-carry-p "Gateway not responding (pid 42) - run nodecode gateway restart" rows) "banner shows clean message once")
+      (is (not (rows-carry-p "Gateway error:" rows)) "banner does not double-prefix")
+      (is (rows-carry-p "disconnected" rows) "footer shows disconnected once sync fails")
+      (is (not (rows-carry-p "setting up…" rows)) "footer drops setting up once sync fails"))))

@@ -1000,11 +1000,11 @@ session the shell ended on, or NIL when it never attached."
                             (when (and unanswered (not unanswered-reported))
                               (setf unanswered-reported t failure-reported t)
                               (report-transport-error
-                               program :failed "the gateway (pid ~a) holds this ~
-store but did not answer in ~ds; ~:[end that process to let another nodecode take ~
-it over~;`nodecode gateway restart' ends it and starts it again~]"
-                               owner-pid nlk::*websocket-handshake-seconds*
-                               (nlk:gateway-installed-p))))
+                               program :failed "Gateway not responding (pid ~a) - ~a"
+                               owner-pid
+                               (if (nlk:gateway-installed-p)
+                                   (format nil "run ~a restart" (nlk:gateway-command-name))
+                                   "stop it, then reopen nodecode"))))
                            (:clean-shutdown
                             (cond
                               ;; The gateway supervises this store: a clean
