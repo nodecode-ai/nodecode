@@ -316,3 +316,25 @@
         (sb-thread:signal-semaphore release)
         (when worker (ignore-errors (bt2:join-thread worker)))
         (when own (ignore-errors (usocket:socket-close own)))))))
+
+(deftest an-exec-stop-waker-acts-only-while-its-wait-owns-it ()
+  (let ((process (nle::make-exec-process :id 1 :session-id "s" :command "test"))
+        (fired 0)
+        (retired 0))
+    (nle::call-with-exec-stop-waker
+     process
+     (lambda () (incf retired))
+     (lambda () :left-before-stop))
+    (nle::call-with-exec-stop-waker
+     process
+     (lambda () (incf fired))
+     (lambda ()
+       (nle::exec-stop-process process :by :model)))
+    (let ((immediate 0))
+      (nle::call-with-exec-stop-waker
+       process
+       (lambda () (incf immediate))
+       (lambda () :already-stopped))
+      (is (= 1 fired) "active exec-stop waker fired on stop")
+      (is (= 0 retired) "retired exec-stop waker never fired after its wait left")
+      (is (= 1 immediate) "already-stopped process fired newly registered waker at once"))))

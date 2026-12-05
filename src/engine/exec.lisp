@@ -454,9 +454,17 @@ and every EXEC-UPDATE of it carries."
   ;; Who stopped it, once someone did (EXEC-STOP-PROCESS): (:BY BY :REASON
   ;; WHY :AT WHEN :END OFFSET), END how far its output ran then. The first
   ;; stop is the one a card names.
-  (stopped nil))
+  (stopped nil)
+  ;; Process-owned cancellation wakers (same lock+live contract as
+  ;; NLK::CALL-WITH-CANCELLATION-WAKER) fired by EXEC-STOP-PROCESS.
+  (wakers-lock (bt2:make-lock :name "exec-process-wakers") :read-only t)
+  (wakers nil))
 
 (nlk:access (process exec-process))
+
+(defvar *current-exec-process* nil
+  "The registry entry of the evaluation running on this thread, bound for
+the eval thread's whole life.")
 
 (defun exec-total-len (process) (+ process.base-offset (fill-pointer process.output)))
 
@@ -534,6 +542,27 @@ envelope and the harness will wake the session with the result."
   (or (getf process.stopped :message)
       "ERROR: evaluation aborted by (eval-interrupt)"))
 
+(defun call-with-exec-stop-waker (process waker thunk)
+  "Register WAKER on background eval PROCESS while THUNK runs. A stop already
+pending calls WAKER before THUNK. EXEC-STOP-PROCESS calls each registered
+waker outside the waker lock, after PROCESS.STOPPED is set, and never after
+THUNK's extent has ended."
+  (if (or (null process) (not (functionp waker)))
+      (funcall thunk)
+      (let ((entry (nlk::make-waker-entry waker))
+            (run nil))
+        (bt2:with-lock-held ((exec-process-wakers-lock process))
+          (if (exec-process-stopped process)
+              (setf run t)
+              (push entry (exec-process-wakers process))))
+        (when run (nlk::run-waker-entry entry))
+        (unwind-protect (funcall thunk)
+          (bt2:with-lock-held ((exec-process-wakers-lock process))
+            (setf (exec-process-wakers process)
+                  (remove entry (exec-process-wakers process) :count 1)))
+          (bt2:with-lock-held ((nlk::waker-entry-lock entry))
+            (setf (nlk::waker-entry-live entry) nil))))))
+
 (defun exec-stop-process (process &key hard message by reason)
   "Request that PROCESS stop at its next owned boundary. HARD is ignored:
 a live thread is never terminated, and a refusal is not an exit. BY names
@@ -541,12 +570,19 @@ who asked -- :OPERATOR from a surface, :TURN when its turn was cancelled
 for REASON, :SHUTDOWN, :MODEL through (eval-interrupt) -- for the card that
 closes it once the owned work has actually returned. The first request sticks."
   ;; MESSAGE, when given, is the value the consumed stop exits with. Never
-  ;; under the registry lock: the stop is one slot, set once.
+  ;; under the registry lock: the stop and waker list share WAKERS-LOCK so a
+  ;; waker registered concurrently with a stop never misses its wakeup.
   (declare (ignore hard))
-  (when (and by (null process.stopped) (eq :running process.status))
-    (setf process.stopped (list :by by :reason reason :message message
-                                :at (get-internal-real-time)
-                                :end (exec-total-len process))))
+  (let ((wakers nil))
+    (bt2:with-lock-held ((exec-process-wakers-lock process))
+      (when (and by (null process.stopped) (eq :running process.status))
+        (setf process.stopped (list :by by :reason reason :message message
+                                    :at (get-internal-real-time)
+                                    :end (exec-total-len process))))
+      (when process.stopped
+        (setf wakers (shiftf (exec-process-wakers process) nil))))
+    (dolist (entry wakers)
+      (nlk::run-waker-entry entry)))
   (exec-notify-change (exec-registry-instance))
   process)
 
@@ -827,6 +863,8 @@ WAKE-EXEC-SESSION, or — when CURSOR is given — output arrives past it, or it
                    (shiftf process.wake-pending nil)
                    ;; A turn cancel is a request, read at this owned wait.
                    ;; The evaluating thread is not unwound.
+                   (and *current-exec-process*
+                        (exec-process-stopped *current-exec-process*))
                    (and *current-durable-turn*
                         (nlk:turn-cancellation-requested-p *current-durable-turn*))))))
 
@@ -1278,9 +1316,6 @@ observe the exit immediately."
 ;;; (SH ...) registers its live child here so
 ;;; the liveness scan can see the OS process a parked evaluation is actually
 ;;; waiting on. NIL on every other thread.
-(defvar *current-exec-process* nil
-  "The registry entry of the evaluation running on this thread, bound for
-the eval thread's whole life.")
 
 (defun snippet-backgrounded-p ()
   "Whether the evaluating snippet outlived its eval call: the call handed it
@@ -2311,6 +2346,8 @@ after N s] line."
     (return-from sh
       (values "ERROR: patch payload rejected by sh; write the change with (edit path old new) or (write-file path text), the text in strings" 2)))
   (let ((snippet *current-exec-process*))
+    (when (and snippet (exec-process-stopped snippet))
+      (return-from sh (values "" 130)))
     ;; SPAWN-PROGRAM, not a fork of this image: a command costs the kernel a
     ;; spawn whatever the heap weighs (os.lisp). Stderr joins stdout in the
     ;; child, so one stream carries both in the order they were written.
@@ -2340,10 +2377,15 @@ after N s] line."
                          (ignore-errors (wait-for-child pid process)))
                        (ignore-errors (close output-stream)))
           (bind (((captured cut)
-                  (nlk::call-with-cancellation-waker
-                   *current-durable-turn*
-                   (lambda () (signal-shell-tree pid))
-                   (lambda () (slurp-bounded output-stream *sh-capture-limit* *sh-chunk*)))))
+                  (let ((kill-tree (lambda () (signal-shell-tree pid))))
+                    (nlk::call-with-cancellation-waker
+                     *current-durable-turn*
+                     kill-tree
+                     (lambda ()
+                       (call-with-exec-stop-waker
+                        snippet
+                        kill-tree
+                        (lambda () (slurp-bounded output-stream *sh-capture-limit* *sh-chunk*))))))))
             ;; The tree goes before the wait: a child still writing into a pipe
             ;; nobody reads would block there forever, and the wait with it.
             (when (and cut (pid-live-p pid)) (kill-process-tree pid))
@@ -2401,14 +2443,16 @@ and output, its last 4,000 characters."
          (timeout (max 0 (min +wait-until-max-timeout-ms+ (round timeout-ms))))
          (started (get-internal-real-time))
          (deadline (deadline-after (/ timeout 1000)))
-         (turn (and (null *current-exec-process*) *current-durable-turn*))
+         (snippet *current-exec-process*)
+         (turn (and (null snippet) *current-durable-turn*))
          (attempts 0)
          (output "")
          (status nil))
     (labels ((left-seconds ()
                (/ (max 0 (- deadline (get-internal-real-time))) internal-time-units-per-second))
              (cancelled-p ()
-               (and turn (nlk:turn-cancellation-requested-p turn)))
+               (or (and snippet (not (null (exec-process-stopped snippet))))
+                   (and turn (nlk:turn-cancellation-requested-p turn))))
              (answer (verdict &aux (cut (- (length output) 4000)))
                (list :status verdict
                      :attempts attempts
@@ -2424,6 +2468,7 @@ and output, its last 4,000 characters."
           (let ((*executing-tool-call-id* nil))
             (sh command :directory directory :timeout (max 1 (ceiling (left-seconds))))))
         (incf attempts)
+        (when (cancelled-p) (return (answer :interrupted)))
         (when (eql 0 status) (return (answer :matched)))
         (let ((pause (min (/ interval 1000) (left-seconds))))
           (unless (plusp pause) (return (answer :timeout)))
