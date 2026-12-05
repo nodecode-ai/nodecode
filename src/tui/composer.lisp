@@ -592,6 +592,10 @@ acceptComposerTokenSuggestionForSubmit)."
   ;; The slash lane is not this lane: Enter there dispatches the command.
   (let ((suggestion (selected-composer-suggestion model)))
     (when (and suggestion (not (eq :slash suggestion.source))
+               ;; Tab may still complete a cell row in a local command, but
+               ;; installing a lane must not give Enter a new meaning there.
+               (not (and (eq :lane suggestion.source)
+                         (uiop:string-prefix-p "!" (editor-value (chat-model-editor model)))))
                (or (plusp (length suggestion.remainder))
                    (let ((typed suggestion.replace))
                      (and (plusp (length typed)) (string/= typed suggestion.text)))))

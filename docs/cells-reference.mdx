@@ -178,6 +178,8 @@ candidate as plain text; selecting it does not send a prompt. The file lane
 wins a prefix collision, then the earlier registered lane. A per-profile
 `sigils.json` setting can move the file lane or a cell's named lane.
 
+Within a `!` local command, Tab can complete a cell row, but Enter runs the command instead of accepting the row. Built-in file completion keeps its usual keys.
+
 These rows are previews: they may be cached, are global rather than specific
 to your session, and are limited to 512 candidates. The cell interprets a
 completed reference when you submit, not when the menu displays it. Stopping
