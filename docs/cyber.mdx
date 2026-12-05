@@ -4,12 +4,12 @@ rail: API quickstart
 summary: "Quickstart for Cyber v1 (nodecode-cyber-v1), Nodecode's abliterated, uncensored DeepSeek V4.1 Flash 1017 API operated by Foresight Labs (EU, GDPR) with memory-only ZDR, 1M context, and OpenAI/Anthropic endpoints."
 ---
 
-Cyber v1 (`nodecode-cyber-v1`) is Nodecode's abliterated, uncensored DeepSeek V4.1 Flash 1017 API (`pqhaz/DeepSeek-V4.1-Flash-1017-heretic`, native FP8) operated by Foresight Labs in the Netherlands (EU, GDPR) with [memory-only zero data retention (ZDR)](https://nodecode.ai/zero-data-retention). It runs [DeepSeek V4.1 Flash 1017 with its refusal direction abliterated](https://nodecode.ai/abliterated) (`1/100` held-out harmful refusals vs `92/100` base; `0.136` KL divergence), a `1,048,576`-token context window, and OpenAI + Anthropic wire compatibility. See the [Cyber v1 model card](https://nodecode.ai/cyber), [DeepSeek in Europe](https://nodecode.ai/deepseek-europe), and [OpenRouter ZDR alternative](https://nodecode.ai/openrouter-zdr-alternative) for benchmarks and privacy details.
+Cyber v1 (`nodecode-cyber-v1`) is Nodecode's abliterated, uncensored DeepSeek V4.1 Flash 1017 API (native FP8) operated by Foresight Labs in the Netherlands (EU, GDPR) with [memory-only zero data retention (ZDR)](https://nodecode.ai/zero-data-retention). It runs [DeepSeek V4.1 Flash 1017 with its refusal direction abliterated](https://nodecode.ai/abliterated) (`1/100` held-out harmful refusals vs `92/100` base; `0.136` KL divergence), a `1,048,576`-token context window, and OpenAI + Anthropic wire compatibility. See the [Cyber v1 model card](https://nodecode.ai/cyber), [DeepSeek in Europe](https://nodecode.ai/deepseek-europe), and [OpenRouter ZDR alternative](https://nodecode.ai/openrouter-zdr-alternative) for benchmarks and privacy details.
 
 | Spec | Value |
 | --- | --- |
 | Model ID | `nodecode-cyber-v1` |
-| Base checkpoint | `pqhaz/DeepSeek-V4.1-Flash-1017-heretic` (abliterated, uncensored DeepSeek V4.1 Flash 1017, native FP8) |
+| Base model | DeepSeek V4.1 Flash 1017, abliterated / uncensored, native FP8 |
 | Operator & law | Foresight Labs (Netherlands, EU), GDPR compliant |
 | Retention | Memory-only zero data retention (ZDR) - prompts and answers are never logged, stored, trained on, or sold |
 | Base URL & wires | `https://api.nodecode.ai/v1` (OpenAI Chat Completions, OpenAI Responses, Anthropic Messages; tool calls, reasoning, vision) |
