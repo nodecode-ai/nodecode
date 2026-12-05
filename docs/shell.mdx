@@ -121,7 +121,7 @@ A turn is one prompt and the work the model does to answer it. One turn runs per
 | `$` at the start of a word | `/index`. Knowledge: the meter and the picker. |
 | `!` at the start of the draft | A command run here. See [Running a command here](#running-a-command-here). |
 
-To move file completion off `@`, so that `a@b.de` stays plain text, put a `sigils.json` beside `keybinds.json`: one JSON object, lane name to one character, e.g. `{"file": "&"}`. A moved sigil opens its lane only at the start of the text or after whitespace, so `a&b` stays text. With the default table, `@` keeps opening anywhere; once moved, `@` is plain text. Pick a character no other prefix uses. Letters, digits, spaces, `/` and anything longer than one character are ignored, and so is a file that does not read. It is read once, when the composer first needs it, so a change shows at the next launch, including a launch from a warm image.
+To move file completion off `@`, so that `a@b.de` stays plain text, put a `sigils.json` beside `keybinds.json`: one JSON object, lane name to one character, e.g. `{"file": "&"}`. A moved sigil opens its lane only at the start of the text or after whitespace, so `a&b` stays text. With the default table, `@` keeps opening anywhere; once moved, `@` is plain text. Pick a character no other prefix uses. A leading `!` still runs a local command, even when `!` completes file names within prose. Letters, digits, spaces, `/` and anything longer than one character are ignored, and so is a file that does not read. It is read once, when the composer first needs it, so a change shows at the next launch, including a launch from a warm image.
 
 ## Running a command here
 

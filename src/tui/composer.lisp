@@ -324,8 +324,11 @@ leaves the default: sigils are convenience, never worth refusing the shell over.
   (when-let (filter (composer-token-filter text sigil))
     (let ((at (- (length text) (length filter) 1)))
       (when (or (eql sigil (second (assoc lane *composer-sigils*)))
-                (zerop at)
-                (blank-char-p (char text (1- at))))
+                (if (zerop at)
+                    ;; The upstream shell owns a leading !, even once a
+                    ;; profile chooses it to open a file token within prose.
+                    (char/= sigil #\!)
+                    (blank-char-p (char text (1- at)))))
         filter))))
 
 (defun file-suggestion-rows (filter paths)
