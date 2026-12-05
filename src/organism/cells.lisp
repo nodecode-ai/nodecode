@@ -162,24 +162,77 @@ is NIL. => the entry, or NIL when cleared."
 
 (defvar *status-rows* '()
   "((KEY TEXT OPTIONS) ...) in first-posting order, OPTIONS the row's plist
-of :SESSION-ID, :DRAFT, :RUN and :VERB (NLE:STATUS-ROW).")
+of :SESSION-ID, :DRAFT, :RUN and :VERB (NLE:STATUS-ROW), and :CELL, the
+token of the cell that set it, when one did.")
 
-(defun note-status-row (key text &optional options)
+(defvar *cell-at-work* nil
+  "The token, (NAME . LIVE), of the cell whose start or stop this thread is
+running, or NIL: bound around a cell's start and its stop (NLE::%START-CELLS,
+NLE::%STOP-CELLS), on that thread only.")
+
+(defun row-cell-may-clear-p (row cell)
+  "Whether a clear made under CELL may take ROW: always outside a cell, and
+under one unless ROW is another cell's."
+  (let ((owner (getf (third row) :cell)))
+    (or (null cell) (null owner) (eq owner cell))))
+
+(defun note-status-row (key text &optional options &aux (cell *cell-at-work*))
   "Make TEXT, with OPTIONS, the status row under KEY, or clear KEY when TEXT
-is NIL. => the entry, or NIL when cleared."
+is NIL. A row set under a cell's start or stop (*CELL-AT-WORK*) is that
+cell's; a clear made there leaves a row another cell has set since; and one
+set under a start that has ended changes nothing. => the entry, or NIL when
+cleared or refused."
   (check-type key string)
   (check-type text (or null string))
   (check-type options list)
   (bt2:with-lock-held (*notices-lock*)
-    (setf *status-rows* (if text
-                            (put-in-place *status-rows* key (list text options) #'string=)
-                            (remove key *status-rows* :key #'first :test #'string=)))
-    (and text (list key text options))))
+    (unless (and cell (not (cdr cell)))
+      (if text
+          (setf *status-rows* (put-in-place *status-rows* key
+                                            (list text (if cell (list* :cell cell options) options))
+                                            #'string=))
+          (let ((row (find key *status-rows* :key #'first :test #'string=)))
+            (when (and row (row-cell-may-clear-p row cell))
+              (setf *status-rows* (remove row *status-rows*)))))
+      (and text (list key text options)))))
 
 (defun status-rows ()
   "A copy of the status rows: ((KEY TEXT OPTIONS) ...)."
   (bt2:with-lock-held (*notices-lock*)
     (copy-list *status-rows*)))
+
+;;; A row set from a cell's own start or stop is that cell's. Each start runs
+;;; under a token of its own, *CELL-AT-WORK*, bound on the starting thread
+;;; and again around the stop, and a row set under it carries it as its
+;;; :CELL. When the start fails, or the stop has run, the token ends and its
+;;; rows go from every shell, whatever ON-STOP cleared or forgot. Threads do
+;;; not carry the token -- a worker may be the organism's, shared, started
+;;; lazily from inside some cell's start -- so a row a cell's thread sets is
+;;; no cell's, as a row set from an eval is, and ON-STOP clearing it stays
+;;; the way to take it out.
+
+(defvar *cells-at-work* (make-hash-table :test 'equal :synchronized t)
+  "Folder name -> the token, (NAME . LIVE), of its start that has not ended.")
+
+(defun begin-cell-at-work (name &aux (token (cons name t)))
+  "A fresh token for the start of folder NAME, to bind as *CELL-AT-WORK*
+around it and its stop. => the token."
+  (setf (gethash name *cells-at-work*) token))
+
+(defun cell-at-work (name)
+  "The token of folder NAME's start that has not ended, or NIL."
+  (values (gethash name *cells-at-work*)))
+
+(defun end-cell-at-work (name &aux (token (gethash name *cells-at-work*)))
+  "End the token of folder NAME's start: its status rows go, and none is set
+under it again. => true when a row went."
+  (when token
+    (remhash name *cells-at-work*)
+    (bt2:with-lock-held (*notices-lock*)
+      (setf (cdr token) nil)
+      (let ((kept (remove token *status-rows* :key (lambda (row) (getf (third row) :cell)))))
+        (prog1 (/= (length kept) (length *status-rows*))
+          (setf *status-rows* kept))))))
 
 ;;; --- the log of what was said -----------------------------------------------
 ;;; THE BOARD STANDS; THE LOG REMEMBERS. A notice WITHOUT a key (gateway.lisp
