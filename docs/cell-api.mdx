@@ -427,6 +427,8 @@ A status row is one line a cell keeps in every shell, over the footer: a usage m
 
 The row is one line: line breaks become spaces, and a row wider than the window is clipped with `…`. Rows live in the organism, so a restart starts with none. A shell from before status rows draws none and keeps working.
 
+A row the cell's start or its stop set goes from every shell when the cell stops, or when its start fails halfway, even if `on-stop` forgets it. A row set from a thread or worker is no cell's, because a thread can be shared, so clear that one in `on-stop`. A clear made in `on-stop` leaves a row another cell has set under the same key since.
+
 ### A row for one session, and a row that does something
 
 | Keyword | The row |
@@ -447,9 +449,9 @@ The key hint shows on the row's right while the composer is empty, which is when
 
 <Mistakes>
 <Mistake>
-<What>Setting a row at start and never clearing it</What>
-<Why>It stays in every shell after the cell is turned off or restarts.</Why>
-<Instead>Clear it in `on-stop`, next to where you set it.</Instead>
+<What>Setting a row from a worker and never clearing it</What>
+<Why>A row a thread sets belongs to no cell, so it stays in every shell after the cell is turned off or restarts.</Why>
+<Instead>Clear it in `on-stop`, next to where you start the worker.</Instead>
 </Mistake>
 <Mistake>
 <What>Putting a state the model should know into a row</What>

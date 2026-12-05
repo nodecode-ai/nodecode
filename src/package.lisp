@@ -286,7 +286,7 @@ renderer, the program loop.")
    ;; --- the folder: cell load, report, lifecycle (cells.lisp) ---
    #:layer #:cells #:load-cells #:boot-cells #:describe-cells #:find-cell
    #:note-standing #:standing-notices #:standing-notices-text
-   #:note-status-row #:status-rows
+   #:note-status-row #:status-rows #:*cell-at-work* #:begin-cell-at-work #:cell-at-work #:end-cell-at-work
    #:note-said #:notice-log #:+notice-log-size+
    #:cells-report-text #:cells-folder-text #:broken-cell-links #:broken-layer-files
    ;; the shipped catalog, the hub's, and installing from them (cells.lisp)
