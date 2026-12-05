@@ -27,10 +27,12 @@
 ;;;;      new (no new path, identifier or code span).
 ;;;; 2 and 3 judge prose only, and run at the :SEMANTIC level alone.
 ;;;;
-;;;; The level is the model's (LOOP-GUARD-LEVEL): :OFF for Claude, whose
-;;;; summarized thinking restates one status line while hidden work runs and
-;;;; which has no runaway to guard; :SEMANTIC for Gemini, DeepSeek and Grok;
-;;;; :EXACT for every other model. providers.<id>.loop_guard ("off", "exact",
+;;;; The level is the model's family's (LOOP-GUARD-LEVEL): :OFF for Claude,
+;;;; whose summarized thinking restates one status line while hidden work runs
+;;;; and which has no runaway to guard; :SEMANTIC for Gemini, DeepSeek and
+;;;; Grok; :EXACT for every other model. The family is the one models.dev files
+;;;; the model under, else the one its id spells: a seller that renames a
+;;;; model keeps it in its family. providers.<id>.loop_guard ("off", "exact",
 ;;;; "semantic", or false) outranks the family.
 
 (in-package #:nodecode.evolved)
@@ -301,16 +303,25 @@ completes, in words, or NIL."
 
 ;;; --- the level a model is guarded at ----------------------------------------
 
-(defun loop-guard-level (model &optional level)
+(defun family-loop-guard-level (name)
+  "The level NAME, a model id or a models.dev family, puts a model at: :OFF for
+Claude, :SEMANTIC for Gemini, DeepSeek and Grok, NIL for any other."
+  (let ((name (string-downcase (or name ""))))
+    (cond ((search "claude" name) :off)
+          ((some (lambda (family) (search family name)) '("gemini" "deepseek" "grok")) :semantic))))
+
+(defun loop-guard-level (model &optional level provider)
   "How much of the loop guard watches MODEL's attempts: :OFF, :EXACT (exact
 cycles) or :SEMANTIC (exact cycles plus the paragraph checks). LEVEL, the
 operator's providers.<id>.loop_guard (CONFIGURED-LOOP-GUARD-LEVEL), outranks
-the model's family."
-  (let ((id (string-downcase (or model ""))))
-    (or level
-        (cond ((search "claude" id) :off)
-              ((some (lambda (family) (search family id)) '("gemini" "deepseek" "grok")) :semantic)
-              (t :exact)))))
+the model's family: the one models.dev files MODEL under, as PROVIDER's row
+carries it, else the one MODEL's id spells."
+  ;; A family the catalog names that is none of these leaves the id to speak:
+  ;; Gemini's image models are filed under nano-banana.
+  (or level
+      (family-loop-guard-level (models-catalog-family model provider))
+      (family-loop-guard-level model)
+      :exact))
 
 ;;; --- the guard: one per attempt ---------------------------------------------
 
@@ -334,7 +345,8 @@ and which of them still listens."
 (defun attempt-loop-guard (config)
   "The loop guard for an attempt under CONFIG, an effective provider config,
 or NIL when its model is not guarded."
-  (let ((level (loop-guard-level (effective-provider-config-model config) (config-loop-guard-level config))))
+  (let ((level (loop-guard-level (effective-provider-config-model config) (config-loop-guard-level config)
+                                 (effective-provider-config-provider config))))
     (unless (eq level :off)
       (make-loop-guard (eq level :semantic)))))
 
