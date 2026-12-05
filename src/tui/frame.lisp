@@ -228,12 +228,9 @@ from the ones COLLECT-DURING-WAIT hid inside provider wait."
            ;; the composer, or its slash line runs as a bound chord's does.
            ((and (model-key-matches-p model :accept-suggestion key mod)
                  (when-let (row (status-row-action model))
-                   (if-let (draft (getf row :draft))
-                     (progn (editor-insert (chat-model-editor model) draft)
-                            (reset-history-navigation model)
-                            t)
-                     (return-from update
-                       (values model (run-bound-slash-line model (getf row :run))))))))
+                   (if (getf row :draft)
+                     (progn (take-status-row model row) t)
+                     (return-from update (values model (take-status-row model row)))))))
 
            ;; Prompt history recall: Up at the end of the text walks older
            ;; prompts, Down walks back toward the stashed draft. Each helper
@@ -790,8 +787,13 @@ composer is empty: the first drawn row that has one, else NIL."
   "Do what ROW, a status row with an action, says: put its :DRAFT in the
 composer, or run its :RUN line as if typed. => the command to run after the
 update, or NIL."
+  ;; A row's draft is often a model's text: it comes in pictured as a paste
+  ;; does (keys.lisp PICTURED-TEXT), a control never raw in the box or the
+  ;; turn, but with its blanks, so ` !important' stays a prompt.
   (if-let (draft (getf row :draft))
-    (progn (editor-insert (chat-model-editor model) draft) nil)
+    (progn (editor-insert (chat-model-editor model) (pictured-text draft))
+           (reset-history-navigation model)
+           nil)
     (run-bound-slash-line model (getf row :run))))
 
 (defun status-row-hint-segs (model row)

@@ -1060,6 +1060,48 @@ its dispatch keeping each frame for LINK-COMMANDS."
     (press model :tab)
     (is (equal "run the tests" (composer-value model)) "mid-turn")))
 
+(deftest status-row-draft-comes-in-pictured-with-its-blanks ()
+  ;; A row's draft is often a model's text: Tab puts it in the composer the
+  ;; way a paste comes in, each control as its Control Picture, so the box
+  ;; paints and the model is sent only what the person saw; its blanks stay,
+  ;; so a draft that starts with one is still a prompt on Enter.
+  (with-frame-model (model 100 30 :session-id "here")
+    (setf (nle::status-rows-shown model)
+          `((:text "next" :draft ,(format nil "~a[31mred~a]8;;https://example.com~a\\x"
+                                          #\Escape #\Escape #\Escape))))
+    (press model :tab)
+    (is (not (find #\Escape (composer-value model))) "no ESC in the composer")
+    (is (search (format nil "~a[31mred" (code-char #x241B)) (composer-value model)) "its picture"))
+  (with-frame-model (model 100 30 :session-id "here")
+    (let ((sent '()))
+      (with-stubbed-fdefinition (nle::start-composer-turn (m text) (push text sent))
+        (setf (nle::status-rows-shown model) '((:text "next" :draft " !important")))
+        (press model :tab)
+        (is (equal " !important" (composer-value model)) "its leading blank")
+        (press model :enter)
+        (is (null (nle::chat-model-dialog model)) "no command view")
+        (is (= 1 (length sent)) "sent as a prompt")))))
+
+(deftest command-draft-effect-comes-in-pictured-with-its-blanks ()
+  ;; A command's answer may set, insert or append a draft (:draft TEXT
+  ;; :how ...), often a model's text: it comes in as a paste and a row's draft
+  ;; do, each control as its Control Picture, its blanks kept.
+  (flet ((answer (how)
+           ;; The draft is ESC [31m, then " red ", as JSON carries it.
+           (nle::decode-json
+            (format nil "{\"effects\":[{\"draft\":\"\\u001b[31m red \",\"how\":\"~a\"}]}"
+                    how)))
+         (pictured (text) (format nil "~a[31m~a" (code-char #x241B) text)))
+    (dolist (how '("set" "insert" "append"))
+      (with-frame-model (model 100 30 :session-id "here")
+        (nle::editor-insert (nle::chat-model-editor model) "ab")
+        (nle::perform-answer-effects model (answer how))
+        (let ((value (composer-value model)))
+          ;; how names which way the draft went in; the box must hold no ESC
+          ;; and the draft's own blanks.
+          (is (not (find #\Escape value)) how)
+          (is (search (pictured " red ") value) how))))))
+
 (deftest status-row-run-line-is-run-by-tab-as-a-bound-chord-runs-it ()
   ;; A row that offers a slash line runs it on the key, the way a chord
   ;; keybinds.json binds runs its line; a row of another session offers
