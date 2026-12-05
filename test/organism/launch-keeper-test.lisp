@@ -85,7 +85,8 @@ spawns pushed onto SPAWNS instead of run."
   ;; A keeper root in a disposable profile can be much longer than /tmp.
   ;; Keep the original 100-file budget, but exercise the path-length cause.
   (let ((root base))
-    (loop while (< (length (namestring root)) 300)
+    ;; Stay under Windows MAX_PATH (260) while keeping paths long enough to exercise allocation.
+    (loop while (< (length (namestring root)) #+win32 180 #-win32 300)
           do (setf root (merge-pathnames "padding-0123456789abcdef/" root)))
     (dotimes (i 100)
       (write-temp-file (merge-pathnames (format nil "d~d/f~d.lisp" (mod i 10) i) root) "x"))
@@ -99,7 +100,9 @@ spawns pushed onto SPAWNS instead of run."
 
 (deftest the-folder-walk-retains-paths-and-unicode-without-visiting-hidden-entries
     (with-temp-trees ((root "walk-names")))
-  (let* ((relative '("plain/file.lisp" "café/é.lisp" "界/🙂.lisp" "界/plain.lisp"))
+  ;; SBCL's Windows :UCS-2LE pathname encoding covers BMP codepoints only.
+  (let* ((relative #+win32 '("plain/file.lisp" "café/é.lisp" "界/汉.lisp" "界/plain.lisp")
+                   #-win32 '("plain/file.lisp" "café/é.lisp" "界/🙂.lisp" "界/plain.lisp"))
          (expected (mapcar (lambda (name) (namestring (merge-pathnames name root))) relative))
          (held '()) (copies '()))
     (dolist (name relative) (write-temp-file (merge-pathnames name root) "x"))
