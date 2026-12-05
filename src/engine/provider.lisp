@@ -541,8 +541,8 @@ calls and answers in text alone."
   "The fields of a catalog provider any reader asks for; the rest are dropped.")
 
 (defparameter *catalog-model-fields*
-  '("name" "limit" "limits" "modalities" "reasoning" "reasoning_options" "release_date" "tool_call"
-    "cost")
+  '("name" "family" "limit" "limits" "modalities" "reasoning" "reasoning_options" "release_date"
+    "tool_call" "cost")
   "The fields of a models.dev model that DECODE-MODELS-CATALOG reads.")
 
 (defun catalog-member-p (path)
@@ -555,9 +555,19 @@ catalog keeps: a provider's *CATALOG-PROVIDER-FIELDS*, a model's
            (member (first path) *catalog-model-fields* :test #'string=)))
     (t t)))
 
-(defun decode-models-catalog (octets &aux (shared (make-hash-table :test 'equal)))
+;;; The family models.dev files a model under ("deepseek-flash",
+;;; "claude-opus") is a fact CATALOG-MODEL has no slot for, and a running image
+;;; cannot grow a structure a slot: each decoded catalog hangs its own table of
+;;; them beside its root, so they go when that catalog does.
+(nlk:define-side-table catalog-families (:weakness :key :synchronized t)
+  "For a decoded models.dev root, an EQ table from each CATALOG-MODEL it holds
+to the family models.dev files it under (MODELS-CATALOG-FAMILY).")
+
+(defun decode-models-catalog (octets &aux (shared (make-hash-table :test 'equal))
+                                          (families (make-hash-table :test 'eq)))
   "The models.dev catalog in OCTETS, each provider kept to
-*CATALOG-PROVIDER-FIELDS* and each of its models a CATALOG-MODEL."
+*CATALOG-PROVIDER-FIELDS* and each of its models a CATALOG-MODEL, its
+families in CATALOG-FAMILIES."
   ;; Decoded through KEEP and REVIVE (DECODE-JSON): the fields no reader asks
   ;; for are passed over, and each model is its CATALOG-MODEL the moment its
   ;; object closes. If decoded whole and compacted after, the document would
@@ -568,24 +578,32 @@ catalog keeps: a provider's *CATALOG-PROVIDER-FIELDS*, a model's
     ;; Prices read as doubles on whichever thread refreshes the catalog: only
     ;; the launch thread binds the format, and a single-float 0.003 is off in
     ;; its eighth digit.
-    (let ((*read-default-float-format* 'double-float))
-     (nlk:decode-json
-     octets
-     :keep #'catalog-member-p
-     :revive (lambda (path entry)
-               (if (and (= 3 (length path)) (string= (second path) "models") (hash-table-p entry))
-                   (make-catalog-model
-                    (json-value entry :text "name")
-                    (catalog-limit entry "context" "input" "context_input")
-                    (catalog-limit entry "output")
-                    (shared (json-value entry :array "modalities" "input"))
-                    (shared (json-value entry :array "modalities" "output"))
-                    (shared (catalog-effort-levels entry))
-                    (json-value entry :boolean "reasoning")
-                    (json-value entry :text "release_date")
-                    (json-value entry :boolean "tool_call")
-                    (shared (catalog-price entry)))
-                   entry))))))
+    (let* ((*read-default-float-format* 'double-float)
+           (root
+             (nlk:decode-json
+              octets
+              :keep #'catalog-member-p
+              :revive (lambda (path entry)
+                        (if (and (= 3 (length path)) (string= (second path) "models") (hash-table-p entry))
+                            (let ((model (make-catalog-model
+                                          (json-value entry :text "name")
+                                          (catalog-limit entry "context" "input" "context_input")
+                                          (catalog-limit entry "output")
+                                          (shared (json-value entry :array "modalities" "input"))
+                                          (shared (json-value entry :array "modalities" "output"))
+                                          (shared (catalog-effort-levels entry))
+                                          (json-value entry :boolean "reasoning")
+                                          (json-value entry :text "release_date")
+                                          (json-value entry :boolean "tool_call")
+                                          (shared (catalog-price entry))))
+                                  (family (json-value entry :text "family")))
+                              (when family
+                                (setf (gethash model families) (shared family)))
+                              model)
+                            entry)))))
+      (when (hash-table-p root)
+        (setf (catalog-families root) families))
+      root)))
 
 (defun models-catalog-table ()
   "The parsed models.dev root object, memoized on (path, size, mtime); NIL
@@ -733,6 +751,16 @@ namespace carries one, else the first namespace in provider-id order."
   (let ((rows (models-catalog-rows (or model-id ""))))
     (or (cdr (find provider rows :key #'car :test #'equal))
         (cdr (first rows)))))
+
+(defun models-catalog-family (model-id &optional provider &aux (root (models-catalog-table)))
+  "The family models.dev files MODEL-ID under (\"deepseek-flash\"), read from
+the row MODELS-CATALOG-ENTRY lands on for PROVIDER; NIL where no row is, or
+the row names none."
+  ;; A model a seller renames keeps its family: nodecode-cyber-v1 is filed
+  ;; under deepseek-flash, though its id spells no DeepSeek.
+  (let ((families (and (hash-table-p root) (catalog-families root)))
+        (entry (models-catalog-entry model-id provider)))
+    (and families entry (values (gethash entry families)))))
 
 (defun catalog-limit (entry &rest keys)
   "The first of KEYS ENTRY carries as an integer, within limit then limits —
