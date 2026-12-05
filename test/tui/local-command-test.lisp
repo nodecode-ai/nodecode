@@ -10,6 +10,11 @@
 ;;;;   3. Enter in the view puts the command and its output in the composer,
 ;;;;      its exit status when not 0.
 ;;;;   4. Ctrl+X stops a running command, and so does closing the view.
+;;;;   5. A line keeps its first *LOCAL-COMMAND-LINE-CHARACTERS*, the rest
+;;;;      counted, so one endless line holds the shell no more than many do.
+;;;;   6. The part of a line left out still goes through the sanitizer, so
+;;;;      a terminal string it ends cannot swallow the lines after it.
+;;;;   7. A blank output line stays a blank row.
 
 (in-package #:nodecode.test)
 
@@ -59,6 +64,60 @@ LOCAL-COMMAND, or NIL when it did not end within SECONDS."
     (type-string model "!" :enter)
     (is (null (nle::chat-model-dialog model)))
     (is (equal "!" (composer-value model)))))
+
+(deftest local-command-keeps-a-long-line-cut ()
+  (with-frame-model (model 100 30 :session-id "bang")
+    (let ((nle::*local-command-line-characters* 10))
+      (type-string model "!printf 'abcdefghijklmnopqrstuvwxyz\\nok'" :enter))
+    (let* ((dialog (nle::chat-model-dialog model))
+           (bang (await-local-command model))
+           (shown (mapcar #'nle::picker-row-label (nle::picker-dialog-rows dialog))))
+      (is bang "it ended")
+      ;; The head of the long line, the rest counted; the next line whole.
+      (is (equal '("abcdefghij… [+16 characters left out]" "ok") shown))
+      (press model :enter)
+      ;; Enter attaches the cut line as the view shows it.
+      (is (equal (format nil "$ printf 'abcdefghijklmnopqrstuvwxyz\\nok'~%abcdefghij… [+16 characters left out]~%ok")
+                 (composer-value model)))))
+  (with-frame-model (model 100 30 :session-id "bang")
+    (type-string model "!head -c 3000000 /dev/zero | tr '\\000' a" :enter)
+    (let* ((dialog (nle::chat-model-dialog model))
+           (bang (await-local-command model :seconds 30))
+           (shown (mapcar #'nle::picker-row-label (nle::picker-dialog-rows dialog))))
+      (is bang "three million characters on one line end")
+      ;; One line, its head kept.
+      (is (equal (list (format nil "~a… [+~d characters left out]"
+                               (make-string nle::*local-command-line-characters* :initial-element #\a)
+                               (- 3000000 nle::*local-command-line-characters*)))
+                 shown)))))
+
+(deftest local-command-cut-text-still-ends-its-terminal-string ()
+  ;; The title string opens inside the kept head and closes in the part
+  ;; left out: only the sanitizer's seeing that part ends it.
+  (with-frame-model (model 100 30 :session-id "bang")
+    (let ((nle::*local-command-line-characters* 10))
+      (type-string model "!printf 'abcdefgh\\033]0;title\\007tail\\nok\\n'" :enter))
+    (let* ((dialog (nle::chat-model-dialog model))
+           (bang (await-local-command model))
+           (shown (mapcar #'nle::picker-row-label (nle::picker-dialog-rows dialog))))
+      (is bang "it ended")
+      ;; The line after the cut one is shown, and attached.
+      (is (equal '("abcdefghta… [+2 characters left out]" "ok") shown))
+      (press model :enter)
+      (is (equal (format nil "$ printf 'abcdefgh\\033]0;title\\007tail\\nok\\n'~%abcdefghta… [+2 characters left out]~%ok")
+                 (composer-value model))))))
+
+(deftest local-command-keeps-a-blank-line ()
+  (with-frame-model (model 100 30 :session-id "bang")
+    (type-string model "!printf 'a\\n\\nb\\n'" :enter)
+    (let* ((dialog (nle::chat-model-dialog model))
+           (bang (await-local-command model))
+           (shown (mapcar #'nle::picker-row-label (nle::picker-dialog-rows dialog))))
+      (is bang "it ended")
+      (is (equal '("a" "" "b") shown) "the blank line between them")
+      (press model :enter)
+      ;; Attached as it was written.
+      (is (equal (format nil "$ printf 'a\\n\\nb\\n'~%a~%~%b") (composer-value model))))))
 
 (deftest local-command-stops-on-ctrl-x-and-on-close ()
   (with-frame-model (model 100 30 :session-id "bang")

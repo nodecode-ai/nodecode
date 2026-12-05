@@ -127,7 +127,7 @@ A turn is one prompt and the work the model does to answer it. One turn runs per
 
 | In the view | Does |
 | --- | --- |
-| The rows | Its output as it comes, colours and cursor moves removed, its last 2,000 lines kept. The header says `running`, then how it ended: `exit 0`, `exit 2`, `stopped`. |
+| The rows | Its output as it comes, colours and cursor moves removed, its last 2,000 lines kept, each its first 2,000 characters and a count of the rest. The header says `running`, then how it ended: `exit 0`, `exit 2`, `stopped`. |
 | Enter, once it ended | Puts the command and its output in the composer, `[exit N]` last when N is not 0, as a `[Paste #N]` past the paste size. Send it with a question, or clear it. |
 | Ctrl+X | Stops it, and everything it started. |
 | Esc | Closes the view, and stops it when it still runs. |
