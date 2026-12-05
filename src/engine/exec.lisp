@@ -454,9 +454,17 @@ and every EXEC-UPDATE of it carries."
   ;; Who stopped it, once someone did (EXEC-STOP-PROCESS): (:BY BY :REASON
   ;; WHY :AT WHEN :END OFFSET), END how far its output ran then. The first
   ;; stop is the one a card names.
-  (stopped nil))
+  (stopped nil)
+  ;; Process-owned cancellation wakers (same lock+live contract as
+  ;; NLK::CALL-WITH-CANCELLATION-WAKER) fired by EXEC-STOP-PROCESS.
+  (wakers-lock (bt2:make-lock :name "exec-process-wakers") :read-only t)
+  (wakers nil))
 
 (nlk:access (process exec-process))
+
+(defvar *current-exec-process* nil
+  "The registry entry of the evaluation running on this thread, bound for
+the eval thread's whole life.")
 
 (defun exec-total-len (process) (+ process.base-offset (fill-pointer process.output)))
 
@@ -529,39 +537,60 @@ envelope and the harness will wake the session with the result."
 
 ;;; --- append / stop / reclaim ------------------------------------------------
 
-(defun exec-stop-process (process &key hard message by reason &aux (thread process.wait-thread))
-  "Abort a background evaluation: by default the BACKGROUND-EVAL-INTERRUPT
-condition injected into its thread; with HARD, thread termination
-(SB-THREAD's abort unwinds past every handler, the guarantee a form that
-swallows the soft interrupt condition forces). BY names who stopped it --
-:OPERATOR from a surface, :TURN when its turn was cancelled for REASON,
-:SHUTDOWN, :MODEL through (eval-interrupt) -- for the card that closes it."
-  ;; MESSAGE, when given, is the value the soft abort exits with in place of
-  ;; the verb's own text. Never under the registry lock (a shutdown holds it
-  ;; here): the stop is one slot, set once.
-  (when (and by (null process.stopped) (eq :running process.status))
-    (setf process.stopped (list :by by :reason reason :at (get-internal-real-time)
-                                :end (exec-total-len process))))
-  (if hard
-      (when (and thread (bt2:thread-alive-p thread))
-        (nlk:terminate-thread-safely thread))
-      ;; Only a still-running eval takes the abort (INTERRUPT-RUNNING).
-      (interrupt-running process (lambda ()
-                                   (apply #'error 'background-eval-interrupt
-                                          (and message (list :message message)))))))
+(defun eval-stop-message (process)
+  "The text a consumed stop leaves as PROCESS's value."
+  (or (getf process.stopped :message)
+      "ERROR: evaluation aborted by (eval-interrupt)"))
 
-(defun interrupt-running (process fn &key (within 2) &aux (thread process.wait-thread))
-  ;; FN on PROCESS's evaluating thread while that lives => the thread. The
-  ;; interruption may land after the eval completed but before its thread
-  ;; exits; signalling then would unwind outside the lifecycle's handler, so
-  ;; FN runs there only while the evaluation still runs. Delivered where its
-  ;; unwind strands no C library's lock (INTERRUPT-THREAD-SAFELY, WITHIN).
-  (when (and thread (bt2:thread-alive-p thread))
-    (ignore-errors
-     (nlk:interrupt-thread-safely
-      thread (lambda () (when (eq :running process.status) (funcall fn)))
-      :within within))
-    thread))
+(defun call-with-exec-stop-waker (process waker thunk)
+  "Register WAKER on background eval PROCESS while THUNK runs. A stop already
+pending calls WAKER before THUNK. EXEC-STOP-PROCESS calls each registered
+waker outside the waker lock, after PROCESS.STOPPED is set, and never after
+THUNK's extent has ended."
+  (if (or (null process) (not (functionp waker)))
+      (funcall thunk)
+      (let ((entry (nlk::make-waker-entry waker))
+            (run nil))
+        (bt2:with-lock-held ((exec-process-wakers-lock process))
+          (if (exec-process-stopped process)
+              (setf run t)
+              (push entry (exec-process-wakers process))))
+        (when run (nlk::run-waker-entry entry))
+        (unwind-protect (funcall thunk)
+          (bt2:with-lock-held ((exec-process-wakers-lock process))
+            (setf (exec-process-wakers process)
+                  (remove entry (exec-process-wakers process) :count 1)))
+          (bt2:with-lock-held ((nlk::waker-entry-lock entry))
+            (setf (nlk::waker-entry-live entry) nil))))))
+
+(defun exec-stop-process (process &key hard message by reason)
+  "Request that PROCESS stop at its next owned boundary. HARD is ignored:
+a live thread is never terminated, and a refusal is not an exit. BY names
+who asked -- :OPERATOR from a surface, :TURN when its turn was cancelled
+for REASON, :SHUTDOWN, :MODEL through (eval-interrupt) -- for the card that
+closes it once the owned work has actually returned. The first request sticks."
+  ;; MESSAGE, when given, is the value the consumed stop exits with. Never
+  ;; under the registry lock: the stop and waker list share WAKERS-LOCK so a
+  ;; waker registered concurrently with a stop never misses its wakeup.
+  (declare (ignore hard))
+  (let ((wakers nil))
+    (bt2:with-lock-held ((exec-process-wakers-lock process))
+      (when (and by (null process.stopped) (eq :running process.status))
+        (setf process.stopped (list :by by :reason reason :message message
+                                    :at (get-internal-real-time)
+                                    :end (exec-total-len process))))
+      (when process.stopped
+        (setf wakers (shiftf (exec-process-wakers process) nil))))
+    (dolist (entry wakers)
+      (nlk::run-waker-entry entry)))
+  (exec-notify-change (exec-registry-instance))
+  process)
+
+(defun interrupt-running (process fn &key (within 2))
+  "Refuse to inject FN into PROCESS. A stop is a request consumed at an
+owned boundary; WITHIN is retained and ignored. => NIL."
+  (declare (ignore process fn within))
+  nil)
 
 ;;; --- the runaway probe -------------------------------------------------------
 ;;; Without this, a recursion that allocates on every call would overflow the
@@ -629,24 +658,12 @@ none repeats: the name of the recursion, for the verdict."
                 (most-present (sb-di::signal-context-frame
                                (sb-alien:alien-sap (sb-di::nth-interrupt-context (1- index)))))))))))
 
-(defun scan-eval-runaways (registry &aux (backgrounded '()))
-  "The watcher's pass over the running evaluations: interrupt each live
-evaluating thread with the probe — the registry's backgrounded processes,
-and the threads evaluating a snippet in place, which no registry holds."
-  ;; Never signals here — a thread that exited between the listing and the
-  ;; interrupt is not an event.
-  (dolist (process (bt2:with-lock-held (registry.lock) (copy-list registry.processes)))
-    ;; only a still-running evaluation takes the verdict (INTERRUPT-RUNNING)
-    (when (eq :running process.status)
-      (when-let (thread (interrupt-running process 'eval-runaway-thread-probe :within 0))
-        (push thread backgrounded))))
-  ;; A synchronous snippet has no process; its thread carries the evaluation
-  ;; itself. Skip one already probed above as a background eval's thread.
-  (dolist (thread (guarded-evaluating-threads))
-    (unless (member thread backgrounded)
-      ;; One delivery: a probe that lands inside C code skips this pass.
-      (ignore-errors
-       (nlk:interrupt-thread-safely thread #'eval-runaway-thread-probe :within 0)))))
+(defun scan-eval-runaways (registry)
+  "Observe REGISTRY's running evaluations without injecting an unwind.
+An interrupted program counter cannot prove a foreign caller released its
+locks, so this pass neither interrupts nor reports anyone stopped."
+  (declare (ignore registry))
+  nil)
 
 (defun control-stack-usage (&aux (sp (sb-sys:sap-int (sb-vm::current-sp)))
                                  (thread sb-thread:*current-thread*)
@@ -749,53 +766,39 @@ its evaluation.")
 (defparameter *eval-guard-interval-seconds* 0.2
   "Seconds between runaway passes.")
 
+(defvar *eval-stop-reason* nil
+  "NIL, or a one-element list whose car a pending observational stop writes.
+The after-GC hook sets :HEAP there. It never unwinds the thread that collected.")
+
 (defun eval-runaway-gc-hook ()
-  "Run after every collection, on the thread that triggered it."
-  ;; A poll cannot win this race: the fatal error is "Heap exhausted during
-  ;; garbage collection", so the image dies inside the collection, and between
-  ;; one sample and the next a recursion that conses can cross the whole
-  ;; remaining space. After a collection the number is exact and the moment is
-  ;; the right one — what is still live is what the evaluation is holding, and
-  ;; if that is already past the soft fraction no later collection will save
-  ;; it. Only a thread evaluating a snippet is unwound; any other thread that
-  ;; happens to collect just returns. IGNORE-ERRORS guards the LOOKUP only.
-  ;; Wrapping the signal in it too would swallow the very condition the hook
-  ;; exists to raise, and the image would still die.
-  (when-let (verdict (ignore-errors
-                      (let ((heap (sb-kernel:dynamic-usage))
-                            (cap (sb-ext:dynamic-space-size)))
-                        (when (and (> heap (* *eval-heap-soft-fraction* cap))
-                                   (bt2:with-lock-held (*eval-guard-lock*)
-                                     (member (bt2:current-thread) *evaluating-threads*)))
-                          (format nil "heap runaway: ~:d MB of ~:d MB still live after a collection during this evaluation — unwound before heap exhaustion, which is fatal inside a collection and takes the image. Hold less at once."
-                                  (floor heap 1048576) (floor cap 1048576))))))
-    (error 'eval-runaway :what verdict)))
+  "After a collection, mark a pending heap stop when this thread is evaluating.
+=> NIL. No root (*EVAL-STOP-REASON* not a cons) is inert. A nested call is not
+an owned cancellation boundary: the mark is pending until that boundary
+consumes a stop request, and this hook does not create one."
+  (unless (consp *eval-stop-reason*)
+    (return-from eval-runaway-gc-hook nil))
+  (when (ignore-errors
+         (let ((heap (sb-kernel:dynamic-usage))
+               (cap (sb-ext:dynamic-space-size)))
+           (and (> heap (* *eval-heap-soft-fraction* cap))
+                (bt2:with-lock-held (*eval-guard-lock*)
+                  (member (bt2:current-thread) *evaluating-threads*)))))
+    (setf (car *eval-stop-reason*) :heap))
+  nil)
 
 (defun ensure-eval-guard ()
-  "Start the runaway watcher if it is not already running, and answer its
-worker."
-  ;; Idempotent and cheap enough to call at the head of every evaluation: the
-  ;; common path is one lock hold and a live-thread test.
-  (bt2:with-lock-held (*eval-guard-lock*)
-    ;; The hook is the guard that matters for the heap; the watcher below
-    ;; still catches a control-stack runaway and a leak that never collects.
-    (pushnew 'eval-runaway-gc-hook sb-ext:*after-gc-hooks*)
-    (if (and *eval-guard-worker*
-             (ignore-errors (bt2:thread-alive-p (worker-thread *eval-guard-worker*))))
-        *eval-guard-worker*
-        (setf *eval-guard-worker*
-              (worker-start "eval-guard"
-                            (lambda ()
-                              (ignore-errors (scan-eval-runaways (exec-registry-instance))))
-                            :wake (lambda () *eval-guard-interval-seconds*))))))
+  "Register the observational after-GC hook. No watcher thread is started:
+a probe cannot prove an unwind safe, so none is injected."
+  (pushnew 'eval-runaway-gc-hook sb-ext:*after-gc-hooks*)
+  nil)
 
 (defun call-with-evaluation-guarded (thunk)
-  "Run THUNK with this thread on the guarded list and the watcher running."
-  ;; The list entry is removed on every exit, normal or not.
+  "Run THUNK with this thread on the observational list. No watcher starts."
+  ;; An outer *EVAL-STOP-REASON* is kept, so a test's preallocated cell is
+  ;; the one the hook writes. The list entry is removed on every exit.
   (ensure-eval-guard)
   (let ((self (bt2:current-thread))
-        ;; Bound outside the UNWIND-PROTECT, so it still holds while a
-        ;; verdict's unwind runs the cleanups inside.
+        (*eval-stop-reason* (if (consp *eval-stop-reason*) *eval-stop-reason* (list nil)))
         (*runaway-climb* (list nil)))
     (bt2:with-lock-held (*eval-guard-lock*)
       (push self *evaluating-threads*))
@@ -826,12 +829,14 @@ worker."
   (exec-notify-change registry))
 
 (defun exec-destroy-process (process)
-  "Reclamation once the process left the registry list: never called with
-the registry lock held (it joins the wait thread)."
+  "Join PROCESS once it has exited. A still-running evaluation is asked to
+stop and retained: its handle is not dropped, and this returns NIL."
   (when (eq :running process.status)
-    (exec-stop-process process :hard t))
+    (exec-stop-process process :by :shutdown)
+    (return-from exec-destroy-process nil))
   (when-let (thread (shiftf process.wait-thread nil))
-    (ignore-errors (bt2:join-thread thread))))
+    (ignore-errors (bt2:join-thread thread)))
+  t)
 
 ;;; --- parked waits -----------------------------------------------------------
 
@@ -855,7 +860,13 @@ WAKE-EXEC-SESSION, or — when CURSOR is given — output arrives past it, or it
              (lambda (&aux (process (exec-find-locked registry id)))
                (or (exec-park-ready-locked process cursor)
                    ;; a wake is one-shot: taken as it is read
-                   (shiftf process.wake-pending nil)))))
+                   (shiftf process.wake-pending nil)
+                   ;; A turn cancel is a request, read at this owned wait.
+                   ;; The evaluating thread is not unwound.
+                   (and *current-exec-process*
+                        (exec-process-stopped *current-exec-process*))
+                   (and *current-durable-turn*
+                        (nlk:turn-cancellation-requested-p *current-durable-turn*))))))
 
 (defun exec-park-ready-locked (process cursor)
   "Whether a park on PROCESS has what it waits for: PROCESS gone or exited,
@@ -1136,11 +1147,12 @@ retained buffer as one chunk at the ring base."
 ;;; --- listing and shutdown ---------------------------------------------------
 
 (defun terminate-all-execs (registry)
-  "Abort every still-running evaluation."
-  ;; Gateway shutdown calls this so no background work outlives the image that
-  ;; owns it.
-  (do-registry (process registry)
-    when (eq :running process.status) do (exec-stop-process process :hard t :by :shutdown)))
+  "Ask every still-running evaluation to stop. The request is recorded
+outside the registry lock: notifying waiters takes that lock."
+  (dolist (process (bt2:with-lock-held ((exec-registry-lock registry))
+                     (remove-if-not (lambda (process) (eq :running process.status))
+                                    registry.processes)))
+    (exec-stop-process process :by :shutdown)))
 
 (defun exec-await-all-exits (registry &key (timeout-seconds 5))
   "Block until no registered process still reports :RUNNING, or
@@ -1154,13 +1166,17 @@ TIMEOUT-SECONDS."
                (loop for process in registry.processes never (eq :running process.status)))))
 
 (defun destroy-all-execs (registry)
-  "Empty the registry and reclaim every process — the Registry.deinit half
-of the Zig shutdown contract, which the image-lifetime DEFGLOBAL registry
-otherwise never performs across gateway restarts: remove every entry under
-the lock, then kill/join/close outside it (EXEC-DESTROY-PROCESS joins the
-wait thread and must not hold the lock)."
-  ;; Callers own the durable exit-fact ordering: collect the final updates
-  ;; BEFORE this forgets the exits.
+  "Reclaim evaluations that have exited. A still-running one is asked to
+stop and retained, and this returns NIL: its registry entry and thread
+handle stay owned until the owned work returns. Callers that need the
+exits first use EXEC-AWAIT-ALL-EXITS."
+  (let ((live (bt2:with-lock-held ((exec-registry-lock registry))
+                (remove-if-not (lambda (process) (eq :running process.status))
+                               registry.processes))))
+    (dolist (process live)
+      (exec-stop-process process :by :shutdown))
+    (when live
+      (return-from destroy-all-execs nil)))
   (mapc #'exec-destroy-process
         (bt2:with-lock-held ((exec-registry-lock registry))
           (prog1 registry.processes
@@ -1210,12 +1226,14 @@ turn's budget has left (meter.lisp BUDGET-REMAINING-MS), nor under 50 ms."
   (:report "background evaluation interrupted by (eval-interrupt)")
   ;; A SERIOUS-CONDITION that is not an ERROR — the SB-EXT:TIMEOUT lesson: the
   ;; form's own (handler-case ... (error ...)) arms and the eval snippet's text
-  ;; arms must not swallow the abort on its way out. A form that traps this
-  ;; anyway is answered by EVAL-INTERRUPT :FORCE, which terminates the thread.
-  ;; MESSAGE is the value the aborted evaluation exits with — the verb's own
+  ;; arms must not swallow the abort on its way out. Nothing sends it into a
+  ;; live thread any more: EVAL-INTERRUPT, with or without :FORCE, records a
+  ;; stop that the evaluation consumes at an owned boundary, and no thread is
+  ;; terminated. MESSAGE is the value the aborted evaluation exits with — the verb's own
   ;; text by default, the cancel's when the turn that spawned it was cut.
   (:documentation
-   "EVAL-INTERRUPT's soft abort, injected into the evaluating thread."))
+   "The abort an evaluation exits with when it signals this itself. EVAL-INTERRUPT
+never injects it: a stop is a request the evaluation consumes."))
 
 ;;; The two streams that stand in for a terminal: this eval's output, and the
 ;;; TUI's *ERROR-OUTPUT* (cli/entry.lisp TUI-ERROR-STREAM). Each is a line buffer
@@ -1298,9 +1316,6 @@ observe the exit immediately."
 ;;; (SH ...) registers its live child here so
 ;;; the liveness scan can see the OS process a parked evaluation is actually
 ;;; waiting on. NIL on every other thread.
-(defvar *current-exec-process* nil
-  "The registry entry of the evaluation running on this thread, bound for
-the eval thread's whole life.")
 
 (defun snippet-backgrounded-p ()
   "Whether the evaluating snippet outlived its eval call: the call handed it
@@ -1325,26 +1340,29 @@ running evaluation's live preview, which the model's next look at it reads
              ;; what the form printed lands before its exit; a no-op once flushed
              (ignore-errors (flush-line-output stream))
              (finish-background-eval registry process exit-code value metadata)))
-      (unwind-protect
-          (handler-case
-              (multiple-value-bind (value-text error-p metadata)
-                  (funcall thunk stream)
-                (flush-line-output stream)
-                (finish (if error-p 1 0) value-text metadata))
-            (background-eval-interrupt (interrupt)
-              (finish 130 (background-eval-interrupt-message interrupt)))
-            ;; The last-resort net. EVAL-FORM-PRINTED already answers form
-            ;; errors as text; what lands here is the seam's own failure —
-            ;; a condition whose report re-signals when printed, or a cancel
-            ;; re-signaled with no worker unwind above it. Nothing may escape
-            ;; this thread: under --disable-debugger an unhandled condition
-            ;; in any thread quits the whole image (gateway.lisp invariant).
-            (serious-condition (c)
-              (finish 1 (format nil "ERROR: ~a" (nlk:safe-condition-report c)))))
-        ;; A terminated thread (EVAL-INTERRUPT :FORCE) unwinds through here
-        ;; without reaching either arm above; after either, the exit is already
-        ;; set and FINISH-BACKGROUND-EVAL leaves it as it is.
-        (finish 130 "ERROR: evaluation terminated")))))
+      (flet ((stopped-p () (and process.stopped (eq :running process.status))))
+        (unwind-protect
+            (handler-case
+                (if (stopped-p)
+                    (finish 130 (eval-stop-message process))
+                    (multiple-value-bind (value-text error-p metadata)
+                        (funcall thunk stream)
+                      (flush-line-output stream)
+                      (if (stopped-p)
+                          (finish 130 (eval-stop-message process))
+                          (finish (if error-p 1 0) value-text metadata))))
+              (background-eval-interrupt (interrupt)
+                (finish 130 (background-eval-interrupt-message interrupt)))
+              ;; The last-resort net. A condition that escapes the snippet is
+              ;; answered as text. A stop requested while that happened is
+              ;; still a stop, not a failure. Nothing may escape this thread.
+              (serious-condition (c)
+                (if (stopped-p)
+                    (finish 130 (eval-stop-message process))
+                    (finish 1 (format nil "ERROR: ~a" (nlk:safe-condition-report c))))))
+          ;; Reached only if the thread was unwound without finishing. A
+          ;; consumed stop has already set the exit, and this leaves it.
+          (finish 130 "ERROR: evaluation terminated"))))))
 
 (defun spawn-background-eval (registry form thunk
                               &key (session-id "local") turn-id
@@ -1385,6 +1403,9 @@ running evaluation's live preview, which the model's next look at it reads
         (append (list :id id
                       :status (getf snapshot :status)
                       :output (getf snapshot :output))
+                (when (and process.stopped (eq :running (getf snapshot :status)))
+                  (list :stop-pending t
+                        :note "stop requested; this evaluation keeps running until its owned work returns"))
                 ;; A running one's (sh ...) child is mid-command: what it wrote
                 ;; since the last look, the only word of it before its exit.
                 (when-let (shell (and (eq :running (getf snapshot :status))
@@ -1548,8 +1569,10 @@ YIELD-MS, the calling eval's yield_time_ms when unset."
 
 (defun eval-interrupt (id &key force &aux (registry (exec-registry-instance))
                                           (process (find-background-eval registry id)))
-  "Abort background eval ID: the soft interrupt condition by default, thread
-termination with FORCE (for a form that traps the condition)."
+  "Ask background eval ID to stop. The request is consumed at an owned
+boundary: a waker its wait registered (socket, child group, host wait), or
+its return. FORCE is accepted and means the same: no thread is terminated,
+and a form that never returns keeps running until the gateway restarts."
   ;; Waits briefly for the exit, then returns what EVAL-STATUS returns.
   (when (and process (eq :running process.status)) (exec-stop-process process :hard force :by :model))
   (when process (exec-park-until registry id 2000))
@@ -2016,7 +2039,7 @@ yield-and-background lifecycle."
                             ;; what its (sh ...) child wrote so far: a
                             ;; command's capture is its value, read at exit
                             :opt "shell_output" (getf snapshot :shell-output)
-                            "message" "Form is still evaluating in the background. Do not wait for it: go on with anything else, or end your turn - when the evaluation exits, the harness reads it for you with an (eval-status ID) call whose result carries its remaining output and value: in this turn, after the calls running then, or, once the turn has ended, in a turn that wakes this session. Meanwhile (eval-status ID) is one non-blocking look, :SHELL-OUTPUT in it what its (sh ...) child wrote since the last; (list-evals) lists evaluations; (eval-interrupt ID) aborts one ((eval-interrupt ID :force t) if it traps the soft abort). (eval-await ID) parks at most the yield_time_ms of the call it runs in (30000 when unset), and only when a short wait beats ending the turn - never park a long window.")))))))
+                            "message" "Form is still evaluating in the background. Do not wait for it: go on with anything else, or end your turn - when the evaluation exits, the harness reads it for you with an (eval-status ID) call whose result carries its remaining output and value: in this turn, after the calls running then, or, once the turn has ended, in a turn that wakes this session. Meanwhile (eval-status ID) is one non-blocking look, :SHELL-OUTPUT in it what its (sh ...) child wrote since the last; (list-evals) lists evaluations; (eval-interrupt ID) asks one to stop - it ends once its owned work returns; :force t changes nothing and never kills the thread. (eval-await ID) parks at most the yield_time_ms of the call it runs in (30000 when unset), and only when a short wait beats ending the turn - never park a long window.")))))))
             ;; A cancel that cut this call takes its evaluation with it.
             ;; The cancel reaches a parked call as the worker's unwind
             ;; (WITH-CANCELLABLE-WAIT's throw) or as the park's wake, and
@@ -2024,8 +2047,8 @@ yield-and-background lifecycle."
             ;; on its own thread with its shell children under it. Left
             ;; alone it would run to its own end and nothing would ever
             ;; read the value: a cancelled turn's exits wake nobody. The
-            ;; soft abort is what (eval-interrupt) sends, and SH's unwind
-            ;; kills the child tree; the watcher's exit fact closes the
+            ;; stop request is what (eval-interrupt) records; SH's waker
+            ;; signals the child group and its cleanup kills the tree; the watcher's exit fact closes the
             ;; row with the cancel's own text. Only this call's
             ;; evaluation: one handed off at an earlier yield window was
             ;; reported to the model as background and stays that way.
@@ -2116,6 +2139,47 @@ children files on Linux, through one process table elsewhere."
                        (push child next))))
                  (setf frontier next))))
     (nreverse found)))
+
+(defun proc-start-ticks (pid)
+  "PID's start time in clock ticks since boot (/proc stat field 22), or NIL:
+with the pid, what tells a process from a later one given its number."
+  #+linux
+  (when-let (text (proc-text (format nil "/proc/~d/" pid) "stat"))
+    (let ((fields (ppcre:split "\\s+" (subseq text (1+ (or (position #\) text :from-end t) -1))))))
+      (ignore-errors (parse-integer (nth 20 fields)))))
+  #-linux (progn pid nil))
+
+(defun signal-shell-tree (pid &key (grace 0.2))
+  "Ask the tree of PID, this image's unreaped (sh ...) child, to exit: SIGTERM
+to each descendant and its group, enumerated before any dies, then to PID and
+its group; after GRACE, SIGKILL to whatever of it is still there. The session
+wrapper (setsid) may fork, and the command then leads a session of its own
+that a signal to PID's group never reaches. A descendant is signalled only
+while its start time is the one enumerated, so a number freed and handed out
+again meanwhile is left alone; PID is unreaped, so its number is still its."
+  #-linux (nlk::signal-child-group pid :grace grace)
+  #+linux
+  (let ((tree (loop for child in (proc-descendants pid)
+                    for start = (proc-start-ticks child)
+                    when start collect (cons child start))))
+    (labels ((same-p (entry) (eql (cdr entry) (proc-start-ticks (car entry))))
+             (running-p (id) (and (pid-live-p id) (not (eql #\Z (proc-state id)))))
+             (hit (signal)
+               (dolist (entry tree)
+                 (when (same-p entry)
+                   (ignore-errors (sb-posix:kill (- (car entry)) signal))
+                   (ignore-errors (sb-posix:kill (car entry) signal))))
+               (ignore-errors (sb-posix:kill (- pid) signal))
+               (ignore-errors (sb-posix:kill pid signal))))
+      (hit sb-posix:sigterm)
+      (loop with deadline = (+ (get-internal-real-time)
+                               (round (* grace internal-time-units-per-second)))
+            while (and (or (running-p pid) (some #'same-p tree))
+                       (< (get-internal-real-time) deadline))
+            do (sleep 0.02))
+      (when (or (running-p pid) (some #'same-p tree))
+        (hit sb-posix:sigkill))))
+  t)
 
 (defun kill-process-tree (pid)
   "SIGKILL PID's whole tree: the descendants enumerated BEFORE any of them
@@ -2282,6 +2346,8 @@ after N s] line."
     (return-from sh
       (values "ERROR: patch payload rejected by sh; write the change with (edit path old new) or (write-file path text), the text in strings" 2)))
   (let ((snippet *current-exec-process*))
+    (when (and snippet (exec-process-stopped snippet))
+      (return-from sh (values "" 130)))
     ;; SPAWN-PROGRAM, not a fork of this image: a command costs the kernel a
     ;; spawn whatever the heap weighs (os.lisp). Stderr joins stdout in the
     ;; child, so one stream carries both in the order they were written.
@@ -2310,7 +2376,16 @@ after N s] line."
                          (kill-process-tree pid)
                          (ignore-errors (wait-for-child pid process)))
                        (ignore-errors (close output-stream)))
-          (bind (((captured cut) (slurp-bounded output-stream *sh-capture-limit* *sh-chunk*)))
+          (bind (((captured cut)
+                  (let ((kill-tree (lambda () (signal-shell-tree pid))))
+                    (nlk::call-with-cancellation-waker
+                     *current-durable-turn*
+                     kill-tree
+                     (lambda ()
+                       (call-with-exec-stop-waker
+                        snippet
+                        kill-tree
+                        (lambda () (slurp-bounded output-stream *sh-capture-limit* *sh-chunk*))))))))
             ;; The tree goes before the wait: a child still writing into a pipe
             ;; nobody reads would block there forever, and the wait with it.
             (when (and cut (pid-live-p pid)) (kill-process-tree pid))
@@ -2368,14 +2443,16 @@ and output, its last 4,000 characters."
          (timeout (max 0 (min +wait-until-max-timeout-ms+ (round timeout-ms))))
          (started (get-internal-real-time))
          (deadline (deadline-after (/ timeout 1000)))
-         (turn (and (null *current-exec-process*) *current-durable-turn*))
+         (snippet *current-exec-process*)
+         (turn (and (null snippet) *current-durable-turn*))
          (attempts 0)
          (output "")
          (status nil))
     (labels ((left-seconds ()
                (/ (max 0 (- deadline (get-internal-real-time))) internal-time-units-per-second))
              (cancelled-p ()
-               (and turn (nlk:turn-cancellation-requested-p turn)))
+               (or (and snippet (not (null (exec-process-stopped snippet))))
+                   (and turn (nlk:turn-cancellation-requested-p turn))))
              (answer (verdict &aux (cut (- (length output) 4000)))
                (list :status verdict
                      :attempts attempts
@@ -2391,6 +2468,7 @@ and output, its last 4,000 characters."
           (let ((*executing-tool-call-id* nil))
             (sh command :directory directory :timeout (max 1 (ceiling (left-seconds))))))
         (incf attempts)
+        (when (cancelled-p) (return (answer :interrupted)))
         (when (eql 0 status) (return (answer :matched)))
         (let ((pause (min (/ interval 1000) (left-seconds))))
           (unless (plusp pause) (return (answer :timeout)))
