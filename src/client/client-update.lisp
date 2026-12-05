@@ -693,16 +693,16 @@ caller. Both return headers. Refusals use the same closed, structured error lane
            :detail "no gateway endpoint is published yet"))
   (multiple-value-bind (response status headers)
       ;; Bounded, always: an endpoint that stops answering must cost a caller
-      ;; seconds, never dexador's unbounded default read wait. The localhost
-      ;; control connection is pooled; the save-hook guard in provider.lisp's
-      ;; connection-reuse block keeps pooled sockets out of any dumped core.
+      ;; seconds, never dexador's unbounded default read wait. Loopback control
+      ;; calls do not keep pooled HTTP sockets open across 96+ shells (which
+      ;; otherwise pin gateway workers for the 75s read-timeout window).
       ;; The body is read as octets, the form the JSON reader walks: read as
       ;; text it was decoded to characters and encoded back before the walk.
       (nlk:http method (format nil "http://127.0.0.1:~d~a" port path)
                 :headers `(("content-type" . "application/json")
                            ,@(and token `(("authorization" . ,(format nil "Bearer ~a" token)))))
                 :content (if (hash-table-p body) (encode-json-object body) body)
-                :connect-timeout connect-timeout :timeout read-timeout :pool t
+                :connect-timeout connect-timeout :timeout read-timeout :pool nil
                 :binary t :stream stream)
     (when (and (or stream raw) (= status 200))
       (return-from gateway-http-session-request (values response headers)))
@@ -962,6 +962,26 @@ to take. One file read (NLK:GATEWAY-INSTALLED-P); no process spawned."
   (and (equal (namestring (merge-pathnames store-path))
               (namestring (merge-pathnames nlk::*default-store-path*)))
        (nlk:gateway-installed-p)))
+
+(defun shell-may-own-store-p (store-path)
+  "Whether a TUI shell may start a foreground `serve' organism for STORE-PATH.
+A store supervised by an installed gateway unit is strictly attach-only: even
+across Result=watchdog or >60s outages, the service manager owns the store and
+shells must wait for its published endpoint rather than hijacking history.db."
+  (not (gateway-supervises-p store-path)))
+
+(defvar *reconnect-jitter-state* nil
+  "Per-process PRNG state for reconnect jitter, lazily seeded independently.")
+
+(defun reconnect-jitter-seconds (base &optional (fraction 0.35))
+  "Non-negative jitter in seconds in [0, BASE * FRACTION], seeded independently
+per process so simultaneously restored shells spread out their reconnect dials."
+  (let ((span (* (max 0.0 (float base 1.0)) (max 0.0 (float fraction 1.0)))))
+    (if (<= span 0.0)
+        0.0
+        (let ((state (or *reconnect-jitter-state*
+                         (setf *reconnect-jitter-state* (make-random-state t)))))
+          (random span state)))))
 
 (defun gateway-returning-p (state)
   "Whether STATE's gateway serves, or is on its way back from an exit with
