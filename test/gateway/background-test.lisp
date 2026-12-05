@@ -934,3 +934,20 @@ FAKE-LAUNCHD made from OPTIONS."
           (when (sb-ext:process-alive-p organism)
             (sb-ext:process-kill organism 9))
           (sb-ext:process-wait organism))))))
+
+(deftest timer-callbacks-reuse-bounded-worker-pool ()
+  (let ((count 0)
+        (lock (bt2:make-lock :name "timer-pool-test"))
+        (seen-threads (make-hash-table :test #'eq)))
+    (unwind-protect
+         (progn
+           (dotimes (i 12)
+             (nlk::thread-timer
+              (lambda ()
+                (bt2:with-lock-held (lock)
+                  (setf (gethash sb-thread:*current-thread* seen-threads) t)
+                  (incf count)))
+              "pool-test" 0.01))
+           (is (nlk:wait-until (lambda () (bt2:with-lock-held (lock) (= count 12))) (nlk:deadline-after 5) 0.01) "all 12 timer callbacks ran")
+           (is (<= (hash-table-count seen-threads) nlk::*timer-worker-count*) "12 callbacks reused bounded timer worker pool"))
+      (nlk::stop-timer-scheduler))))
