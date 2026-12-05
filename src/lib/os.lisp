@@ -1034,6 +1034,49 @@ RUN-PROGRAM builds it."
   "The external format of a child's pipes: UTF-8, a byte that is not UTF-8
 read as ? rather than signalled.")
 
+;;; --- no UTF-8 lead byte past U+10FFFF reaches SBCL's stream decoder -------
+;;; SBCL's fd-stream UTF-8 decoder (2.6.8, 2.6.9, and its master at this
+;;; writing) takes every byte from F5 to FF for the lead of a four-byte
+;;; character. F5 91 A9 AE builds a code past U+10FFFF, and CODE-CHAR signals
+;;; a TYPE-ERROR before :REPLACEMENT or a decoding-error handler is asked: one
+;;; such byte in a command's output -- a binary, /dev/urandom -- ended SH with
+;;; all of its output lost (2026-12-05). F8 88 80 80 read as U+8000. No UTF-8
+;;; holds a byte from F5 up, and SB-EXT:OCTETS-TO-STRING's decoder refuses
+;;; them; the stream's does not. Every byte a stream decodes enters its buffer
+;;; through REFILL-INPUT-BUFFER, so there each such byte a UTF-8 character
+;;; stream reads becomes C0, which is no UTF-8 either and which the decoder
+;;; does refuse: the stream's replacement, one for each byte as
+;;; OCTETS-TO-STRING reads them, or its decoding error where it has none. A
+;;; binary stream's bytes are never touched; a bivalent one read as bytes
+;;; after would see C0 there, which nothing in this image does.
+
+(defun utf-8-character-stream-p (stream)
+  "Whether STREAM, an fd-stream, decodes its bytes as UTF-8 characters."
+  (and (eq (stream-element-type stream) 'character)
+       (let ((format (sb-impl::fd-stream-external-format stream)))
+         (member (if (consp format) (first format) format) '(:utf-8 :utf8)))))
+
+(defun %refill-refusing-leads-past-unicode (refill stream)
+  "REFILL, SBCL's REFILL-INPUT-BUFFER, on STREAM, each byte from F5 up it
+read into a UTF-8 character stream's buffer made C0."
+  ;; Interrupts stay off from the read's end to the scan's: a timeout that
+  ;; unwound between them would leave the read's bytes unscanned.
+  (sb-sys:without-interrupts
+    (let ((count (sb-sys:with-local-interrupts (funcall refill stream))))
+      (when (and (typep count '(integer 1)) (utf-8-character-stream-p stream))
+        (let* ((buffer (sb-impl::fd-stream-ibuf stream))
+               (sap (sb-impl::buffer-sap buffer))
+               (tail (sb-impl::buffer-tail buffer)))
+          (loop for at from (- tail count) below tail
+                when (>= (sb-sys:sap-ref-8 sap at) #xf5)
+                  do (setf (sb-sys:sap-ref-8 sap at) #xc0))))
+      count)))
+
+;; By name, so a reload of the wrapper reaches the encapsulation already in place.
+(sb-ext:without-package-locks
+  (sb-int:encapsulate 'sb-impl::refill-input-buffer 'utf-8-leads-past-unicode
+                      '%refill-refusing-leads-past-unicode))
+
 #-win32
 (defun %spawn-posix (argv directory environment output errors input)
   "ARGV started through posix_spawn, its stdout as OUTPUT says -- :STREAM, a
