@@ -552,16 +552,22 @@ lines."
 (defparameter *paste-collapse-max-chars* 1000
   "Zig composer_paste_collapse_max_chars.")
 
+(defun pictured-text (text)
+  "TEXT as the composer takes it in: CR and CRLF collapse to LF, and every
+other control codepoint becomes its Control Picture; its blanks stay."
+  ;; The editor wraps at the renderer's widths — an ESC sequence at zero
+  ;; columns — while the composer row paints through the display authority at
+  ;; one column per control, so a raw control would overflow the box on a
+  ;; full line. Pictured here, it wraps, paints, and reaches the model as the
+  ;; one visible thing the operator saw in the box.
+  (map 'string (lambda (ch) (if (char= ch #\Newline) ch (display-glyph ch)))
+       (ppcre:regex-replace-all "\\r\\n?" text (string #\Newline))))
+
 (defun normalize-pasted-text (text)
   "CR and CRLF collapse to LF; outer blanks trim (Zig normalizePastedText);
 every other control codepoint becomes its Control Picture (a recorded
 delta from Zig)."
-  ;; The paste is the one composer ingress that can carry a control, and the
-  ;; editor wraps at the renderer's widths — an ESC sequence at zero columns —
-  ;; while the composer row paints through the display authority at one column
-  ;; per control, so a raw control would overflow the box on a full line.
-  ;; Pictured here, it wraps, paints, and reaches the model as the one visible
-  ;; thing the operator saw in the box.
-  (string-trim '(#\Space #\Tab #\Newline)
-               (map 'string (lambda (ch) (if (char= ch #\Newline) ch (display-glyph ch)))
-                    (ppcre:regex-replace-all "\\r\\n?" text (string #\Newline)))))
+  ;; The paste is one composer ingress that can carry a control; a status
+  ;; row's draft (frame.lisp TAKE-STATUS-ROW) is the other, and keeps its
+  ;; blanks.
+  (string-trim '(#\Space #\Tab #\Newline) (pictured-text text)))

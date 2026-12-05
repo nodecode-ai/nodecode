@@ -83,7 +83,10 @@ it."
   "Do in MODEL's shell what ANSWER's effects ask, in order."
   (loop with editor = model.editor
         for effect across (or (json-value answer :array "effects") #())
-        for draft = (json-value effect :string "draft")
+        ;; A draft comes in as a paste does, each control as its Control
+        ;; Picture, its blanks kept (keys.lisp PICTURED-TEXT).
+        for draft = (when-let (text (json-value effect :string "draft"))
+                      (pictured-text text))
         do (when (json-value effect :boolean "dismiss")
              ;; Never call ON-CANCEL: an answer picker uses it to reopen its parent.
              (dismiss-dialog model nil))
