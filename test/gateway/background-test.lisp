@@ -934,3 +934,77 @@ FAKE-LAUNCHD made from OPTIONS."
           (when (sb-ext:process-alive-p organism)
             (sb-ext:process-kill organism 9))
           (sb-ext:process-wait organism))))))
+
+(deftest gateway-worker-pool-reuses-prestarted-workers ()
+  (let* ((taskmaster nil)
+         (app (lambda (env)
+                (declare (ignore env))
+                (unless taskmaster
+                  (setf taskmaster (hunchentoot::acceptor-taskmaster hunchentoot:*acceptor*)))
+                '(200 (:content-type "text/plain") ("ok")))))
+    (multiple-value-bind (handler port) (nle::serve-local app)
+      (unwind-protect
+           (progn
+             (multiple-value-bind (body status)
+                 (nlk:http :get (format nil "http://127.0.0.1:~d/ping" port) :timeout 2 :pool nil)
+               (declare (ignore body))
+               (is (= 200 status) "initial request captured live taskmaster"))
+             (let ((pool (and taskmaster (nle::taskmaster-worker-pool taskmaster))))
+               (is (not (null pool)) "acceptor taskmaster has a prestarted worker pool")
+               (is (= nle::*gateway-small-worker-pool-size* (nle::gateway-worker-pool-worker-count pool)) "pool prestarted configured local worker count")
+               (let ((workers-before (copy-list (nle::gateway-worker-pool-workers pool))))
+                 (dotimes (i 10)
+                   (multiple-value-bind (body status)
+                       (nlk:http :get (format nil "http://127.0.0.1:~d/ping" port) :timeout 2 :pool nil)
+                     (declare (ignore body))
+                     (is (= 200 status) "pooled worker served request")))
+                 (is (equal workers-before (nle::gateway-worker-pool-workers pool)) "no new worker threads created across 10 requests")
+                 (is (>= (nle::gateway-worker-pool-dispatched pool) 11) "pool tracked all dispatched connections")
+                 (is (zerop (nle::gateway-worker-pool-rejected pool)) "no connections rejected under normal load"))))
+        (nle::stop-clack-handler handler)))))
+
+(deftest gateway-worker-pool-rolls-back-partial-startup ()
+  (let ((taskmaster (make-instance 'hunchentoot:one-thread-per-connection-taskmaster
+                                   :max-thread-count 2
+                                   :max-accept-count 18))
+        (first-worker nil)
+        (attempts 0))
+    (unwind-protect
+         (progn
+           (let ((nle::*gateway-worker-thread-starter*
+                   (lambda (fn name)
+                     (incf attempts)
+                     (when (= attempts 2)
+                       (error "injected worker creation failure"))
+                     (let ((thr (sb-thread:make-thread fn :name name)))
+                       (setf first-worker thr)
+                       thr))))
+             (is (handler-case
+                     (progn (nle::start-taskmaster-worker-pool nil taskmaster) nil)
+                   (error () t)) "injected worker creation failure signaled"))
+           (is (not (null first-worker)) "first worker started before injected failure")
+           (is (not (sb-thread:thread-alive-p first-worker)) "first worker exited during startup rollback")
+           (is (null (nle::taskmaster-worker-pool taskmaster)) "failed startup did not leave pool registered")
+           (let ((pool (nle::start-taskmaster-worker-pool nil taskmaster)))
+             (is (eq pool (nle::taskmaster-worker-pool taskmaster)) "retry registered pool on same taskmaster")
+             (is (= 2 (length (nle::gateway-worker-pool-workers pool))) "retry created full worker set")))
+      (nle::stop-taskmaster-worker-pool taskmaster))))
+
+(deftest gateway-worker-pool-stops-on-start-failure ()
+  (let* ((blocker (usocket:socket-listen "127.0.0.1" 0 :reuse-address t))
+         (port (usocket:get-local-port blocker))
+         (taskmaster (make-instance 'hunchentoot:one-thread-per-connection-taskmaster
+                                    :max-thread-count 2
+                                    :max-accept-count 18))
+         (acceptor (make-instance 'hunchentoot:acceptor
+                                  :address "127.0.0.1"
+                                  :port port
+                                  :taskmaster taskmaster)))
+    (unwind-protect
+         (progn
+           (is (handler-case
+                   (progn (hunchentoot:start acceptor) nil)
+                 (error () t)) "start fails on already-bound port")
+           (is (null (nle::taskmaster-worker-pool taskmaster)) "failed start unregistered worker pool"))
+      (ignore-errors (nle::stop-taskmaster-worker-pool taskmaster))
+      (ignore-errors (usocket:socket-close blocker)))))

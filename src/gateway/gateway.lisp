@@ -5364,6 +5364,164 @@ another listener holds signals USOCKET:ADDRESS-IN-USE-ERROR."
                 (when hook (funcall hook condition next)))))
         (call-next-method)))))
 
+;;; --- prestarted gateway worker pool -----------------------------------------
+;;; Hunchentoot's ONE-THREAD-PER-CONNECTION-TASKMASTER calls PTHREAD_CREATE for
+;;; every accepted TCP connection. On Linux glibc + SBCL, rapid PTHREAD_CREATE
+;;; (_dl_allocate_tls -> calloc, GC-deferred) alongside concurrent foreign
+;;; mallocs (sb_realpath, SQLite, OpenSSL) can deadlock against stop-the-world
+;;; GC. Prestarting a bounded pool of reusable workers at acceptor start removes
+;;; accept-path PTHREAD_CREATE under reconnect bursts while preserving
+;;; Hunchentoot's default HTTP/1.1 persistent connection behavior.
+(defparameter *gateway-worker-pool-size* 512
+  "Prestarted reusable worker threads for a high-ceiling gateway acceptor.")
+
+(defparameter *gateway-small-worker-pool-size* 16
+  "Prestarted reusable worker threads for a default/local acceptor.")
+
+(defstruct gateway-worker-pool
+  (lock (bt2:make-lock :name "gateway-worker-pool"))
+  (cv (bt2:make-condition-variable :name "gateway-worker-pool"))
+  (head nil)
+  (tail nil)
+  (queued 0 :type fixnum)
+  (max-queue 64 :type fixnum)
+  (active 0 :type fixnum)
+  (worker-count 0 :type fixnum)
+  (workers nil)
+  (shutdown-p nil :type boolean)
+  (dispatched 0 :type fixnum)
+  (rejected 0 :type fixnum))
+
+(defvar *taskmaster-worker-pools-lock*
+  (bt2:make-lock :name "taskmaster-worker-pools"))
+
+(defvar *taskmaster-worker-pools*
+  (make-hash-table :test #'eq :weakness :key)
+  "Weak map from Hunchentoot taskmaster -> GATEWAY-WORKER-POOL.")
+
+(defun taskmaster-worker-pool (taskmaster)
+  (bt2:with-lock-held (*taskmaster-worker-pools-lock*)
+    (gethash taskmaster *taskmaster-worker-pools*)))
+
+(defun run-gateway-pool-worker (pool acceptor)
+  (loop
+    (let ((socket nil))
+      (bt2:with-lock-held ((gateway-worker-pool-lock pool))
+        (loop
+          (when (gateway-worker-pool-head pool)
+            (let ((cell (gateway-worker-pool-head pool)))
+              (setf socket (car cell)
+                    (gateway-worker-pool-head pool) (cdr cell))
+              (unless (gateway-worker-pool-head pool)
+                (setf (gateway-worker-pool-tail pool) nil))
+              (decf (gateway-worker-pool-queued pool))
+              (incf (gateway-worker-pool-active pool))
+              (incf (gateway-worker-pool-dispatched pool)))
+            (return))
+          (when (gateway-worker-pool-shutdown-p pool)
+            (return-from run-gateway-pool-worker nil))
+          (bt2:condition-wait (gateway-worker-pool-cv pool)
+                              (gateway-worker-pool-lock pool))))
+      (unwind-protect
+           (handler-case
+               (hunchentoot:process-connection acceptor socket)
+             (error ()
+               (ignore-errors (usocket:socket-close socket))))
+        (bt2:with-lock-held ((gateway-worker-pool-lock pool))
+          (decf (gateway-worker-pool-active pool)))))))
+
+(defvar *gateway-worker-thread-starter*
+  (lambda (fn name) (sb-thread:make-thread fn :name name))
+  "Function (fn name) -> thread used to create gateway worker-pool threads.")
+
+(defun start-taskmaster-worker-pool (acceptor taskmaster)
+  (let* ((max-threads (or (hunchentoot:taskmaster-max-thread-count taskmaster) 100))
+         (max-accept (or (hunchentoot:taskmaster-max-accept-count taskmaster) (+ max-threads 20)))
+         (worker-count (max 1 (if (> max-threads 100)
+                                  (min *gateway-worker-pool-size* max-threads)
+                                  (min *gateway-small-worker-pool-size* max-threads))))
+         (max-queue (max 16 (- max-accept max-threads)))
+         (pool (make-gateway-worker-pool :worker-count worker-count :max-queue max-queue))
+         (started nil)
+         (completed nil))
+    (unwind-protect
+         (progn
+           (dotimes (i worker-count)
+             (push (funcall *gateway-worker-thread-starter*
+                            (lambda () (run-gateway-pool-worker pool acceptor))
+                            (format nil "gateway-worker-~d" (1+ i)))
+                   started))
+           (setf (gateway-worker-pool-workers pool) (nreverse started))
+           (bt2:with-lock-held (*taskmaster-worker-pools-lock*)
+             (setf (gethash taskmaster *taskmaster-worker-pools*) pool))
+           (setf completed t)
+           pool)
+      (unless completed
+        (bt2:with-lock-held ((gateway-worker-pool-lock pool))
+          (setf (gateway-worker-pool-shutdown-p pool) t)
+          (bt2:condition-broadcast (gateway-worker-pool-cv pool)))
+        (dolist (worker started)
+          (ignore-errors (sb-thread:join-thread worker :timeout 2)))))))
+
+(defun stop-taskmaster-worker-pool (taskmaster)
+  (let ((pool (bt2:with-lock-held (*taskmaster-worker-pools-lock*)
+                (prog1 (gethash taskmaster *taskmaster-worker-pools*)
+                  (remhash taskmaster *taskmaster-worker-pools*)))))
+    (when pool
+      (let ((pending nil))
+        (bt2:with-lock-held ((gateway-worker-pool-lock pool))
+          (setf (gateway-worker-pool-shutdown-p pool) t
+                pending (gateway-worker-pool-head pool)
+                (gateway-worker-pool-head pool) nil
+                (gateway-worker-pool-tail pool) nil
+                (gateway-worker-pool-queued pool) 0)
+          (bt2:condition-broadcast (gateway-worker-pool-cv pool)))
+        (dolist (socket pending)
+          (ignore-errors (usocket:socket-close socket)))))))
+
+(defmethod hunchentoot:start :around ((acceptor hunchentoot:acceptor))
+  (let ((taskmaster (hunchentoot::acceptor-taskmaster acceptor))
+        (started-here nil)
+        (succeeded nil))
+    (when (and (typep taskmaster 'hunchentoot:one-thread-per-connection-taskmaster)
+               (null (taskmaster-worker-pool taskmaster)))
+      (start-taskmaster-worker-pool acceptor taskmaster)
+      (setf started-here t))
+    (unwind-protect
+         (prog1 (call-next-method)
+           (setf succeeded t))
+      (when (and started-here (not succeeded))
+        (stop-taskmaster-worker-pool taskmaster)))))
+
+(defmethod hunchentoot:handle-incoming-connection :around
+    ((taskmaster hunchentoot:one-thread-per-connection-taskmaster) socket)
+  (let ((pool (taskmaster-worker-pool taskmaster)))
+    (if (null pool)
+        (call-next-method)
+        (let ((accepted nil))
+          (bt2:with-lock-held ((gateway-worker-pool-lock pool))
+            (cond ((or (gateway-worker-pool-shutdown-p pool)
+                       (>= (gateway-worker-pool-queued pool)
+                           (gateway-worker-pool-max-queue pool)))
+                   (incf (gateway-worker-pool-rejected pool)))
+                  (t
+                   (let ((cell (list socket)))
+                     (if (gateway-worker-pool-tail pool)
+                         (setf (cdr (gateway-worker-pool-tail pool)) cell
+                               (gateway-worker-pool-tail pool) cell)
+                         (setf (gateway-worker-pool-head pool) cell
+                               (gateway-worker-pool-tail pool) cell))
+                     (incf (gateway-worker-pool-queued pool))
+                     (setf accepted t))
+                   (bt2:condition-notify (gateway-worker-pool-cv pool)))))
+          (unless accepted
+            (ignore-errors (usocket:socket-close socket)))))))
+
+(defmethod hunchentoot:stop :before ((acceptor hunchentoot:acceptor) &key soft)
+  (declare (ignore soft))
+  (when-let (taskmaster (hunchentoot::acceptor-taskmaster acceptor))
+    (stop-taskmaster-worker-pool taskmaster)))
+
 (defun serve-local (app &key (port 0))
   "Serve the clack APP on 127.0.0.1:PORT (0: an ephemeral one) => (values
 HANDLER PORT), once it has answered a request. A bound PORT signals
@@ -5391,6 +5549,27 @@ USOCKET:ADDRESS-IN-USE-ERROR."
 ;;; liveness mechanism. It must stay comfortably above the ping cadence.
 (defparameter *gateway-connection-read-timeout* 75
   "Socket read timeout, in seconds, for every gateway connection.")
+
+;;; Hunchentoot's default taskmaster caps concurrent connection threads at 100
+;;; (and total accepted connections at 120). Each attached shell holds a
+;;; persistent WebSocket plus pooled HTTP keep-alive connections (up to ~7
+;;; sockets during a reconnect burst), so 50+ concurrent sessions saturate
+;;; both 100 and 200 threads and stall every new HTTP/WS request (including
+;;; /healthz). 512 worker threads with 64 queued headroom (576 total) absorbs
+;;; reconnect bursts across 60+ sessions while remaining well below the 1024
+;;; select-safe file-descriptor cap.
+(defparameter *gateway-max-thread-count* 512
+  "Concurrent connection-thread ceiling for the gateway's Hunchentoot taskmaster.")
+
+(defparameter *gateway-max-accept-headroom* 64
+  "Accepted-connection headroom above *GATEWAY-MAX-THREAD-COUNT* before the incoming socket is closed.")
+
+(defun gateway-taskmaster-limits ()
+  "Taskmaster (values MAX-THREAD-COUNT MAX-ACCEPT-COUNT), enforcing Hunchentoot's
+invariant MAX-ACCEPT-COUNT > MAX-THREAD-COUNT >= 1."
+  (let* ((threads (max 1 *gateway-max-thread-count*))
+         (accept (+ threads (max 1 *gateway-max-accept-headroom*))))
+    (values threads accept)))
 
 (defun start-gateway (&rest keys &key port operator-token workspace-captures trim)
   "Start the HTTP/WS gateway with one materialized operator token and return
@@ -5467,8 +5646,11 @@ SERVE-GATEWAY."
   (let ((bound (if (zerop port)
                    (or (gateway-port-from-environment) (remembered-port) (local-port 0))
                    port)))
-    (setf *gateway-handler*
-          (clackup-listening (make-sync-app) bound))
+    (multiple-value-bind (max-threads max-accept) (gateway-taskmaster-limits)
+      (setf *gateway-handler*
+            (clackup-listening (make-sync-app) bound
+                               :max-thread-count max-threads
+                               :max-accept-count max-accept)))
     (nlk:note-boot-phase "gateway-clacked" bound)
     (unless (await-gateway-acceptance bound)
       ;; clackup binds on its own handler thread, so a bind failure never
