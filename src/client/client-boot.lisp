@@ -708,7 +708,9 @@ session the shell ended on, or NIL when it never attached."
                          ;; spending the outage's budget as a resurrection
                          ;; does. One that holds it while it stops is
                          ;; waited out.
-                         (when (and boot (not pinned) (notany alive (list boot-thread takeover))
+                         (when (and boot (not pinned)
+                                    (shell-may-own-store-p store-path)
+                                    (notany alive (list boot-thread takeover))
                                     (not (ignore-errors (nlk::store-lease-held-p store-path)))
                                     (funcall resurrect 1 0))
                            (setf takeover (funcall start-organism)))
@@ -749,9 +751,9 @@ session the shell ended on, or NIL when it never attached."
                                                  sidecar — is an owner serving?"
                                    (namestring store-path)))))
                          ;; The organism publishes from a process of its
-                         ;; own, which signals nothing here: a short lap
-                         ;; dials within moments of the port landing.
-                         (sleep 0.005)
+                         ;; own, which signals nothing here: a short jittered
+                         ;; lap dials promptly while spreading restored shells.
+                         (sleep (+ 0.005 (reconnect-jitter-seconds 0.045 1.0)))
                          (return-from lap))
                        (nlk:note-boot-phase "endpoint-seen" published)
                        (setf unresolved-since nil
@@ -1041,7 +1043,15 @@ the store; not respawning — start another nodecode to take ownership"))))
                            (:dirty-death
                             (when (funcall resurrect failures elapsed)
                               (multiple-value-bind (launched reason)
-                                  (cond ((and boot (not pinned))
+                                  (cond ((gateway-supervises-p store-path)
+                                         ;; Supervised store: never hijack history.db
+                                         ;; with a shell-launched `serve' on dirty death
+                                         ;; or watchdog restart; drop the stale port and
+                                         ;; wait for systemd to republish.
+                                         (unless pinned
+                                           (setf port nil))
+                                         (values t :systemd))
+                                        ((and boot (not pinned))
                                          ;; A shell that starts organisms starts the
                                          ;; replacement too, fronted as the first was
                                          ;; (FRONT-ORGANISM); the dead endpoint goes.
@@ -1072,7 +1082,7 @@ holding the store; ~:[spawned a replacement owner~;systemd restarts the gateway~
 holding the store; could not spawn a replacement (~a) — restart ~
 nodecode manually"
                                         owner-pid reason)))))))))
-                     (sleep delay)
+                     (sleep (+ delay (reconnect-jitter-seconds delay)))
                      ;; Sync backoff_cap_ms 5000, factor 2.
                      (setf delay (min 5.0 (* 2 delay))))))))
       (call-with-profile-switch
