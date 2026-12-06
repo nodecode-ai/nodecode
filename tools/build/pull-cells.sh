@@ -88,7 +88,8 @@ if [ "${#need[@]}" -eq 0 ]; then
   printf 'pull-cells: every shipped cell is at %s\n' "${commit:0:9}"; exit 0
 fi
 
-work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
+# with a template: OS X 10.10's mktemp refuses a bare -d (compile-cells.sh)
+work="$(mktemp -d "${TMPDIR:-/tmp}/nodecode-pull-cells.XXXXXX")"; trap 'rm -rf "$work"' EXIT
 git init -q "$work/repo"
 git -C "$work/repo" fetch -q --depth 1 "$url" "$commit"
 for pair in "${need[@]}"; do
