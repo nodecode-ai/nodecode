@@ -183,6 +183,30 @@ an element's order, NIL for a note."
   "RAW, the session's folded turn units, as its newest visible edit reads them."
   (if-let (edit (working-context-fact session "context.edited")) (edited-turns raw edit) raw))
 
+(defun previous-edit-fact (edit)
+  "The context.edited fact EDIT's payload names as its previous, or NIL when
+it names none that is still in its session's chain."
+  (let ((previous (gethash "previous" (nlk:event-payload edit))))
+    (unless (blank-p previous)
+      (loop for (position turn) in (nlk:events :kind "context.edited" :order :newest :as :rows
+                                               :columns '("log_position" "turn_id")
+                                               :where (nlk:session-chain-scope (nlk:event-session-id edit)))
+            for fact = (first (nlk:events :log-position position))
+            thereis (and (equal previous (nlk:event-id fact)) fact)))))
+
+(defun stripped-before (raw edit)
+  "A table of the ids of the messages the window before EDIT -- RAW's fold
+under the context.edited fact EDIT names as its previous -- held without
+their reasoning; empty when EDIT is its session's first."
+  (let ((ids (make-hash-table :test #'equal))
+        (previous (previous-edit-fact edit)))
+    (when previous
+      (loop for unit in (edited-turns raw previous)
+            do (dolist (msg (history-turn-messages unit))
+                 (when (message-id msg)
+                   (setf (gethash (message-id msg) ids) (not (reasoning-p msg)))))))
+    ids))
+
 (defun edited-turns (raw edit &aux (payload (nlk:event-payload edit))
                                    (source (gethash "source" payload))
                                    (edited-at (nlk:event-log-position edit))
@@ -190,7 +214,15 @@ an element's order, NIL for a note."
                                    (named (make-hash-table :test #'equal))
                                    (touched (make-hash-table))
                                    (harness '())
-                                   (order 0))
+                                   (order 0)
+                                   ;; What the window before this edit held without its
+                                   ;; reasoning stays stripped whatever this edit's own first
+                                   ;; change: an edit's strip point is its first change alone,
+                                   ;; so a later edit whose first change falls further on
+                                   ;; replayed the reasoning an earlier one had stripped, and
+                                   ;; the request differed inside the prefix the provider
+                                   ;; held cached.
+                                   (stripped (stripped-before raw edit)))
   "RAW as EDIT, a context.edited fact, reads it: its items in place of the
 history it covered, each in the unit of the message it names and a note in the
 unit of what stands before it, the harness lines of that history where the
@@ -214,7 +246,10 @@ fold put them, and everything after it as the fold made it."
                           collect (list nil (note-message (gethash "note" item)) nil)
                         else if (and at (> at last))
                                collect (progn (setf last at)
-                                              (list at (edited-message msg item (>= index first-change)) unit))))
+                                              (list at (edited-message msg item
+                                                                       (or (>= index first-change)
+                                                                           (gethash (gethash "id" item) stripped)))
+                                                      unit))))
            (merged (merge-by-order built #'first (nreverse harness)))
            (units (make-hash-table))
            (unit (loop for (nil nil u) in merged thereis u)))
