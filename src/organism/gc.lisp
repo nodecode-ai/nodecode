@@ -201,15 +201,81 @@ holds *TIMER-LOCK*."
         (bt2:condition-notify *timer-cv*))))
   nil)
 
+(defvar *timer-worker-lock* (bt2:make-lock :name "nodecode-timer-workers")
+  "Serializes the reusable timer callback queue and worker lifecycle.")
+
+(defvar *timer-worker-cv* (bt2:make-condition-variable :name "nodecode-timer-workers")
+  "Wakes reusable timer workers on due callbacks or scheduler shutdown.")
+
+(defvar *timer-due-queue* nil
+  "FIFO queue (head . tail) of due (name . function) timer callbacks.")
+
+(defvar *timer-due-tail* nil)
+
+(defvar *timer-workers* nil
+  "Live reusable `Timer worker' threads.")
+
+(defparameter *timer-worker-count* 4
+  "Fixed number of reusable threads executing due timer callbacks.")
+
+(defun wake-timer-workers ()
+  (bt2:with-lock-held (*timer-worker-lock*)
+    (bt2:condition-broadcast *timer-worker-cv*)))
+
+(defun run-timer-worker ()
+  (let ((self sb-thread:*current-thread*))
+    (unwind-protect
+         (loop
+           (let ((item nil))
+             (bt2:with-lock-held (*timer-worker-lock*)
+               (loop
+                 (when *timer-due-queue*
+                   (setf item (pop *timer-due-queue*))
+                   (unless *timer-due-queue*
+                     (setf *timer-due-tail* nil))
+                   (return))
+                 (when *timer-scheduler-stopping*
+                   (return-from run-timer-worker nil))
+                 (bt2:condition-wait *timer-worker-cv* *timer-worker-lock*
+                                     :timeout *timer-scheduler-idle-seconds*)
+                 (when (and (null *timer-due-queue*)
+                            (or *timer-scheduler-stopping*
+                                (null *timer-scheduler-thread*)))
+                   (return-from run-timer-worker nil))))
+             (unwind-protect
+                  (progn
+                    (setf (sb-thread:thread-name self) (format nil "Timer ~a" (car item)))
+                    (with-handlers ((error () nil))
+                      (funcall (cdr item))))
+               (setf (sb-thread:thread-name self) "Timer worker"))))
+      (bt2:with-lock-held (*timer-worker-lock*)
+        (setf *timer-workers* (delete self *timer-workers* :test #'eq))))))
+
+(defun ensure-timer-workers ()
+  "Ensure up to *TIMER-WORKER-COUNT* reusable `Timer worker' threads are alive.
+Caller holds *TIMER-WORKER-LOCK*."
+  (setf *timer-workers* (remove-if-not #'sb-thread:thread-alive-p *timer-workers*))
+  (loop while (and (not *timer-scheduler-stopping*)
+                   (< (length *timer-workers*) *timer-worker-count*))
+        do (let ((worker (ignore-errors
+                           (sb-thread:make-thread #'run-timer-worker
+                                                  :name "Timer worker"))))
+             (unless worker (return))
+             (push worker *timer-workers*))))
+
 (defun spawn-timer-callback (name function)
-  "Run FUNCTION on a fresh thread named `Timer NAME', never from a signal
-handler."
-  (ignore-errors
-    (sb-thread:make-thread
-     (lambda ()
-       (with-handlers ((error () nil))
-         (funcall function)))
-     :name (format nil "Timer ~a" name))))
+  "Enqueue FUNCTION onto the reusable `Timer worker' pool, avoiding per-fire
+PTHREAD_CREATE while still never executing from a signal handler."
+  (bt2:with-lock-held (*timer-worker-lock*)
+    (unless *timer-scheduler-stopping*
+      (let ((cell (list (cons name function))))
+        (if *timer-due-tail*
+            (setf (cdr *timer-due-tail*) cell
+                  *timer-due-tail* cell)
+            (setf *timer-due-queue* cell
+                  *timer-due-tail* cell)))
+      (ensure-timer-workers)
+      (bt2:condition-notify *timer-worker-cv*))))
 
 (defun run-timer-scheduler ()
   "Scheduler thread body: sleep until the earliest deadline, spawn due
@@ -261,10 +327,12 @@ callbacks on their own threads outside *TIMER-LOCK*, and exit after
              (dolist (item (nreverse due))
                (spawn-timer-callback (car item) (cdr item)))
              (when exit
+               (wake-timer-workers)
                (return))))
       (bt2:with-lock-held (*timer-lock*)
         (when (eq *timer-scheduler-thread* self)
-          (setf *timer-scheduler-thread* nil))))))
+          (setf *timer-scheduler-thread* nil)))
+      (wake-timer-workers))))
 
 (defun thread-timer (function name seconds &key repeat-interval)
   "A timer calling FUNCTION on a thread of its own named `Timer NAME',
