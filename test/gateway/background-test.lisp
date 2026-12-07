@@ -951,3 +951,49 @@ FAKE-LAUNCHD made from OPTIONS."
            (is (nlk:wait-until (lambda () (bt2:with-lock-held (lock) (= count 12))) (nlk:deadline-after 5) 0.01) "all 12 timer callbacks ran")
            (is (<= (hash-table-count seen-threads) nlk::*timer-worker-count*) "12 callbacks reused bounded timer worker pool"))
       (nlk::stop-timer-scheduler))))
+
+(deftest timer-worker-pool-grows-past-blocked-callbacks ()
+  (let ((gate-lock (bt2:make-lock :name "timer-starve-gate"))
+        (gate-cv (bt2:make-condition-variable :name "timer-starve-gate"))
+        (release nil)
+        (blocked 0)
+        (urgent-ran nil))
+    (unwind-protect
+         (progn
+           (dotimes (i nlk::*timer-worker-count*)
+             (nlk::thread-timer
+              (lambda ()
+                (bt2:with-lock-held (gate-lock)
+                  (incf blocked)
+                  (loop until release
+                        do (bt2:condition-wait gate-cv gate-lock :timeout 0.05))))
+              "blocking-warmer" 0.001))
+           (is (nlk:wait-until (lambda () (bt2:with-lock-held (gate-lock) (= blocked nlk::*timer-worker-count*)))
+                               (nlk:deadline-after 5) 0.01) "all base workers entered the blocked callbacks")
+           (nlk::thread-timer
+            (lambda ()
+              (bt2:with-lock-held (gate-lock) (setf urgent-ran t)))
+            "urgent-timeout" 0.001)
+           (is (nlk:wait-until (lambda () (bt2:with-lock-held (gate-lock) urgent-ran))
+                               (nlk:deadline-after 2) 0.01) "overflow worker runs urgent timer while all base workers are blocked"))
+      (bt2:with-lock-held (gate-lock)
+        (setf release t)
+        (bt2:condition-broadcast gate-cv))
+      (nlk::stop-timer-scheduler 5))))
+
+(deftest stop-timer-scheduler-wakes-idle-workers-and-clears-queue ()
+  (let ((done nil))
+    (unwind-protect
+         (progn
+           (nlk::thread-timer (lambda () (setf done t)) "warm-worker" 0.001)
+           (is (nlk:wait-until (lambda () done) (nlk:deadline-after 5) 0.01) "callback warmed the pool")
+           (let ((t0 (get-internal-real-time)))
+             (nlk::stop-timer-scheduler 5)
+             (let ((elapsed (/ (- (get-internal-real-time) t0)
+                               (float internal-time-units-per-second 1d0))))
+               (is (< elapsed 1.5d0) "stop-timer-scheduler wakes idle workers promptly without waiting out join timeout")
+               (is (null nlk::*timer-due-queue*) "pending timer queue is cleared on stop")
+               (is (null (remove-if-not (lambda (th)
+                                          (uiop:string-prefix-p "Timer " (or (sb-thread:thread-name th) "")))
+                                        (sb-thread:list-all-threads))) "no idle Timer worker threads remain after stop"))))
+      (nlk::stop-timer-scheduler 5))))
