@@ -693,16 +693,16 @@ caller. Both return headers. Refusals use the same closed, structured error lane
            :detail "no gateway endpoint is published yet"))
   (multiple-value-bind (response status headers)
       ;; Bounded, always: an endpoint that stops answering must cost a caller
-      ;; seconds, never dexador's unbounded default read wait. Loopback control
-      ;; calls do not keep pooled HTTP sockets open across 96+ shells (which
-      ;; otherwise pin gateway workers for the 75s read-timeout window).
+      ;; seconds, never dexador's unbounded default read wait. The localhost
+      ;; control connection is pooled; the save-hook guard in provider.lisp's
+      ;; connection-reuse block keeps pooled sockets out of any dumped core.
       ;; The body is read as octets, the form the JSON reader walks: read as
       ;; text it was decoded to characters and encoded back before the walk.
       (nlk:http method (format nil "http://127.0.0.1:~d~a" port path)
                 :headers `(("content-type" . "application/json")
                            ,@(and token `(("authorization" . ,(format nil "Bearer ~a" token)))))
                 :content (if (hash-table-p body) (encode-json-object body) body)
-                :connect-timeout connect-timeout :timeout read-timeout :pool nil
+                :connect-timeout connect-timeout :timeout read-timeout :pool t
                 :binary t :stream stream)
     (when (and (or stream raw) (= status 200))
       (return-from gateway-http-session-request (values response headers)))
@@ -963,12 +963,34 @@ to take. One file read (NLK:GATEWAY-INSTALLED-P); no process spawned."
               (namestring (merge-pathnames nlk::*default-store-path*)))
        (nlk:gateway-installed-p)))
 
-(defun shell-may-own-store-p (store-path)
+(defun gateway-active-unit-p (state)
+  "Whether STATE describes a supported, active or restarting service-manager
+unit (including one restarting after a watchdog or signal fault), as opposed to
+a stopped, unloaded, disabled, or failed unit."
+  (and state
+       (nlk:gateway-state-supported state)
+       (not (nlk:gateway-state-off state))
+       (not (equal (nlk:gateway-state-active state) "failed"))
+       (or (member (nlk:gateway-state-active state)
+                   '("active" "activating" "deactivating")
+                   :test #'equal)
+           (equal (nlk:gateway-state-sub state) "auto-restart"))
+       t))
+
+(defun shell-may-own-store-p (store-path &key (state #'nlk:gateway-state))
   "Whether a TUI shell may start a foreground `serve' organism for STORE-PATH.
-A store supervised by an installed gateway unit is strictly attach-only: even
-across Result=watchdog or >60s outages, the service manager owns the store and
-shells must wait for its published endpoint rather than hijacking history.db."
-  (not (gateway-supervises-p store-path)))
+Returns NIL while an active or restarting service-manager unit supervises
+STORE-PATH (so shells wait for the unit rather than hijacking history.db), and T
+when no unit supervises it or the unit is stopped, unloaded, or failed."
+  (not (and (gateway-supervises-p store-path)
+            (gateway-active-unit-p (ignore-errors (funcall state))))))
+
+(defun gateway-manager-label (&optional (manager nlk::*service-manager*))
+  "Human-readable service manager name for reconnect notices."
+  (case manager
+    (:systemd "systemd")
+    (:launchd "launchd")
+    (otherwise "the service manager")))
 
 (defvar *reconnect-jitter-state* nil
   "Per-process PRNG state for reconnect jitter, lazily seeded independently.")
