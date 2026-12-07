@@ -324,3 +324,33 @@ connect into its backlog and nothing ever answers. => the listener, its port."
              (is (search "no answer in 0.5s" (princ-to-string (car outcome))) "and says how long it waited"))
         ;; a handshake still reading takes the reset of the backlog
         (usocket:socket-close listener)))))
+
+(deftest a-websocket-handshake-deadline-a-microsecond-early-still-becomes-an-error ()
+  ;; Linux futex waits inside DIAL (%CONDITION-WAIT) can wake and signal
+  ;; SB-SYS:DEADLINE-TIMEOUT a microsecond before GET-INTERNAL-REAL-TIME reaches
+  ;; ENDS. Because SBCL bound a fresh *DEADLINE* for our handshake bound, that
+  ;; signal must still become WEBSOCKET-HANDSHAKE-TIMEOUT rather than escaping
+  ;; as a raw SERIOUS-CONDITION.
+  (let ((nlk::*websocket-handshake-seconds* 10)
+        (client (wsd:make-client "ws://127.0.0.1:1/")))
+    (is (signals-error nlk::websocket-handshake-timeout
+          (nlk::call-with-handshake-bound
+           client (lambda () (error 'sb-sys:deadline-timeout :seconds 10)))))
+    (is (signals-error nlk::websocket-handshake-timeout
+          (sb-sys:with-deadline (:seconds 60)
+            (nlk::call-with-handshake-bound
+             client (lambda () (error 'sb-sys:deadline-timeout :seconds 10))))))))
+
+(deftest a-websocket-handshake-lets-an-earlier-enclosing-deadline-pass-through ()
+  ;; An enclosing deadline that falls before *WEBSOCKET-HANDSHAKE-SECONDS* is
+  ;; the caller's own deadline and must pass through untouched.
+  (let ((nlk::*websocket-handshake-seconds* 10)
+        (client (wsd:make-client "ws://127.0.0.1:1/"))
+        (sem (bt2:make-semaphore :name "enclosing-deadline-test")))
+    (is (eq :enclosing
+            (handler-case
+                (sb-sys:with-deadline (:seconds 0.05)
+                  (nlk::call-with-handshake-bound
+                   client (lambda () (bt2:wait-on-semaphore sem :timeout nil))))
+              (nlk::websocket-handshake-timeout () :handshake)
+              (sb-sys:deadline-timeout () :enclosing))))))

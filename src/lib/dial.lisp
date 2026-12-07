@@ -718,18 +718,28 @@ form's, and passes through."
   ;; feel it; on Windows a parked read does not, and an interruption ends it.
   ;; The read thread the handshake starts runs under neither: it begins after.
   (let* ((seconds *websocket-handshake-seconds*)
+         (outer sb-impl::*deadline*)
          (ends (+ (get-internal-real-time)
                   (round (* seconds internal-time-units-per-second)))))
     (flet ((give-up ()
              (ignore-errors (close (wsd:socket client) :abort t))
              (error 'websocket-handshake-timeout :seconds seconds)))
-      (handler-bind ((sb-sys:deadline-timeout
-                       (lambda (condition)
-                         (declare (ignore condition))
-                         (when (>= (get-internal-real-time) ends) (give-up)))))
-        (sb-sys:with-deadline (:seconds seconds)
-          #-win32 (funcall thunk)
-          #+win32 (call-interrupted-past seconds thunk #'give-up))))))
+      (sb-sys:with-deadline (:seconds seconds)
+        ;; When our deadline won over any enclosing one, SBCL bound a fresh
+        ;; *DEADLINE* struct. Trust that identity rather than the clock: a
+        ;; futex wait (%CONDITION-WAIT in DIAL) can wake and signal
+        ;; DEADLINE-TIMEOUT a microsecond before GET-INTERNAL-REAL-TIME reaches
+        ;; ENDS. When an enclosing deadline fell first (*DEADLINE* is still
+        ;; OUTER), let it pass through until ENDS (covering a caller that
+        ;; defers a shorter outer deadline, like CALL-WITH-WATCHED-DEADLINE).
+        (let ((ours (not (eq sb-impl::*deadline* outer))))
+          (handler-bind ((sb-sys:deadline-timeout
+                           (lambda (condition)
+                             (declare (ignore condition))
+                             (when (or ours (>= (get-internal-real-time) ends))
+                               (give-up)))))
+            #-win32 (funcall thunk)
+            #+win32 (call-interrupted-past seconds thunk #'give-up)))))))
 
 (defmethod wsd:start-connection :around ((client websocket-driver.ws.client:client)
                                          &key &allow-other-keys)
