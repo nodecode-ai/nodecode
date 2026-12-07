@@ -963,6 +963,48 @@ to take. One file read (NLK:GATEWAY-INSTALLED-P); no process spawned."
               (namestring (merge-pathnames nlk::*default-store-path*)))
        (nlk:gateway-installed-p)))
 
+(defun gateway-active-unit-p (state)
+  "Whether STATE describes a supported, active or restarting service-manager
+unit (including one restarting after a watchdog or signal fault), as opposed to
+a stopped, unloaded, disabled, or failed unit."
+  (and state
+       (nlk:gateway-state-supported state)
+       (not (nlk:gateway-state-off state))
+       (not (equal (nlk:gateway-state-active state) "failed"))
+       (or (member (nlk:gateway-state-active state)
+                   '("active" "activating" "deactivating")
+                   :test #'equal)
+           (equal (nlk:gateway-state-sub state) "auto-restart"))
+       t))
+
+(defun shell-may-own-store-p (store-path &key (state #'nlk:gateway-state))
+  "Whether a TUI shell may start a foreground `serve' organism for STORE-PATH.
+Returns NIL while an active or restarting service-manager unit supervises
+STORE-PATH (so shells wait for the unit rather than hijacking history.db), and T
+when no unit supervises it or the unit is stopped, unloaded, or failed."
+  (not (and (gateway-supervises-p store-path)
+            (gateway-active-unit-p (ignore-errors (funcall state))))))
+
+(defun gateway-manager-label (&optional (manager nlk::*service-manager*))
+  "Human-readable service manager name for reconnect notices."
+  (case manager
+    (:systemd "systemd")
+    (:launchd "launchd")
+    (otherwise "the service manager")))
+
+(defvar *reconnect-jitter-state* nil
+  "Per-process PRNG state for reconnect jitter, lazily seeded independently.")
+
+(defun reconnect-jitter-seconds (base &optional (fraction 0.35))
+  "Non-negative jitter in seconds in [0, BASE * FRACTION], seeded independently
+per process so simultaneously restored shells spread out their reconnect dials."
+  (let ((span (* (max 0.0 (float base 1.0)) (max 0.0 (float fraction 1.0)))))
+    (if (<= span 0.0)
+        0.0
+        (let ((state (or *reconnect-jitter-state*
+                         (setf *reconnect-jitter-state* (make-random-state t)))))
+          (random span state)))))
+
 (defun gateway-returning-p (state)
   "Whether STATE's gateway serves, or is on its way back from an exit with
 no fault in it: running, starting, stopping, or waiting out the restart its
