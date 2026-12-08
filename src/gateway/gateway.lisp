@@ -574,7 +574,10 @@ its subscriptions and rows views. NIL is quiet."
   (cond
     ((null ws) nil)
     ((gw-loopback-client-p ws)
-     (stop-gw-peer ws) (remove-peer (car ws.subscriptions) ws) (close-rows-views ws))
+     (let ((state (stop-gw-peer ws)))
+       (remove-peer (car ws.subscriptions) ws)
+       (close-rows-views ws)
+       (on-gw-peer-closed state)))
     ;; Severed, never closed: whoever hangs up -- a shell's teardown first --
     ;; is not the socket's reader, and a close under that reader held every
     ;; quit for the two seconds its kill is bounded by (SEVER-WEBSOCKET).
@@ -2500,7 +2503,8 @@ position (the cursor a resume names), the target its next turn binds
                  (when-let (words (organism-note))
                    (tell "organism.note" (json-object "text" words))))))
       (when-let (state (and pid (find-gw-peer-state peer)))
-        (setf state.pid pid))
+        (setf state.pid pid)
+        (cancel-mcp-departure-timer pid))
       (when-let (state (find-gw-peer-state peer))
         (setf state.answers-p (and answers t))
         ;; The open questions, so a page that reloaded mid-question shows it.
@@ -2732,9 +2736,11 @@ ARGS its message) unless TEST."
   "ENV's declared Content-Type without its parameters, or NIL."
   (and (stringp type) (string-trim " " (subseq type 0 (position #\; type)))))
 
-(defun gateway-request-json (env &aux (length (or (getf env :content-length) 0)))
-  (when (> length 65536)
-    (nlk::protocol-refuse :request_too_large "HTTP request body exceeds 64 KiB"))
+(defun gateway-request-json (env &optional (limit 65536)
+                             &aux (length (or (getf env :content-length) 0)))
+  (when (> length limit)
+    (nlk::protocol-refuse :request_too_large
+                          "HTTP request body exceeds ~d KiB" (truncate limit 1024)))
   (when (zerop length)
     (return-from gateway-request-json (make-hash-table :test #'equal)))
   ;; Bodies are parsed only when declared JSON: parsing whatever
@@ -3864,14 +3870,28 @@ and client MCP servers. => the delete's plan."
   "NLK:DELETE-SESSION for the sessions route, DRY-RUN answering what would
 go: refused while a shell holds one of the sessions open or one runs a
 background evaluation (SESSION-DELETE-REFUSAL), and what this process holds
-of them dropped once they are gone."
-  (let ((plan (nlk:delete-session session-id :dry-run t)))
-    (multiple-value-bind (code message) (session-delete-refusal (getf plan :sessions))
-      (if code
-          (gateway-error-response 409 code message)
-          (let ((plan (if dry-run plan (delete-gateway-sessions session-id))))
-            (json-object "sessions" (coerce (getf plan :sessions) 'vector)
-                         (:getf plan "turns" "events")))))))
+of them dropped once they are gone. Also deletes a standby session that has
+not materialized in SQLite yet."
+  (if (and (nlk:on-standby-p session-id) (null (nlk:find-session session-id)))
+      (multiple-value-bind (code message) (session-delete-refusal (list session-id))
+        (if code
+            (gateway-error-response 409 code message)
+            (progn
+              (unless dry-run
+                (nlk::forget-standby-session session-id)
+                (close-session-rows-views (list session-id))
+                (dolist (table (list *gateway-sessions* *session-registry*))
+                  (sb-ext:with-locked-hash-table (table)
+                    (remhash session-id table)))
+                (forget-session-mcp-servers session-id))
+              (json-object "sessions" (vector session-id) "turns" 0 "events" 0))))
+      (let ((plan (nlk:delete-session session-id :dry-run t)))
+        (multiple-value-bind (code message) (session-delete-refusal (getf plan :sessions))
+          (if code
+              (gateway-error-response 409 code message)
+              (let ((plan (if dry-run plan (delete-gateway-sessions session-id))))
+                (json-object "sessions" (coerce (getf plan :sessions) 'vector)
+                             (:getf plan "turns" "events"))))))))
 
 (defparameter *prune-titles* 5
   "How many of a prune's sessions its answer names by title.")
@@ -3956,8 +3976,9 @@ go and deletes nothing)."
        (map 'vector #'gateway-session-entry-json
             (nlk:session-tree-order (session-directory (gateway-query-integer env "limit")))))
       ((and (eq method :post) (null session-id))
-       (let* ((request (gateway-request-json env))
-              (id (gethash "session_id" request)))
+       (let* ((request (gateway-request-json env 262144))
+              (id (gethash "session_id" request))
+              (pid (gethash "pid" request)))
          (require-non-empty (list id) "session_id must be a non-empty string"
                             :required t)
          ;; Creating an id that exists — durable or still standing by — is
@@ -3977,6 +3998,8 @@ go and deletes nothing)."
          (unless (member (gethash "mcp_servers" request) '(nil :null))
            (when-let (why (session-mcp-servers-refusal (gethash "mcp_servers" request)))
              (nlk::protocol-refuse :invalid_request "mcp_servers: ~a" why)))
+         (unless (typep pid '(or null (member :null) (integer 1)))
+           (nlk::protocol-refuse :invalid_request "pid: a process id, a positive integer"))
          ;; The target the session runs on, all optional: a launch's
          ;; `--provider', `--model' and `--effort' (#141), the members a
          ;; start_turn takes, checked the same way. A refused one is the
@@ -4012,7 +4035,8 @@ go and deletes nothing)."
                  (return-from handle-gateway-sessions-http
                    (gateway-error-response 400 (first refusal) (second refusal)))))
              (let ((servers (coerce (json-array request "mcp_servers") 'list)))
-               (when servers (set-session-mcp-servers id servers)))
+               (when servers
+                 (set-session-mcp-servers id servers :pid (and (integerp pid) pid))))
              ;; The target as read is said back: the shell sends it, its
              ;; members apart, on the first start_turn -- which an organism
              ;; that never read the spec takes word for word.
@@ -4454,6 +4478,48 @@ string gives back the name its first prompt makes. => the name now in effect."
 (defvar *session-mcp-servers-hooks* '()
   "Functions of (SESSION-ID SPECS) told each time a session's client MCP servers change; SPECS NIL drops them.")
 
+(defvar *mcp-departure-timers* (make-hash-table :test #'eql)
+  "Pid -> scheduled-timer waiting to drop that client's session MCP servers. Changed under *SESSION-MCP-SERVERS-LOCK*.")
+
+(defvar *mcp-servers-departure-seconds* 10
+  "How long the MCP servers of a client whose last link to this organism
+closed outlive it: one that links again within this -- a reattach, its next
+session's link -- keeps them.")
+
+(defun register-session-mcp-servers-hook (fn)
+  "Register FN in *SESSION-MCP-SERVERS-HOOKS* and return an atomic snapshot
+((SESSION-ID . SPECS) ...) of every session currently holding client MCP servers."
+  (bt2:with-lock-held (*session-mcp-servers-lock*)
+    (pushnew fn *session-mcp-servers-hooks*)
+    (loop for session-id being the hash-keys of *session-mcp-servers*
+            using (hash-value specs)
+          collect (cons session-id (copy-list specs)))))
+
+(defun unregister-session-mcp-servers-hook (fn)
+  "Remove FN from *SESSION-MCP-SERVERS-HOOKS* under *SESSION-MCP-SERVERS-LOCK*."
+  (bt2:with-lock-held (*session-mcp-servers-lock*)
+    (setf *session-mcp-servers-hooks* (delete fn *session-mcp-servers-hooks*))))
+
+(defun %cancel-mcp-departure-timer (pid)
+  "Cancel any pending departure timer for PID. Caller holds *SESSION-MCP-SERVERS-LOCK*."
+  (when-let (timer (and (integerp pid) (gethash pid *mcp-departure-timers*)))
+    (remhash pid *mcp-departure-timers*)
+    (nlk:cancel-timer timer)))
+
+(defun cancel-mcp-departure-timer (pid)
+  "Cancel any pending departure timer for PID when its client attaches again."
+  (when (integerp pid)
+    (bt2:with-lock-held (*session-mcp-servers-lock*)
+      (%cancel-mcp-departure-timer pid))))
+
+(defun %arm-mcp-departure-timer (pid)
+  "Schedule a coalesced departure timer for PID under *SESSION-MCP-SERVERS-LOCK*."
+  (%cancel-mcp-departure-timer pid)
+  (setf (gethash pid *mcp-departure-timers*)
+        (nlk:thread-timer (lambda () (drop-departed-mcp-servers pid))
+                          "mcp-servers-departure"
+                          *mcp-servers-departure-seconds*)))
+
 (defun session-mcp-servers (session-id)
   "The client MCP server specs SESSION-ID holds, every client's, a list of ACP
 McpServer objects, or NIL."
@@ -4518,8 +4584,23 @@ and every hook in *SESSION-MCP-SERVERS-HOOKS* is told them. => SPECS."
     (let ((holders (remove pid (gethash session-id *session-mcp-server-holders*) :key #'car)))
       (hold-session-mcp-servers session-id (if specs
                                                (append holders (list (cons pid (copy-list specs))))
-                                               holders))))
+                                               holders)))
+    ;; A fresh registration from PID cancels any stale departure timer from an
+    ;; earlier closed link so it cannot fire between this HTTP call and the
+    ;; new session's WebSocket subscribe.
+    (when (integerp pid)
+      (%cancel-mcp-departure-timer pid)))
   specs)
+
+(defun clear-session-mcp-servers ()
+  "Cancel pending departure timers and drop every held client MCP server list
+when the gateway stops."
+  (bt2:with-lock-held (*session-mcp-servers-lock*)
+    (loop for timer being the hash-values of *mcp-departure-timers*
+          do (nlk:cancel-timer timer))
+    (clrhash *mcp-departure-timers*)
+    (clrhash *session-mcp-server-holders*)
+    (clrhash *session-mcp-servers*)))
 
 (defun forget-session-mcp-servers (session-id)
   "Drop every client's MCP servers of SESSION-ID, a session that is gone."
@@ -4533,17 +4614,13 @@ and every hook in *SESSION-MCP-SERVERS-HOOKS* is told them. => SPECS."
     (loop for state being the hash-values of *gateway-peer-states*
             thereis (and (eql pid (gw-peer-state-pid state)) (not (gw-peer-state-closed-p state))))))
 
-(defvar *mcp-servers-departure-seconds* 10
-  "How long the MCP servers of a client whose last link to this organism
-closed outlive it: one that links again within this -- a reattach, its next
-session's link -- keeps them.")
-
 (defun drop-departed-mcp-servers (pid)
   "Drop the client MCP servers the client in process PID held, when no link
 of it to this organism is open: it quit, crashed or was killed, and its
 servers go with it."
   (when (integerp pid)
     (bt2:with-lock-held (*session-mcp-servers-lock*)
+      (remhash pid *mcp-departure-timers*)
       (unless (peer-pid-attached-p pid)
         (loop for (session-id . holders) in (alexandria:hash-table-alist *session-mcp-server-holders*)
               when (assoc pid holders)
@@ -4551,18 +4628,22 @@ servers go with it."
 
 (defun drop-mcp-servers-on-departure (pid)
   "A link of the client in process PID closed: when PID holds client MCP
-servers, drop them *MCP-SERVERS-DEPARTURE-SECONDS* later unless a link of it
-is open by then."
+servers and no other link of it is open, schedule a coalesced timer to drop
+them *MCP-SERVERS-DEPARTURE-SECONDS* later unless a link of it attaches first."
   ;; The wait covers a client between links: its link the organism let go
   ;; and the one it reattaches, or a session it closed and the next one it
   ;; opened, whose servers it sends before that link subscribes.
-  (when (and (integerp pid)
-             (bt2:with-lock-held (*session-mcp-servers-lock*)
-               (loop for holders being the hash-values of *session-mcp-server-holders*
-                       thereis (assoc pid holders))))
-    (spawn "mcp-servers-departure"
-      (sleep *mcp-servers-departure-seconds*)
-      (drop-departed-mcp-servers pid))))
+  (when (integerp pid)
+    (bt2:with-lock-held (*session-mcp-servers-lock*)
+      (when (and (not (peer-pid-attached-p pid))
+                 (loop for holders being the hash-values of *session-mcp-server-holders*
+                         thereis (assoc pid holders)))
+        (%arm-mcp-departure-timer pid)))))
+
+(defun on-gw-peer-closed (state)
+  "Clean up per-peer gateway resources once STATE's link has closed."
+  (when state
+    (drop-mcp-servers-on-departure state.pid)))
 
 (defun session-mcp-servers-unheard-text (session-id)
   "What SESSION-ID's model reads while its client handed it MCP servers no
@@ -4637,7 +4718,7 @@ until a request that names none sends others. => {session_id, servers,
 taken}: how many the session holds, every client's, and whether a cell
 connects them. The servers are never said back."
   (:route :post "mcp-servers" "session MCP servers")
-  (let* ((request (gateway-request-json env))
+  (let* ((request (gateway-request-json env 262144))
          (servers (gethash "servers" request))
          (pid (gethash "pid" request)))
     (when-let (why (session-mcp-servers-refusal servers))
@@ -4921,7 +5002,7 @@ the longest directory's (a path ending in /) that URI lies under."
                        (close-rows-views ws)
                        ;; The client's last link: the MCP servers it handed
                        ;; its sessions go with it, however it went.
-                       (when state (drop-mcp-servers-on-departure state.pid)))))
+                       (on-gw-peer-closed state))))
            (lambda-ignoring (responder)
              (wsd:start-connection ws))))
         ((and routed (not (cdr routed)) (not (gateway-http-authorized-p env)))
@@ -6092,6 +6173,13 @@ update poller and the folder's peripherals, TRIM as START-GATEWAY takes it.
               (declare (ignore next))
               (notice (and condition (nlk::hook-failure-text name key condition))
                       :level :error :key (nlk::hook-failure-key name key))))
+  (nlk:hook 'read-live-sections "gateway-mcp-unheard"
+            (lambda (next session-id)
+              (let ((sections (funcall next session-id))
+                    (unheard (ignore-errors (session-mcp-servers-unheard-text session-id))))
+                (if unheard
+                    (append sections (list (cons "mcp-session" unheard)))
+                    sections))))
   ;; What this boot picks up, and what it has to tell of it, before the
   ;; endpoint is published: the turns it picks up are told at their first
   ;; round, and the rest once the cells are up to hear it.
@@ -6262,6 +6350,8 @@ back after them (NLK:TRIM-MEMORY)."
     (nlk:unhook 'nlk:source-loaded "gateway-loaded")
     (nlk:unhook 'nlk::note-hook-failure "gateway-notice")
     (nlk:unhook 'note-turn-effort "gateway-footer")
+    (nlk:unhook 'read-live-sections "gateway-mcp-unheard")
+    (clear-session-mcp-servers)
     (setf *gateway-handler* nil
           *gateway-taskmaster* nil
           *gateway-bound-port* nil
