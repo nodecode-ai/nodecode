@@ -243,9 +243,14 @@ SCREEN-BUFFER once ROWS are laid out into it and before it is diffed."
 ;;; A command is a thunk the worker funcalls; the message it answers, if any,
 ;;; is sent to the loop. A list of commands runs each.
 
+(defun %quit-command ()
+  "The thunk QUIT-CMD returns: recognized by RUN-COMMAND so quit bypasses
+the worker queue."
+  (make-quit-msg))
+
 (defun quit-cmd ()
   "A command that stops the program."
-  (lambda () (make-quit-msg)))
+  #'%quit-command)
 
 (defun terminal-io-cmd (write)
   "A command that has the loop thread call WRITE with the terminal stream."

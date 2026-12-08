@@ -215,8 +215,10 @@ thread or the loop thread, whichever learned it. Answers the thread."
 ;;; --- commands and the worker ---------------------------------------------
 
 (defun run-command (program cmd)
-  "Queue CMD for the worker: a thunk, or a list of them."
+  "Queue CMD for the worker: a thunk, or a list of them. A quit command goes
+straight to the loop's mailbox so a blocked worker cannot hold up exit."
   (cond ((listp cmd) (dolist (c cmd) (run-command program c)))
+        ((eq cmd #'%quit-command) (send program (make-quit-msg)))
         ((functionp cmd) (sb-concurrency:send-message program.commands cmd))))
 
 (defun start-worker (program)
@@ -232,12 +234,19 @@ sends the message it answers."
                          (nlk:when-let (msg (funcall cmd)) (send program msg))))))))
   program.worker)
 
-(defun stop-worker (program)
-  "Stop the worker after the commands already queued, and join it."
+(defparameter *stop-worker-timeout-seconds* 2
+  "How long STOP-WORKER and teardown wait to join a busy worker or input
+thread before returning anyway.")
+
+(defun stop-worker (program &key (timeout *stop-worker-timeout-seconds*))
+  "Stop the worker after the commands already queued, and join it within
+TIMEOUT seconds (NIL waits without bound)."
   (nlk:when-let (worker program.worker)
     (sb-concurrency:send-message program.commands :stop)
     (when (bt2:thread-alive-p worker)
-      (bt2:join-thread worker))
+      (if timeout
+          (nlk::%join-bounded worker timeout)
+          (bt2:join-thread worker)))
     (setf program.worker nil)))
 
 ;;; --- the loop ------------------------------------------------------------
@@ -358,6 +367,16 @@ COUNT the number folded."
                    (render program.renderer (view program.model))
                    (setf last-painted-at (get-internal-real-time))))))))
 
+(defun %wait-input (stream)
+  "Wait briefly for bytes on STREAM without 1 kHz busy-polling."
+  #-win32
+  (if (and (typep stream 'sb-sys:fd-stream) (open-stream-p stream))
+      (unless (listen stream)
+        (sb-sys:wait-until-fd-usable (sb-sys:fd-stream-fd stream) :input 0.05 nil))
+      (sleep 0.001))
+  #+win32
+  (sleep 0.001))
+
 (defun input-loop (program &aux (ended nil))
   "Decode the tty into messages until the program stops, or the tty ends."
   ;; A tty ends when it hangs up -- its window closed, its ssh dropped, its
@@ -385,7 +404,7 @@ COUNT the number folded."
                                    finally (setf ended (eq msg :ended)))))
                  (dolist (msg events) (send program msg))
                  (cond (ended (hang-up program :grace *hang-up-grace-seconds*))
-                       ((null events) (sleep 0.001)))
+                       ((null events) (%wait-input stream)))
                  #+win32
                  (when (>= (get-internal-real-time) measure-at)
                    ;; no SIGWINCH here: resize when the measured size moved
@@ -501,7 +520,7 @@ model's INIT command, the first frame, then the loop."
       (ignore-errors (%undo-view-modes program))
       (ignore-errors (stop-worker program))
       (nlk:when-let (thread program.input-thread)
-        (ignore-errors (bt2:join-thread thread))
+        (ignore-errors (nlk::%join-bounded thread *stop-worker-timeout-seconds*))
         (setf program.input-thread nil))
       (ignore-errors
        (dolist (entry handlers)
