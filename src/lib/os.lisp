@@ -2795,3 +2795,143 @@ strands nothing (INTERRUPT-THREAD-SAFELY, whose answer this is)."
                       (if (eq thread (bt2:current-thread))
                           (funcall next thread) ; its own refusal
                           (progn (terminate-thread-safely thread) thread))))
+
+(defun shutdown-fd (fd)
+  "SHUT_RDWR on FD. Does not close it: another thread closing would race
+with fd reuse. A reader blocked in read returns with end of file or an
+error. => T when shutdown returned 0."
+  #-win32
+  (and (integerp fd) (not (minusp fd))
+       (zerop (sb-alien:alien-funcall
+               (sb-alien:extern-alien "shutdown"
+                                      (function sb-alien:int sb-alien:int sb-alien:int))
+               fd 2)))
+  #+win32 (progn fd nil))
+
+(defstruct cancel-fd-region
+  entries parent requested-p)
+
+(defvar *cancel-wake-fds* nil
+  "The current cancellable wait's socket ownership region, or NIL. Parent
+regions retire their entries too when a nested wait returns one to a pool.")
+
+(defvar *cancel-fd-lock* (bt2:make-lock :name "cancel-fds")
+  "Held to change any region, and for the whole of a waker's shutdowns: a socket
+forgotten (pooled) before the lock is taken is never cut by that waker.")
+
+;;; A descriptor number is not an ownership: closed, it is handed to the next
+;;; open in any thread, and a pooled connection keeps its number under a new
+;;; owner. The region keeps what the socket IS (device and inode, unique among
+;;; live sockets), the waker acts through a private duplicate of the number,
+;;; and only when that duplicate is still the socket noted. A duplicate pins
+;;; what it names, so nothing can change between the check and the shutdown.
+
+(defun fd-identity (fd)
+  "(DEV . INO) of the open file FD names, or NIL."
+  #-win32 (handler-case (let ((stat (sb-posix:fstat fd)))
+                          (cons (sb-posix:stat-dev stat) (sb-posix:stat-ino stat)))
+            (error () nil))
+  #+win32 (progn fd nil))
+
+(defun duplicate-fd (fd)
+  "A new close-on-exec descriptor for what FD names now, or NIL."
+  #-win32 (handler-case (sb-posix:fcntl fd #+linux 1030 #+darwin 67 #-(or linux darwin) 0 0)
+            (error () nil))
+  #+win32 (progn fd nil))
+
+(defun shutdown-owned-fd (fd identity)
+  "Shut down FD only through a duplicate still naming IDENTITY. Caller holds
+*cancel-fd-lock*, so pool publication cannot race the ownership check."
+  (when-let (copy (duplicate-fd fd))
+    (unwind-protect (and (equal identity (fd-identity copy)) (shutdown-fd copy))
+      (ignore-errors (sb-posix:close copy)))))
+
+(defun note-cancel-fd (fd)
+  "Remember FD for this wait. If cancellation won before a connect returned,
+wake its newly enrolled socket too; the empty-region wake is not lost."
+  (when (and *cancel-wake-fds* (integerp fd) (not (minusp fd)))
+    (let ((identity (fd-identity fd)))
+      (when identity
+        (bt2:with-lock-held (*cancel-fd-lock*)
+          (setf (cancel-fd-region-entries *cancel-wake-fds*)
+                (acons fd identity (remove fd (cancel-fd-region-entries *cancel-wake-fds*) :key #'car)))
+          (when (cancel-fd-region-requested-p *cancel-wake-fds*)
+            (shutdown-owned-fd fd identity)))))))
+
+(defun forget-cancel-fd (fd)
+  "A pool return retires FD from every enclosing wait before publication."
+  (when (integerp fd)
+    (bt2:with-lock-held (*cancel-fd-lock*)
+      (loop for region = *cancel-wake-fds* then (cancel-fd-region-parent region)
+            while region
+            do (setf (cancel-fd-region-entries region)
+                     (remove fd (cancel-fd-region-entries region) :key #'car))))))
+
+(defun shutdown-owned-fds (region)
+  "Latch cancellation and SHUT_RDWR only sockets REGION still owns.
+The shared lock orders enrollment, pool return and shutdown. => count cut."
+  (bt2:with-lock-held (*cancel-fd-lock*)
+    (setf (cancel-fd-region-requested-p region) t)
+    (loop for (fd . identity) in (cancel-fd-region-entries region)
+          count (shutdown-owned-fd fd identity))))
+
+(defun stream-fd (stream &optional (depth 4))
+  "A socket or file descriptor STREAM reads through, or NIL. Walks a
+keep-alive or TLS wrapper. Does not close anything."
+  (when (and stream (plusp depth) (streamp stream))
+    (cond ((sb-sys:fd-stream-p stream) (sb-sys:fd-stream-fd stream))
+          (t (or (let ((package (find-package :dexador.keep-alive-stream)))
+                   (when (and package (find-symbol "KEEP-ALIVE-STREAM" package)
+                              (typep stream (find-symbol "KEEP-ALIVE-STREAM" package)))
+                     (stream-fd (funcall (find-symbol "KEEP-ALIVE-STREAM-STREAM" package) stream)
+                                (1- depth))))
+                 (let ((package (find-package :cl+ssl)))
+                   (when (and package (find-symbol "SSL-STREAM" package)
+                              (typep stream (find-symbol "SSL-STREAM" package)))
+                     (stream-fd (funcall (find-symbol "SSL-STREAM-SOCKET" package) stream)
+                                (1- depth))))
+                 (dolist (slot (sb-mop:class-slots (class-of stream)))
+                   (let* ((name (sb-mop:slot-definition-name slot))
+                          (value (and (slot-boundp stream name) (slot-value stream name))))
+                     (when (streamp value)
+                       (let ((found (stream-fd value (1- depth))))
+                         (when found (return found)))))))))))
+
+(defun note-cancel-stream (stream)
+  (note-cancel-fd (ignore-errors (stream-fd stream))))
+
+(defvar *cancel-socket-hooks* nil)
+
+(defun install-cancel-socket-hooks ()
+  "Note the fd of a socket this thread opens or borrows while a cancellable
+wait is running. Idempotent. A missing library is skipped."
+  (unless *cancel-socket-hooks*
+    (setf *cancel-socket-hooks* t)
+    (when (and (fboundp 'usocket:socket-connect)
+               (not (sb-int:encapsulated-p 'usocket:socket-connect 'cancel-fd)))
+      (sb-int:encapsulate
+       'usocket:socket-connect 'cancel-fd
+       (lambda (next &rest args)
+         (let ((socket (apply next args)))
+           (ignore-errors
+            (note-cancel-fd (sb-bsd-sockets:socket-file-descriptor (usocket:socket socket))))
+           socket))))
+    (when (and (fboundp 'dexador.connection-cache:steal-connection)
+               (not (sb-int:encapsulated-p 'dexador.connection-cache:steal-connection 'cancel-fd)))
+      (sb-int:encapsulate
+       'dexador.connection-cache:steal-connection 'cancel-fd
+       (lambda (next &rest args)
+         (let ((stream (apply next args)))
+           (note-cancel-stream stream)
+           stream))))
+    ;; Pooled, a connection's next owner may be any thread: the wait that
+    ;; used it stops owning it before the pool can hand it out.
+    (when (and (fboundp 'dexador.connection-cache:push-connection)
+               (not (sb-int:encapsulated-p 'dexador.connection-cache:push-connection 'cancel-fd)))
+      (sb-int:encapsulate
+       'dexador.connection-cache:push-connection 'cancel-fd
+       (lambda (next host-port stream &rest more)
+         (forget-cancel-fd (ignore-errors (stream-fd stream)))
+         (apply next host-port stream more)))))
+  t)
+

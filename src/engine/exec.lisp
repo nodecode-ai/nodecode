@@ -454,7 +454,9 @@ and every EXEC-UPDATE of it carries."
   ;; Who stopped it, once someone did (EXEC-STOP-PROCESS): (:BY BY :REASON
   ;; WHY :AT WHEN :END OFFSET), END how far its output ran then. The first
   ;; stop is the one a card names.
-  (stopped nil))
+  (stopped nil)
+  (wakers-lock (bt2:make-lock :name "exec-wakers"))
+  (wakers nil))
 
 (nlk:access (process exec-process))
 
@@ -529,6 +531,27 @@ envelope and the harness will wake the session with the result."
 
 ;;; --- append / stop / reclaim ------------------------------------------------
 
+(defun call-with-exec-stop-waker (process waker thunk)
+  "Register WAKER on background eval PROCESS while THUNK runs. A stop already
+pending calls WAKER before THUNK. EXEC-STOP-PROCESS calls each registered
+waker outside the waker lock, after PROCESS.STOPPED is set, and never after
+THUNK's extent has ended."
+  (if (or (null process) (not (functionp waker)))
+      (funcall thunk)
+      (let ((entry (nlk::make-waker-entry waker))
+            (run nil))
+        (bt2:with-lock-held ((exec-process-wakers-lock process))
+          (if (exec-process-stopped process)
+              (setf run t)
+              (push entry (exec-process-wakers process))))
+        (when run (nlk::run-waker-entry entry))
+        (unwind-protect (funcall thunk)
+          (bt2:with-lock-held ((exec-process-wakers-lock process))
+            (setf (exec-process-wakers process)
+                  (remove entry (exec-process-wakers process) :count 1)))
+          (bt2:with-lock-held ((nlk::waker-entry-lock entry))
+            (setf (nlk::waker-entry-live entry) nil))))))
+
 (defun exec-stop-process (process &key hard message by reason &aux (thread process.wait-thread))
   "Abort a background evaluation: by default the BACKGROUND-EVAL-INTERRUPT
 condition injected into its thread; with HARD, thread termination
@@ -539,9 +562,15 @@ swallows the soft interrupt condition forces). BY names who stopped it --
   ;; MESSAGE, when given, is the value the soft abort exits with in place of
   ;; the verb's own text. Never under the registry lock (a shutdown holds it
   ;; here): the stop is one slot, set once.
-  (when (and by (null process.stopped) (eq :running process.status))
-    (setf process.stopped (list :by by :reason reason :at (get-internal-real-time)
-                                :end (exec-total-len process))))
+  (let ((wakers nil))
+    (bt2:with-lock-held ((exec-process-wakers-lock process))
+      (when (and by (null process.stopped) (eq :running process.status))
+        (setf process.stopped (list :by by :reason reason :at (get-internal-real-time)
+                                    :end (exec-total-len process))))
+      (when process.stopped
+        (setf wakers (shiftf (exec-process-wakers process) nil))))
+    (dolist (entry wakers)
+      (nlk::run-waker-entry entry)))
   (if hard
       (when (and thread (bt2:thread-alive-p thread))
         (nlk:terminate-thread-safely thread))
@@ -2117,6 +2146,49 @@ children files on Linux, through one process table elsewhere."
                  (setf frontier next))))
     (nreverse found)))
 
+(defun proc-start-ticks (pid)
+  "PID's start time in clock ticks since boot (/proc stat field 22), or NIL:
+with the pid, what tells a process from a later one given its number."
+  #+linux
+  (when-let (text (proc-text (format nil "/proc/~d/" pid) "stat"))
+    (let ((fields (ppcre:split "\\s+" (subseq text (1+ (or (position #\) text :from-end t) -1))))))
+      (ignore-errors (parse-integer (nth 20 fields)))))
+  #-linux (progn pid nil))
+
+
+(defun signal-shell-tree (pid &key (grace 0.2))
+  "Ask the tree of PID, this image's unreaped (sh ...) child, to exit: SIGTERM
+to each descendant and its group, enumerated before any dies, then to PID and
+its group; after GRACE, SIGKILL to whatever of it is still there. The session
+wrapper (setsid) may fork, and the command then leads a session of its own
+that a signal to PID's group never reaches. A descendant is signalled only
+while its start time is the one enumerated, so a number freed and handed out
+again meanwhile is left alone; PID is unreaped, so its number is still its."
+  #-linux (nlk::signal-child-group pid :grace grace)
+  #+linux
+  (let ((tree (loop for child in (proc-descendants pid)
+                    for start = (proc-start-ticks child)
+                    when start collect (cons child start))))
+    (labels ((same-p (entry) (eql (cdr entry) (proc-start-ticks (car entry))))
+             (running-p (id) (and (pid-live-p id) (not (eql #\Z (proc-state id)))))
+             (hit (signal)
+               (dolist (entry tree)
+                 (when (same-p entry)
+                   (ignore-errors (sb-posix:kill (- (car entry)) signal))
+                   (ignore-errors (sb-posix:kill (car entry) signal))))
+               (ignore-errors (sb-posix:kill (- pid) signal))
+               (ignore-errors (sb-posix:kill pid signal))))
+      (hit sb-posix:sigterm)
+      (loop with deadline = (+ (get-internal-real-time)
+                               (round (* grace internal-time-units-per-second)))
+            while (and (or (running-p pid) (some #'same-p tree))
+                       (< (get-internal-real-time) deadline))
+            do (sleep 0.02))
+      (when (or (running-p pid) (some #'same-p tree))
+        (hit sb-posix:sigkill))))
+  t)
+
+
 (defun kill-process-tree (pid)
   "SIGKILL PID's whole tree: the descendants enumerated BEFORE any of them
 dies (a killed parent reparents its children away), then PID, then PID's
@@ -2310,7 +2382,16 @@ after N s] line."
                          (kill-process-tree pid)
                          (ignore-errors (wait-for-child pid process)))
                        (ignore-errors (close output-stream)))
-          (bind (((captured cut) (slurp-bounded output-stream *sh-capture-limit* *sh-chunk*)))
+          (bind (((captured cut)
+                  (let ((kill-tree (lambda () (signal-shell-tree pid))))
+                    (nlk::call-with-cancellation-waker
+                     *current-durable-turn*
+                     kill-tree
+                     (lambda ()
+                       (call-with-exec-stop-waker
+                        *current-exec-process*
+                        kill-tree
+                        (lambda () (slurp-bounded output-stream *sh-capture-limit* *sh-chunk*))))))))
             ;; The tree goes before the wait: a child still writing into a pipe
             ;; nobody reads would block there forever, and the wait with it.
             (when (and cut (pid-live-p pid)) (kill-process-tree pid))
