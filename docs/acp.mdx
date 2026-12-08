@@ -30,7 +30,7 @@ JetBrains IDEs, in `~/.jetbrains/acp.json`:
 }
 ```
 
-Any other client runs `nodecode acp`, with `-p NAME` before `acp` for another profile and `--acp-version auto|1|2`, `--store PATH` or `--ephemeral` after it (`NODECODE_ACP_PROTOCOL` sets the same version mode when the flag is absent). It speaks protocol version 1.
+Any other client runs `nodecode acp`, with `-p NAME` before `acp` for another profile and `--acp-version auto|1|2`, `--store PATH` or `--ephemeral` after it (`NODECODE_ACP_PROTOCOL` sets the same version mode when the flag is absent). By default (`auto`), it detects ACP v1 clients and negotiates ACP v2 whenever the client speaks v2.
 
 ## What the editor asks
 
