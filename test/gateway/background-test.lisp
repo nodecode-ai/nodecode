@@ -1146,7 +1146,8 @@ FAKE-LAUNCHD made from OPTIONS."
                                   :error-template-directory nil
                                   :persistent-connections-p nil
                                   :taskmaster taskmaster))
-         (workers nil))
+         (workers nil)
+         (stopped nil))
     (unwind-protect
          (progn
            (hunchentoot:start acceptor)
@@ -1154,6 +1155,7 @@ FAKE-LAUNCHD made from OPTIONS."
            (setf workers (copy-list (nle::gateway-pooled-taskmaster-workers taskmaster)))
            (is (plusp (length workers)) "at least one pool worker was created")
            (hunchentoot:stop acceptor :soft t)
-           (is (every (lambda (th) (not (bt2:thread-alive-p th))) workers) "shutdown joined every pool worker thread before returning")
+           (setf stopped t)
+           (is (every (lambda (th) (not (sb-thread:thread-alive-p th))) workers) "shutdown joined every pool worker thread before returning")
            (is (= 0 (nle::gateway-pooled-taskmaster-worker-count taskmaster)) "worker-count is zero after shutdown"))
-      (ignore-errors (hunchentoot:stop acceptor :soft t)))))
+      (unless stopped (ignore-errors (hunchentoot:stop acceptor :soft t))))))
