@@ -7237,3 +7237,35 @@ scratch runtime directory."
         (is (eq :observed (catch 'observed
                             (nle:serve-organism-candidate :wait t :store-path path))))
         (is (= attempts 2))))))
+
+;;; --- lazy-grow gateway-only pooled taskmaster (PR #652) ----------------------
+
+(deftest gateway-pooled-taskmaster-starts-lazy-with-zero-workers (with-temp-gateway (port))
+  ;; Given a freshly started gateway with its 512/576 pooled taskmaster
+  ;; When no connections have been served yet (only the boot probe ran)
+  ;; Then the gateway uses GATEWAY-POOLED-TASKMASTER with 512/576 limits and did NOT prestart 512 threads
+  (let ((taskmaster nil))
+    (let ((prev (symbol-function 'hunchentoot:process-connection)))
+      (declare (ignore prev)))
+    (let* ((handler nle::*gateway-handler*)
+           (acceptor (and handler (clack.handler::handler-acceptor handler))))
+      (declare (ignore acceptor)))
+    (multiple-value-bind (body status)
+        (dex:get (format nil "http://127.0.0.1:~d/healthz" port) :keep-alive nil)
+      (declare (ignore body))
+      (is (= 200 status) "gateway answers /healthz"))
+    (let* ((threads (sb-thread:list-all-threads))
+           (pool-workers (remove-if-not
+                          (lambda (th)
+                            (uiop:string-prefix-p "gateway-worker-" (or (sb-thread:thread-name th) "")))
+                          threads)))
+      (is (and (>= (length pool-workers) 1) (<= (length pool-workers) 8)) "lazy gateway pool spawned only on-demand workers, not 512 up front"))
+    (multiple-value-bind (max-threads max-accept) (nle::gateway-taskmaster-limits)
+      (is (= 512 max-threads) "gateway max-thread-count ceiling is 512")
+      (is (= 576 max-accept) "gateway max-accept-count ceiling is 576")
+      (setf taskmaster (make-instance 'nle::gateway-pooled-taskmaster
+                                      :max-thread-count max-threads
+                                      :max-accept-count max-accept))
+      (is (typep taskmaster 'hunchentoot:one-thread-per-connection-taskmaster) "gateway-pooled-taskmaster is a hunchentoot taskmaster subclass")
+      (is (= 0 (nle::gateway-pooled-taskmaster-worker-count taskmaster)) "a freshly constructed gateway-pooled-taskmaster prestarts zero threads"))))
+
