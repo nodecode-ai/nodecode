@@ -133,6 +133,13 @@ head, saying how much was left out.")
   ;; recaps): suppressed on ACP streams and history replays so background
   ;; reflections never emit unsolicited messages outside a prompt turn.
   (recorded-turns (make-hash-table :test #'equal) :read-only t)
+  ;; v2 streaming message ids (protected by AGENT.LOCK), foreground state,
+  ;; replayFrom marker, and per-session idempotencyKey -> messageId cache.
+  (message-id nil)
+  (thought-id nil)
+  (v2-state "idle")
+  (opening-replay nil)
+  (idempotency (make-hash-table :test #'equal) :read-only t)
   ;; Question id -> the session/request_permission id it went out as.
   (questions (make-hash-table :test #'equal) :read-only t)
   ;; The calls opened and not yet closed: call id -> (TOOL-NAME . ARGUMENTS),
@@ -163,9 +170,9 @@ NODECODE_ACP_PROTOCOL, defaulting to :AUTO."
 (defun acp-supported-versions (mode)
   "The sorted list of ACP protocol versions this agent offers under MODE."
   (ecase mode
-    (:auto (list 1))
+    (:auto (list 1 2))
     (:v1 (list 1))
-    (:v2 '())))
+    (:v2 (list 2))))
 
 (defun acp-protocol-key (agent)
   "The CLOS dispatch key (:V1 or :V2) for AGENT's negotiated protocol version."
@@ -622,6 +629,16 @@ as ACP-PATCH-HUNKS reads its patch."
                         (acp-patch-hunks patch)
                         patch)))
 
+(defun acp-diff-binary-files (session metadata)
+  "Binary files in METADATA's workspace_diff (no text patch) as (PATH CREATED DELETED)."
+  (loop for file across (json-array metadata "workspace_diff" "files")
+        for path = (json-value file :text "path")
+        for patch = (json-value file :string "patch")
+        when (and path (null patch) (json-value file :boolean "binary"))
+          collect (list (acp-absolute-path session path)
+                        (json-value file :boolean "created")
+                        (json-value file :boolean "deleted"))))
+
 (defun acp-diff-content (files)
   "FILES (ACP-DIFF-FILES) as ACP v1 diff content: a block a hunk, a new
 file's old text null and a deleted one's new text empty."
@@ -709,6 +726,7 @@ diff of every file it changed ahead of its result."
          ;; last one's exit status ride the close.
          (commands (and arguments (acp-shell-commands name arguments metadata)))
          (files (acp-diff-files session metadata))
+         (binary-files (acp-diff-binary-files session metadata))
          (result (acp-result-text (or (json-value payload :string "result") "")))
          (shown (if (> (length result) *acp-tool-output-chars*)
                     (format nil "~a~%... (~:d more characters)"
@@ -725,7 +743,7 @@ diff of every file it changed ahead of its result."
                  :opt "rawInput" (and commands (acp-raw-input name arguments metadata))
                  :opt "rawOutput" (when-let (code (and commands (acp-exit-code result)))
                                     (json-object "exitCode" code))
-                 "content" (coerce (append (acp-wire-diff-blocks version files)
+                 "content" (coerce (append (acp-wire-diff-blocks version files :binary binary-files)
                                            (list (json-object "type" "content" "content" (acp-text-block shown))))
                                    'vector))))
 
@@ -797,20 +815,30 @@ its result, and a client would show it running for good."
        ;; of the conversation stream.
        (unless (equal "follow-up" (json-value payload :string "disposition"))
          (unless (and (not history) (acp-own-turn-p session fact))
-           (acp-chunk agent session "user_message_chunk"
-                      (let ((message (json-value payload :any "message")))
-                        (if (stringp message) message (acp-message-text message)))
-                      :message-id (or (json-value fact :string "event" "metadata" "command_id")
-                                      (json-value fact :string "event" "event_id")
-                                      turn)))))
+           (let ((text (let ((message (json-value payload :any "message")))
+                         (if (stringp message) message (acp-message-text message))))
+                 (mid (or (json-value fact :string "event" "metadata" "command_id")
+                          (json-value fact :string "event" "event_id")
+                          turn)))
+             (if (and history (eq version :v2))
+                 (acp-v2-whole-message agent session "user_message" mid text)
+                 (acp-chunk agent session "user_message_chunk" text :message-id mid))))))
       ((equal kind "turn.assistant_message_completed")
-       (let ((message (json-value payload :object "message")))
-         (acp-chunk agent session "agent_thought_chunk"
-                    (acp-unsaid (if history "" session.thought)
-                                (or (json-value message :string "reasoning_content") "")))
-         (acp-chunk agent session "agent_message_chunk"
-                    (acp-unsaid (if history "" session.said) (acp-message-text message)))
-         (setf session.said "" session.thought "")))
+       (let ((message (json-value payload :object "message"))
+             (fact-id (or (json-value fact :string "event" "event_id") turn)))
+         (let ((reasoning (acp-unsaid (if history "" session.thought)
+                                      (or (json-value message :string "reasoning_content") "")))
+               (text (acp-unsaid (if history "" session.said) (acp-message-text message)))
+               (tid (and history fact-id (format nil "thought-~a" fact-id)))
+               (mid (and history fact-id (format nil "agent-~a" fact-id))))
+           (if (and history (eq version :v2))
+               (progn (acp-v2-whole-message agent session "agent_thought" tid reasoning)
+                      (acp-v2-whole-message agent session "agent_message" mid text))
+               (progn (acp-chunk agent session "agent_thought_chunk" reasoning :message-id tid)
+                      (acp-chunk agent session "agent_message_chunk" text :message-id mid))))
+         (bt2:with-lock-held (agent.lock)
+           (setf session.said "" session.thought ""
+                 session.message-id nil session.thought-id nil))))
       ((equal kind "turn.tool_call_started")
        (acp-update agent session (acp-tool-call session payload version)))
       ((equal kind "turn.tool_result")
@@ -819,7 +847,9 @@ its result, and a client would show it running for good."
        (unless history
          (acp-count-usage agent session turn payload)))
       ((member kind '("turn.completed" "turn.failed" "turn.cancelled") :test #'equal)
-       (setf session.said "" session.thought "")
+       (bt2:with-lock-held (agent.lock)
+         (setf session.said "" session.thought ""
+               session.message-id nil session.thought-id nil))
        (acp-fail-open-calls agent session)
        (unless history
          (acp-turn-ended agent session turn kind payload))))))
@@ -928,7 +958,13 @@ folded onto what was read after a resume, read for its cursor otherwise."
           (setf session.cursor (max cursor (or session.cursor 0))))
         (setf session.replay :quiet)
         (let ((opening (shiftf session.opening nil))
-              (title (json-value payload :text "title")))
+              (title (json-value payload :text "title"))
+              (active (equal "active" (json-value payload :string "admission_state"))))
+          (bt2:with-lock-held (agent.lock)
+            (setf session.v2-state
+                  (cond ((plusp (hash-table-count session.questions)) "requires_action")
+                        (active "running")
+                        (t "idle"))))
           (acp-wire-replay-finished (acp-protocol-key agent) agent session opening resumed title))))))
 
 (defun acp-title (agent session title)
@@ -959,8 +995,10 @@ first pin, the default moving under it) goes out once."
 are not the ones it was last told: a catalog the organism says moved more
 than once goes out once."
   (let* ((commands (acp-available-commands agent))
-         (text (encode-json-object (json-object "c" commands))))
-    (when (and (plusp (length commands)) (not (equal text session.told-commands)))
+         (text (encode-json-object (json-object "c" commands)))
+         (allow-empty (eq :v2 (acp-protocol-key agent))))
+    (when (and (or allow-empty (plusp (length commands)))
+               (not (equal text session.told-commands)))
       (setf session.told-commands text)
       (acp-update agent session (json-object "sessionUpdate" "available_commands_update"
                                              "availableCommands" commands)))))
@@ -998,6 +1036,10 @@ to SESSION's pending prompt entries."
                                  entry.cancelled)))
                 (when (and cancelled session.ws)
                   (ignore-errors (send-withdraw-prompt session.ws session.id entry.command)))))
+             ((equal "turn already admitted" (json-value result :string "message"))
+              (bt2:with-lock-held (agent.lock)
+                (setf session.prompts (delete entry session.prompts :test #'eq :count 1)))
+              (acp-wire-prompt-duplicate version agent session entry))
              (t
               (let ((turn (json-value result :text "response" "turn_id"))
                     (cancelled nil))
@@ -1025,7 +1067,9 @@ to SESSION's pending prompt entries."
            (acp-chunk agent session "agent_thought_chunk" text))
           ;; A retry voids what its attempt streamed: the next streams anew.
           ((equal type "stream_reset")
-           (setf session.said "" session.thought "")))))
+           (bt2:with-lock-held (agent.lock)
+             (setf session.said "" session.thought ""
+                   session.message-id nil session.thought-id nil))))))
 
 (defparameter +acp-allow-words+ '("allow" "yes" "approve" "accept" "ok" "run" "continue" "proceed")
   "Words a question's choice begins with when it lets the thing asked about happen.")
@@ -1050,6 +1094,29 @@ to SESSION's pending prompt entries."
     (dolist (id ids)
       (acp-notify agent "$/cancel_request" (json-object "requestId" id)))))
 
+(defun acp-v2-state-update (agent session state &key stop-reason error usage)
+  "Emit a v2 state_update notification for SESSION and record SESSION.V2-STATE."
+  (bt2:with-lock-held (agent.lock)
+    (setf session.v2-state state))
+  (acp-update agent session
+              (json-object "sessionUpdate" "state_update"
+                           "state" state
+                           :opt "stopReason" stop-reason
+                           :opt "error" error
+                           :opt "usage" usage)))
+
+(defun acp-v2-maybe-resume-running (agent session)
+  "After permission questions clear in v2, transition back from requires_action
+to running when foreground work is still active."
+  (when (eq :v2 (acp-protocol-key agent))
+    (let ((resume-p (bt2:with-lock-held (agent.lock)
+                      (and (equal session.v2-state "requires_action")
+                           (zerop (hash-table-count session.questions))
+                           (some (lambda (entry) (member entry.state '(:running :submitting)))
+                                 session.prompts)))))
+      (when resume-p
+        (acp-v2-state-update agent session "running")))))
+
 (defun acp-on-questions (agent session payload)
   "The organism's open questions: each new one of SESSION's goes to the
 client as a session/request_permission; one gone before the client answered
@@ -1057,11 +1124,16 @@ is withdrawn."
   (let ((open (remove-if-not (lambda (question)
                                (equal session.id (json-value question :string "session_id")))
                              (or (json-value payload :array "questions") #())))
-        (version (acp-protocol-key agent)))
+        (version (acp-protocol-key agent))
+        (opened-any nil))
     (loop for question across open
           for qid = (json-value question :text "question_id")
           when (and qid (not (bt2:with-lock-held (agent.lock) (gethash qid session.questions))))
-            do (let* ((title (or (json-value question :text "title") ""))
+            do (unless opened-any
+                 (setf opened-any t)
+                 (when (eq version :v2)
+                   (acp-v2-state-update agent session "requires_action")))
+               (let* ((title (or (json-value question :text "title") ""))
                       (detail (json-value question :text "detail"))
                       (choices (coerce (or (json-value question :array "choices") #()) 'list))
                       (options (map 'vector
@@ -1083,7 +1155,9 @@ is withdrawn."
                                          (remhash id agent.asked)
                                          id)))))
       (dolist (id withdrawn)
-        (acp-notify agent "$/cancel_request" (json-object "requestId" id))))))
+        (acp-notify agent "$/cancel_request" (json-object "requestId" id)))
+      (when withdrawn
+        (acp-v2-maybe-resume-running agent session)))))
 
 (defun acp-on-frame (agent session message)
   "One frame the gateway sent SESSION's link."
@@ -1170,16 +1244,28 @@ unknown one is the client's not-found, naming it. => the session's detail."
       (acp-drop-mcp-servers agent session)
       (acp-refuse -32603 "~a" condition))))
 
-(defun acp-mcp-servers (params)
+(defun acp-mcp-servers (params &optional (version :v1))
   "The MCP servers PARAMS' mcpServers hands the session, as a list, refused
 as invalid params when one is no stdio or http server the organism holds
-(SESSION-MCP-SERVERS-REFUSAL)."
+(SESSION-MCP-SERVERS-REFUSAL). In :V2, every server must explicitly name its
+type and stdio commands must be absolute paths."
   (let ((servers (gethash "mcpServers" params)))
     (if (member servers '(nil :null))
         '()
         (if-let (why (session-mcp-servers-refusal servers))
           (acp-refuse -32602 "mcpServers: ~a" why)
-          (coerce servers 'list)))))
+          (let ((list (coerce servers 'list)))
+            (when (eq version :v2)
+              (dolist (spec list)
+                (let ((type (json-value spec :string "type"))
+                      (name (json-value spec :text "name")))
+                  (unless type
+                    (acp-refuse -32602 "mcpServers: MCP server ~s must specify type in ACP v2" name))
+                  (when (equal type "stdio")
+                    (let ((cmd (json-value spec :text "command")))
+                      (unless (and cmd (uiop:absolute-pathname-p (uiop:parse-native-namestring cmd)))
+                        (acp-refuse -32602 "mcpServers: MCP server ~s command must be an absolute path in ACP v2" name)))))))
+            list)))))
 
 (defun acp-send-mcp-servers (agent session-id servers)
   "Have the organism hold SERVERS as the client MCP servers this client holds
@@ -1208,7 +1294,7 @@ A refusal is said on stderr: the session is let go all the same."
 (defun acp-new-session (agent params)
   "session/new: a fresh gateway session working in the client's folder."
   (let* ((cwd (acp-cwd params))
-         (servers (acp-mcp-servers params))
+         (servers (acp-mcp-servers params (acp-protocol-key agent)))
          (session (make-acp-session :id (fresh-session-id) :cwd cwd :mcp-servers servers)))
     (acp-http agent :post "/api/gateway/sessions"
               (json-object "session_id" session.id
@@ -1222,7 +1308,7 @@ A refusal is said on stderr: the session is let go all the same."
   "session/fork: a new gateway session forked from the one PARAMS name at
 its head, as the shell's /fork makes one, working in the client's folder."
   (let* ((cwd (acp-cwd params))
-         (servers (acp-mcp-servers params))
+         (servers (acp-mcp-servers params (acp-protocol-key agent)))
          (parent (json-value params :text "sessionId"))
          (session (make-acp-session :id (fresh-session-id) :cwd cwd :mcp-servers servers)))
     (unless parent (acp-refuse -32602 "sessionId is required"))
@@ -1241,11 +1327,11 @@ its head, as the shell's /fork makes one, working in the client's folder."
     (acp-open agent session)
     (acp-wire-session-setup-result (acp-protocol-key agent) agent session :session-id session.id)))
 
-(defun acp-load-session (agent id params &key history)
+(defun acp-load-session (agent id params &key history opening-replay)
   "session/load (HISTORY: the conversation sent again as updates) or
 session/resume: the session's link, answered once its replay is read."
   (let* ((cwd (acp-cwd params))
-         (servers (acp-mcp-servers params))
+         (servers (acp-mcp-servers params (acp-protocol-key agent)))
          (session-id (json-value params :text "sessionId")))
     (unless session-id (acp-refuse -32602 "sessionId is required"))
     ;; The organism's own answer: an unknown id is the client's not-found.
@@ -1258,9 +1344,18 @@ session/resume: the session's link, answered once its replay is read."
                                         :cwd (or (json-value detail :text "cwd") cwd)
                                         :replay (if history :history :quiet)
                                         :opening id
+                                        :opening-replay opening-replay
                                         :mcp-servers servers)))
     ;; Answered from the link, once the replay ends (ACP-ON-REPLAY).
     :deferred))
+
+(defun acp-resume-session-v2 (agent id params)
+  "v2 session/resume: validates optional replayFrom ({type: \"start\"} or null)."
+  (let* ((raw (gethash "replayFrom" params))
+         (history (cond ((member raw '(nil :null)) nil)
+                        ((and (hash-table-p raw) (equal "start" (json-value raw :string "type"))) t)
+                        (t (acp-refuse -32602 "replayFrom must be null or {\"type\": \"start\"}")))))
+    (acp-load-session agent id params :history history :opening-replay history)))
 
 (defun acp-list-sessions (agent params)
   "session/list: this home's sessions, newest first, a page at a time,
@@ -1294,16 +1389,22 @@ those begun in CWD alone when it is given."
 (defun acp-close-local-session (agent session)
   "Tear down SESSION locally: cancel turns/prompts, withdraw open questions,
 drop MCP servers, and sever the gateway link."
-  (let ((cancelled-p (acp-cancel agent session)))
+  (let ((cancelled-p (acp-cancel agent session))
+        (v2-p (eq :v2 (acp-protocol-key agent))))
     (acp-cancel-open-questions agent session)
     (when cancelled-p
       ;; Let the :cancel-turn / :withdraw-prompt frame flush to the gateway
+      ;; (and give v2 a brief window for turn.cancelled to land naturally)
       ;; before severing the socket.
-      (sleep 0.05)))
+      (if v2-p
+          (wait-until (lambda () (equal session.v2-state "idle"))
+                      (deadline-after 0.5) 0.02)
+          (sleep 0.05))))
   (let ((entries (bt2:with-lock-held (agent.lock)
                    (remhash session.id agent.sessions)
                    (shiftf session.prompts '()))))
-    (when entries
+    (when (or entries (and (eq :v2 (acp-protocol-key agent))
+                           (not (equal session.v2-state "idle"))))
       (acp-wire-close-pending (acp-protocol-key agent) agent session entries)))
   (acp-drop-mcp-servers agent session)
   (acp-detach session))
@@ -1340,32 +1441,48 @@ succeeds silently (ACP-DELETE-002)."
                           (sleep 0.05))
                          (t (error refusal)))))))))
 
-(defun acp-prompt-content (blocks)
+(defun acp-prompt-content (blocks &optional (version :v1))
   "The prompt's content BLOCKS as (values TEXT IMAGES): the text a turn is
 asked, files the client attached named or written out in it, and its
-pictures as (MEDIA-TYPE . BASE64)."
+pictures as (MEDIA-TYPE . BASE64). In :V2, unknown or unadvertised block
+types and embedded resources lacking both text and blob are refused (-32602)."
   (let ((images '())
-        (parts '()))
+        (parts '())
+        (v2-p (eq version :v2)))
     (loop for block across (or blocks #())
-          for type = (json-value block :string "type")
+          for type = (and (hash-table-p block) (json-value block :string "type"))
           do (cond
                ((equal type "text")
-                (push (or (json-value block :string "text") "") parts))
+                (let ((text (gethash "text" block)))
+                  (when (and v2-p (not (stringp text)))
+                    (acp-refuse -32602 "text content block requires string text"))
+                  (push (or text "") parts)))
                ((equal type "image")
                 (let ((data (json-value block :text "data"))
                       (media (json-value block :text "mimeType")))
+                  (when (and v2-p (not (and data media)))
+                    (acp-refuse -32602 "image content block requires data and mimeType"))
                   (when (and data media) (push (cons media data) images))))
                ((equal type "resource_link")
-                (push (format nil "~a: ~a" (or (json-value block :text "name") "file")
-                              (acp-uri-path (json-value block :string "uri")))
-                      parts))
+                (let ((uri (json-value block :string "uri")))
+                  (when (and v2-p (not (and (stringp uri) (plusp (length uri)))))
+                    (acp-refuse -32602 "resource_link block requires non-empty uri"))
+                  (push (format nil "~a: ~a" (or (json-value block :text "name") "file")
+                                (acp-uri-path uri))
+                        parts)))
                ((equal type "resource")
                 (let* ((resource (json-value block :object "resource"))
-                       (text (json-value resource :string "text"))
-                       (where (acp-uri-path (json-value resource :string "uri"))))
-                  (if text
+                       (text (and resource (gethash "text" resource)))
+                       (blob (and resource (gethash "blob" resource)))
+                       (where (acp-uri-path (and resource (json-value resource :string "uri")))))
+                  (when (and v2-p (not (and (hash-table-p resource)
+                                            (or (stringp text) (stringp blob)))))
+                    (acp-refuse -32602 "embedded resource must include text or blob"))
+                  (if (stringp text)
                       (push (format nil "~a:~%```~%~a~%```" where text) parts)
-                      (push (format nil "attached: ~a" where) parts))))))
+                      (push (format nil "attached: ~a" where) parts))))
+               (v2-p
+                (acp-refuse -32602 "unsupported prompt content block type ~s" type))))
     (values (format nil "~{~a~^~%~%~}" (reverse parts)) (reverse images))))
 
 (defun acp-uri-path (uri)
@@ -1377,24 +1494,35 @@ pictures as (MEDIA-TYPE . BASE64)."
 
 (defun acp-prompt (agent id params)
   "session/prompt: delegate admission to the active protocol wire adapter."
-  (let ((session (acp-session-of agent params)))
-    (multiple-value-bind (text images) (acp-prompt-content (json-value params :array "prompt"))
+  (let ((session (acp-session-of agent params))
+        (version (acp-protocol-key agent)))
+    (multiple-value-bind (text images) (acp-prompt-content (json-value params :array "prompt") version)
       (when (and (zerop (length (string-trim '(#\Space #\Newline #\Tab) text))) (null images))
         (acp-refuse -32602 "the prompt is empty"))
-      (acp-wire-prompt (acp-protocol-key agent) agent id session text images params))))
+      (acp-wire-prompt version agent id session text images params))))
+
+(declaim (ftype function acp-v2-insert-prompt acp-v2-whole-message))
+
+(defun acp-idempotency-command-id (session-id key)
+  "Deterministic durable command_id derived from SESSION-ID and KEY so core's
+SQLite command_id deduplication recognizes idempotencyKey across connections."
+  (format nil "acp-idem-~a"
+          (subseq (nlk::sha256-text (format nil "~a:~a" session-id key)) 0 32)))
 
 (defun acp-start-prompt (agent id session text images &key idempotency-key message-id)
   "Submit TEXT and IMAGES on SESSION through core's durable turn queue -- or
 run a slash command when LINE names one. => :DEFERRED."
   (when (and (null images) (acp-slash-command-p agent text))
     (return-from acp-start-prompt
-      (acp-slash agent id session text :message-id message-id)))
+      (acp-slash agent id session text :message-id message-id :idempotency-key idempotency-key)))
   (unless (wait-until (lambda () (member session.link '(:attached :closed)))
                       (deadline-after *acp-reattach-seconds*) 0.05)
     (acp-refuse -32603 "the organism is not reachable"))
   (when (eq session.link :closed)
     (acp-refuse-unknown session.id "session ~a is closed" session.id))
-  (let* ((command (nlk:make-durable-id "command"))
+  (let* ((command (if idempotency-key
+                      (acp-idempotency-command-id session.id idempotency-key)
+                      (nlk:make-durable-id "command")))
          (entry (make-acp-prompt-entry :id id
                                        :command command
                                        :state :submitting
@@ -1413,16 +1541,19 @@ run a slash command when LINE names one. => :DEFERRED."
         (acp-refuse -32603 "the prompt could not be sent: ~a" condition)))
     :deferred))
 
-(defun acp-slash (agent id session line &key message-id)
+(defun acp-slash (agent id session line &key message-id idempotency-key)
   "Run LINE, a slash command, in SESSION as a channel runs it, its answer
 the turn's text."
   (let ((entry (make-acp-prompt-entry :id id
                                       :turn :slash
                                       :state :slash
                                       :text line
-                                      :message-id (or message-id (nlk:make-durable-id "slash")))))
+                                      :message-id (or message-id (nlk:make-durable-id "slash"))
+                                      :idempotency-key idempotency-key)))
     (bt2:with-lock-held (agent.lock)
       (setf session.prompts (append session.prompts (list entry))))
+    (when (eq :v2 (acp-protocol-key agent))
+      (acp-v2-insert-prompt agent session entry))
     (spawn "acp-slash"
       (handler-case
           (let* ((answer (acp-http agent :post "/api/gateway/slash"
@@ -1439,27 +1570,32 @@ the turn's text."
                   (when (member entry session.prompts :test #'eq)
                     (setf session.prompts (delete entry session.prompts :test #'eq :count 1))
                     t))
-            (acp-respond-error agent id (acp-refusal-code refusal) (acp-refusal-message refusal))))))
+            (if (eq :v2 (acp-protocol-key agent))
+                (acp-v2-state-update agent session "idle"
+                                     :stop-reason "error"
+                                     :error (json-object "code" (acp-refusal-code refusal)
+                                                         "message" (acp-refusal-message refusal)))
+                (acp-respond-error agent id (acp-refusal-code refusal) (acp-refusal-message refusal)))))))
     :deferred))
 
 (defun acp-cancel (agent session)
   "Stop SESSION's active turn and withdraw any prompts parked in core's durable queue."
-  (multiple-value-bind (turns queued)
+  (multiple-value-bind (turns queued had-any)
       (bt2:with-lock-held (agent.lock)
-        (let ((turns '()) (queued '()))
+        (let ((turns '()) (queued '()) (had-any (and session.prompts t)))
           (dolist (entry session.prompts)
             (setf entry.cancelled t)
             (cond ((eq entry.state :queued)
                    (when entry.command (push entry.command queued)))
                   ((stringp entry.turn)
                    (push entry.turn turns))))
-          (values (nreverse turns) (nreverse queued))))
+          (values (nreverse turns) (nreverse queued) had-any)))
     (when session.ws
       (dolist (command queued)
         (ignore-errors (send-withdraw-prompt session.ws session.id command)))
       (dolist (turn turns)
         (ignore-errors (send-cancel-turn session.ws session.id turn))))
-    (and (or turns queued) t)))
+    had-any))
 
 (defun acp-cancel-request (agent request-id)
   "Handle an incoming $/cancel_request notification for REQUEST-ID: cancel a
@@ -1499,6 +1635,9 @@ yet begun on its first turn."
   (let* ((session (acp-session-of agent params))
          (config (json-value params :text "configId"))
          (value (json-value params :text "value")))
+    (when (eq :v2 (acp-protocol-key agent))
+      (unless (equal "id" (json-value params :string "type"))
+        (acp-refuse -32602 "session/set_config_option requires type \"id\" in ACP v2")))
     (unless value (acp-refuse -32602 "value is required"))
     (cond
       ((equal config "model")
@@ -1513,7 +1652,10 @@ yet begun on its first turn."
          (if session.begun
              (acp-http agent :post (acp-session-path session.id "effort")
                        (json-object "effort" (or effort :null)))
-             (setf (getf session.pick :effort) effort))))
+             (let ((efforts (coerce (or (json-value (acp-target agent session) :array "efforts") #()) 'list)))
+               (when (and effort efforts (not (member effort efforts :test #'equal)))
+                 (acp-refuse -32602 "effort ~s is not supported by this model" effort))
+               (setf (getf session.pick :effort) effort)))))
       (t (acp-refuse -32602 "no config option ~s: model and effort are" config)))
     (json-object "configOptions" (acp-session-config agent session))))
 
@@ -1534,6 +1676,7 @@ the offered rejection choice so nothing is ever approved by accident."
       (destructuring-bind (session qid choices) context
         (bt2:with-lock-held (agent.lock)
           (remhash qid session.questions))
+        (acp-v2-maybe-resume-running agent session)
         (let* ((selected (and (equal "selected" (json-value message :string "result" "outcome" "outcome"))
                               (json-value message :text "result" "outcome" "optionId")))
                (choice (if (and selected (member selected choices :test #'equal))
@@ -1563,8 +1706,8 @@ the offered rejection choice so nothing is ever approved by accident."
 (defgeneric acp-wire-session-setup-result (version agent session &key session-id)
   (:documentation "Return (VALUES RESULT AFTER-FN) for session/new or session/fork."))
 
-(defgeneric acp-wire-diff-blocks (version files)
-  (:documentation "Format ACP-DIFF-FILES as content blocks for VERSION."))
+(defgeneric acp-wire-diff-blocks (version files &key binary)
+  (:documentation "Format ACP-DIFF-FILES (and optional BINARY files) as content blocks for VERSION."))
 
 (defgeneric acp-wire-tool-started (version session payload)
   (:documentation "Build the tool-start update for VERSION."))
@@ -1577,6 +1720,9 @@ the offered rejection choice so nothing is ever approved by accident."
 
 (defgeneric acp-wire-prompt-accepted (version agent session entry turn)
   (:documentation "Handle an accepted start_turn command result for ENTRY."))
+
+(defgeneric acp-wire-prompt-duplicate (version agent session entry)
+  (:documentation "Handle a durable duplicate command_id admission for ENTRY."))
 
 (defgeneric acp-wire-prompt-promoted (version agent session entry turn)
   (:documentation "Handle a queued ENTRY promoted into TURN."))
@@ -1660,7 +1806,8 @@ the offered rejection choice so nothing is ever approved by accident."
                        "configOptions" (acp-session-config agent session))
           (lambda () (acp-commands-update agent session))))
 
-(defmethod acp-wire-diff-blocks ((version (eql :v1)) files)
+(defmethod acp-wire-diff-blocks ((version (eql :v1)) files &key binary)
+  (declare (ignore binary))
   (acp-diff-content files))
 
 (defmethod acp-wire-tool-started ((version (eql :v1)) session payload)
@@ -1696,6 +1843,10 @@ the offered rejection choice so nothing is ever approved by accident."
 
 (defmethod acp-wire-prompt-accepted ((version (eql :v1)) agent session entry turn)
   (declare (ignore agent session entry turn))
+  nil)
+
+(defmethod acp-wire-prompt-duplicate ((version (eql :v1)) agent session entry)
+  (declare (ignore agent session entry))
   nil)
 
 (defmethod acp-wire-prompt-promoted ((version (eql :v1)) agent session entry turn)
@@ -1763,6 +1914,272 @@ the offered rejection choice so nothing is ever approved by accident."
     ((equal method "session/new") (lambda (agent id params) (declare (ignore id)) (acp-new-session agent params)))
     ((equal method "session/load") (lambda (agent id params) (acp-load-session agent id params :history t)))
     ((equal method "session/resume") (lambda (agent id params) (acp-load-session agent id params)))
+    ((equal method "session/fork") (lambda (agent id params) (declare (ignore id)) (acp-fork-session agent params)))
+    ((equal method "session/list") (lambda (agent id params) (declare (ignore id)) (acp-list-sessions agent params)))
+    ((equal method "session/delete") (lambda (agent id params) (declare (ignore id)) (acp-delete-session agent params)))
+    ((equal method "session/close") (lambda (agent id params) (declare (ignore id)) (acp-close-session agent params)))
+    ((equal method "session/prompt") (lambda (agent id params) (acp-prompt agent id params)))
+    ((equal method "session/set_config_option")
+     (lambda (agent id params) (declare (ignore id)) (acp-set-config-option agent params)))))
+
+;;; --- v2 wire adapter --------------------------------------------------------
+
+(defun acp-v2-whole-message (agent session kind message-id text)
+  "Emit a v2 whole-entity message update (user_message, agent_message, or
+agent_thought) during history replay when TEXT is non-empty."
+  (when (plusp (length text))
+    (acp-update agent session
+                (json-object "sessionUpdate" kind
+                             "messageId" (or message-id (nlk:make-durable-id "msg"))
+                             "content" (vector (acp-text-block text))))))
+
+(defun acp-v2-insert-prompt (agent session entry)
+  "Complete v2 prompt insertion for ENTRY: record idempotencyKey, echo
+user_message with ENTRY.MESSAGE-ID, transition state_update to running, and
+answer the held session/prompt RPC id with {messageId}."
+  (let ((rpc-id (bt2:with-lock-held (agent.lock)
+                  (when entry.idempotency-key
+                    (setf (gethash entry.idempotency-key session.idempotency) entry.message-id))
+                  (shiftf entry.id nil))))
+    (when rpc-id
+      (acp-update agent session
+                  (json-object "sessionUpdate" "user_message"
+                               "messageId" entry.message-id
+                               "content" (if (plusp (length entry.text))
+                                             (vector (acp-text-block entry.text))
+                                             #())))
+      (acp-v2-state-update agent session "running")
+      (acp-respond agent rpc-id (json-object "messageId" entry.message-id)))))
+
+(defun acp-v2-chunk-message-id (agent session kind message-id)
+  "Return the required v2 messageId for a chunk of KIND on SESSION."
+  (cond (message-id message-id)
+        ((equal kind "agent_message_chunk")
+         (bt2:with-lock-held (agent.lock)
+           (or session.message-id
+               (setf session.message-id (nlk:make-durable-id "msg")))))
+        ((equal kind "agent_thought_chunk")
+         (bt2:with-lock-held (agent.lock)
+           (or session.thought-id
+               (setf session.thought-id (nlk:make-durable-id "thought")))))
+        (t (nlk:make-durable-id "user"))))
+
+(defmethod acp-wire-initialize ((version (eql :v2)) agent params)
+  (declare (ignore agent params))
+  (json-object
+   "protocolVersion" 2
+   "info" (json-object "name" "nodecode" "title" "Nodecode"
+                       "version" (or (ignore-errors (effective-version)) *user-agent-version*))
+   "capabilities" (json-object
+                   "session" (json-object
+                              "prompt" (json-object "image" (json-object)
+                                                    "embeddedContext" (json-object))
+                              "mcp" (json-object "stdio" (json-object)
+                                                 "http" (json-object))
+                              "fork" (json-object)
+                              "delete" (json-object)))
+   "authMethods" #()))
+
+(defmethod acp-wire-config-options ((version (eql :v2)) agent session)
+  (multiple-value-bind (provider model groups order efforts effort)
+      (acp-config-options-data agent session)
+    (let ((options '()))
+      (when (and provider model)
+        (push (json-object "configId" "model" "name" "Model" "category" "model" "type" "select"
+                           "currentValue" (acp-model-value provider model)
+                           "options" (map 'vector
+                                          (lambda (id)
+                                            (json-object "groupId" id "name" id
+                                                         "options" (coerce (reverse (gethash id groups)) 'vector)))
+                                          order))
+              options))
+      (when efforts
+        (push (json-object "configId" "effort" "name" "Reasoning" "category" "thought_level" "type" "select"
+                           "currentValue" (or effort "default")
+                           "options" (coerce (append (unless effort
+                                                       (list (json-object "value" "default"
+                                                                          "name" "Model default")))
+                                                     (loop for rung in efforts
+                                                           collect (json-object "value" rung "name" rung)))
+                                             'vector))
+              options))
+      (coerce (reverse options) 'vector))))
+
+(defmethod acp-wire-available-commands ((version (eql :v2)) agent)
+  (coerce (mapcar (lambda (command)
+                    (json-object "type" "command"
+                                 "name" (gethash "name" command)
+                                 "description" (or (gethash "description" command) "")))
+                  (remove-if (lambda (command)
+                               (member (gethash "name" command) +acp-unlisted-commands+ :test #'string=))
+                             (acp-slash-catalog agent)))
+          'vector))
+
+(defmethod acp-wire-session-setup-result ((version (eql :v2)) agent session &key session-id)
+  (let* ((config (acp-session-config agent session))
+         (commands (acp-available-commands agent)))
+    (setf session.told-commands (encode-json-object (json-object "c" commands)))
+    (values (json-object :opt "sessionId" session-id
+                         "configOptions" config
+                         "availableCommands" commands)
+            nil)))
+
+(defmethod acp-wire-diff-blocks ((version (eql :v2)) files &key binary)
+  (append
+   (loop for (path created deleted nil patch) in files
+         collect (json-object "type" "diff"
+                              "changes" (vector (json-object "operation" (cond (created "add")
+                                                                               (deleted "delete")
+                                                                               (t "modify"))
+                                                             "path" path))
+                              :opt "patch" (when patch
+                                             (json-object "format" "git_patch" "text" patch))))
+   (loop for (path created deleted) in binary
+         collect (json-object "type" "diff"
+                              "changes" (vector (json-object "operation" (cond (created "add")
+                                                                               (deleted "delete")
+                                                                               (t "modify"))
+                                                             "path" path
+                                                             "fileType" "binary"))))))
+
+(defmethod acp-wire-tool-started ((version (eql :v2)) session payload)
+  (let* ((name (or (json-value payload :text "tool-name") "tool"))
+         (arguments (or (json-value payload :string "arguments") ""))
+         (id (or (json-value payload :text "call-id") (nlk:make-durable-id "call")))
+         (activity (acp-activity name arguments))
+         (kind (acp-call-kind name activity)))
+    (setf (gethash id session.calls) (cons name arguments))
+    (json-object "sessionUpdate" "tool_call_update"
+                 "toolCallId" id
+                 "name" name
+                 "title" (acp-call-title name activity :running t)
+                 "kind" kind
+                 "status" "in_progress"
+                 :opt "locations" (acp-locations session activity '())
+                 "rawInput" (acp-raw-input name arguments))))
+
+(defmethod acp-wire-chunk ((version (eql :v2)) agent session kind text &key message-id)
+  (when (plusp (length text))
+    (acp-update agent session
+                (json-object "sessionUpdate" kind
+                             "messageId" (acp-v2-chunk-message-id agent session kind message-id)
+                             "content" (acp-text-block text)))))
+
+(defmethod acp-wire-prompt ((version (eql :v2)) agent id session text images params)
+  (let ((raw-key (gethash "idempotencyKey" params))
+        (key nil))
+    (unless (member raw-key '(nil :null))
+      (unless (and (stringp raw-key) (<= 1 (length raw-key) 255))
+        (acp-refuse -32602 "idempotencyKey must be a non-empty string up to 255 characters"))
+      (setf key raw-key))
+    (when key
+      (when-let (existing (bt2:with-lock-held (agent.lock)
+                            (or (gethash key session.idempotency)
+                                (when-let (entry (find key session.prompts
+                                                       :key #'acp-prompt-entry-idempotency-key
+                                                       :test #'equal))
+                                  entry.message-id))))
+        (acp-respond agent id (json-object "messageId" existing))
+        (return-from acp-wire-prompt :deferred)))
+    ;; v2 admits concurrent/queued prompts directly into core's #545 durable
+    ;; queue and keeps the RPC id pending until the prompt is actually inserted.
+    (acp-start-prompt agent id session text images :idempotency-key key)))
+
+(defmethod acp-wire-prompt-accepted ((version (eql :v2)) agent session entry turn)
+  (declare (ignore turn))
+  (acp-v2-insert-prompt agent session entry))
+
+(defmethod acp-wire-prompt-duplicate ((version (eql :v2)) agent session entry)
+  (let ((rpc-id (bt2:with-lock-held (agent.lock)
+                  (when entry.idempotency-key
+                    (setf (gethash entry.idempotency-key session.idempotency) entry.message-id))
+                  (shiftf entry.id nil))))
+    (when rpc-id
+      (acp-respond agent rpc-id (json-object "messageId" entry.message-id)))))
+
+(defmethod acp-wire-prompt-promoted ((version (eql :v2)) agent session entry turn)
+  (declare (ignore turn))
+  (acp-v2-insert-prompt agent session entry))
+
+(defmethod acp-wire-prompt-rejected ((version (eql :v2)) agent session entry result)
+  (let ((code (if (member (json-value result :string "code")
+                          '("unknown_provider" "effort_unsupported" "session_pinned")
+                          :test #'equal)
+                  -32602 -32603))
+        (message (or (json-value result :text "message") "the prompt was refused"))
+        (rpc-id (bt2:with-lock-held (agent.lock) (shiftf entry.id nil))))
+    (if rpc-id
+        (acp-respond-error agent rpc-id code message)
+        (acp-v2-state-update agent session "idle"
+                             :stop-reason "error"
+                             :error (json-object "code" code "message" message)))))
+
+(defmethod acp-wire-prompt-withdrawn ((version (eql :v2)) agent session entry)
+  (declare (ignore session))
+  (when-let (rpc-id (bt2:with-lock-held (agent.lock) (shiftf entry.id nil)))
+    (acp-respond-error agent rpc-id -32800 "prompt cancelled before insertion")))
+
+(defmethod acp-wire-turn-ended ((version (eql :v2)) agent session entry kind payload)
+  (when entry.id
+    (acp-v2-insert-prompt agent session entry))
+  (let ((usage (acp-turn-usage entry)))
+    (cond (entry.cancelled
+           (acp-v2-state-update agent session "idle" :stop-reason "cancelled" :usage usage))
+          ((equal kind "turn.completed")
+           (acp-v2-state-update agent session "idle" :stop-reason "end_turn" :usage usage))
+          ((equal kind "turn.cancelled")
+           (acp-v2-state-update agent session "idle" :stop-reason "cancelled" :usage usage))
+          (t
+           (acp-v2-state-update agent session "idle"
+                                :stop-reason "error"
+                                :error (json-object "code" -32603
+                                                    "message" (or (json-value payload :text "detail")
+                                                                  "the turn failed"))
+                                :usage usage)))))
+
+(defmethod acp-wire-slash-finished ((version (eql :v2)) agent session entry text)
+  (acp-chunk agent session "agent_message_chunk" text)
+  (bt2:with-lock-held (agent.lock)
+    (setf session.message-id nil session.thought-id nil))
+  (acp-v2-state-update agent session "idle"
+                       :stop-reason (if entry.cancelled "cancelled" "end_turn")))
+
+(defmethod acp-wire-permission-request ((version (eql :v2)) session qid title detail options)
+  (json-object
+   "sessionId" session.id
+   "title" title
+   :opt "description" detail
+   "subject" (json-object "type" "tool_call"
+                          "toolCall" (json-object "toolCallId" qid "title" title))
+   "options" options))
+
+(defmethod acp-wire-replay-finished ((version (eql :v2)) agent session opening resumed title)
+  (let ((replayed (shiftf session.opening-replay nil)))
+    (when (and opening replayed)
+      (acp-update agent session (json-object "sessionUpdate" "replay_complete")))
+    (unless resumed
+      (acp-title agent session title))
+    (when opening
+      (acp-v2-state-update agent session session.v2-state)
+      (let* ((config (acp-session-config agent session))
+             (commands (acp-available-commands agent)))
+        (setf session.told-commands (encode-json-object (json-object "c" commands)))
+        (acp-respond agent opening (json-object "configOptions" config
+                                                "availableCommands" commands)))
+      (when session.begun (acp-usage-update agent session)))))
+
+(defmethod acp-wire-close-pending ((version (eql :v2)) agent session entries)
+  (dolist (entry entries)
+    (when-let (rpc-id (bt2:with-lock-held (agent.lock) (shiftf entry.id nil)))
+      (acp-respond-error agent rpc-id -32800 "session closed before prompt insertion")))
+  (when (bt2:with-lock-held (agent.lock)
+          (not (equal session.v2-state "idle")))
+    (acp-v2-state-update agent session "idle" :stop-reason "cancelled")))
+
+(defmethod acp-wire-method-handler ((version (eql :v2)) method)
+  (cond
+    ((equal method "session/new") (lambda (agent id params) (declare (ignore id)) (acp-new-session agent params)))
+    ((equal method "session/resume") (lambda (agent id params) (acp-resume-session-v2 agent id params)))
     ((equal method "session/fork") (lambda (agent id params) (declare (ignore id)) (acp-fork-session agent params)))
     ((equal method "session/list") (lambda (agent id params) (declare (ignore id)) (acp-list-sessions agent params)))
     ((equal method "session/delete") (lambda (agent id params) (declare (ignore id)) (acp-delete-session agent params)))
