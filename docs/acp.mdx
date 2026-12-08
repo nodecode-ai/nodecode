@@ -30,7 +30,7 @@ JetBrains IDEs, in `~/.jetbrains/acp.json`:
 }
 ```
 
-Any other client runs `nodecode acp`, with `-p NAME` before `acp` for another profile and `--store PATH` or `--ephemeral` after it for another store. It speaks protocol version 1.
+Any other client runs `nodecode acp`, with `-p NAME` before `acp` for another profile and `--acp-version auto|1|2`, `--store PATH` or `--ephemeral` after it (`NODECODE_ACP_PROTOCOL` sets the same version mode when the flag is absent). It speaks protocol version 1.
 
 ## What the editor asks
 
@@ -43,7 +43,8 @@ Any other client runs `nodecode acp`, with `-p NAME` before `acp` for another pr
 | `session/resume` | Opens the session without sending its conversation again. The editor's MCP servers replace the ones it handed the session before. |
 | `session/fork` | Opens a new session forked from the session at its newest turn, as `/fork` does, working in the editor's folder, with the editor's MCP servers. |
 | `session/list` | Lists this home's sessions, newest first, those of one folder when the editor names it. |
-| `session/close` | Cancels the running turn, drops the MCP servers the editor handed the session and lets the session go. It stays in your home. |
+| `session/close` | Cancels the running turn, withdraws open permission requests, drops the MCP servers the editor handed the session and lets the session go. It stays in your home. |
+| `session/delete` | Closes the session here if open and deletes it from your home. |
 | `session/set_config_option` | Changes the session's model or reasoning effort. |
 
 A prompt's text, the files the editor attaches and its pictures go to the model as one message. An attached file the editor sends whole is written out in the message under its path; one it only links is named by its path, for Nodecode to read itself.
@@ -82,7 +83,7 @@ The MCP servers the editor hands a session are that session's alone. The `mcp` c
 
 The organism holds them in memory alone. A server's env and headers reach no file, log, update, error or conversation. `session/close` drops them, and so does the editor going, however it goes: a crash or a kill takes them with it, ten seconds after its last link to the organism closes. Two editors on one session each keep their own, and a name both hand is the newest one's. An organism that restarts is handed them again when each session attaches again.
 
-A program does the same over the gateway with the operator token. `POST /api/gateway/sessions` takes them under `mcp_servers`. `POST /api/gateway/sessions/<id>/mcp-servers` with `{"servers": [...]}` replaces them, and `[]` drops them; with `"pid"`, the servers are that process's and go ten seconds after its last link to the organism closes, unless it links again by then. Neither says them back.
+A program does the same over the gateway with the operator token. `POST /api/gateway/sessions` takes them under `mcp_servers` (with optional `pid`). `POST /api/gateway/sessions/<id>/mcp-servers` with `{"servers": [...]}` replaces them, and `[]` drops them; with `"pid"`, the servers are that process's and go ten seconds after its last link to the organism closes, unless it links again by then. Neither says them back.
 
 ## Slash commands
 

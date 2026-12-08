@@ -449,6 +449,7 @@ renderer, the program loop.")
    ;; in memory alone, read back, and told to the hooks a cell (mcp) pushes
    ;; to connect them ---
    #:session-mcp-servers #:session-mcp-server-sessions #:set-session-mcp-servers
+   #:register-session-mcp-servers-hook #:unregister-session-mcp-servers-hook
    #:*session-mcp-servers-hooks*
    ;; --- a turn's mark that its answer waits on the person it answers
    ;; (gateway.lisp), which a channel's answer is marked through too ---
