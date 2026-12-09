@@ -105,6 +105,26 @@ delta, and the stream ends: the loop in words, or NIL."
   (the-operator-over-the-family "deepseek-v4-flash" :off :off)
   (the-operator-raising-a-level "gpt-5.5" :semantic :semantic))
 
+(defparameter *family-catalog-json*
+  "{\"nodecode\": {\"models\": {\"nodecode-cyber-v1\": {\"family\": \"deepseek-flash\"}}},
+    \"gitlab\": {\"models\": {\"duo-chat-opus-4-5\": {\"family\": \"claude-opus\"}}},
+    \"google\": {\"models\": {\"gemini-3-pro-image\": {\"family\": \"nano-banana-pro\"}}},
+    \"acme\": {\"models\": {\"acme-large\": {\"family\": \"qwen\"},
+                            \"acme-plain\": {\"name\": \"Acme Plain\"}}}}"
+  "models.dev rows whose family their id does not spell, one whose family
+names no guarded one, and one that names no family.")
+
+(deftests the-loop-guard-level-follows-the-catalogs-family (model setting level)
+  (with-catalog-fixture (path *family-catalog-json*)
+    (is (eq level (nle::loop-guard-level model setting))))
+  (a-deepseek-sold-under-its-own-name "nodecode-cyber-v1" nil :semantic)
+  (a-claude-sold-under-its-own-name "duo-chat-opus-4-5" nil :off)
+  (a-family-the-guard-does-not-know-leaves-the-id "gemini-3-pro-image" nil :semantic)
+  (an-unguarded-family "acme-large" nil :exact)
+  (a-row-without-a-family "acme-plain" nil :exact)
+  (a-model-the-catalog-does-not-carry "deepseek-v4-flash" nil :semantic)
+  (the-operator-over-the-catalog "nodecode-cyber-v1" :exact :exact))
+
 (deftests a-providers-loop-guard-reads (entry level)
   (is (eq level (nle::configured-loop-guard-level entry)))
   (off (nlk:json-object "loop_guard" "off") :off)
@@ -163,6 +183,22 @@ them, counting into CALLS and keeping each request body, in order, in BODIES."
     (with-scripted-attempts (calls bodies) ((looping-reasoning-stream) (make-sse-stream (chunk-json "substance")))
       (is (equal "LOOPED" (gethash "content" (nle::call-provider (user-context)))))
       (is (= 1 calls)))))
+
+(defun drifting-reasoning-stream ()
+  "A stream whose reasoning restates one intent with a drifting verb, a loop
+only the :SEMANTIC level reads."
+  (apply #'make-sse-stream
+         (append (loop for i from 1 to 14 collect (reasoning-chunk-json (drifting-paragraph i)))
+                 (list (chunk-json "LOOPED" :finish-reason "stop")))))
+
+(deftest a-deepseek-under-another-name-is-guarded-as-deepseek ()
+  ;; nodecode-cyber-v1 spells no DeepSeek; models.dev files it under
+  ;; deepseek-flash, so its drift loop is cut and re-run as deepseek-v4-flash's is.
+  (with-catalog-fixture (path *family-catalog-json*)
+    (let ((nle::*model* "nodecode-cyber-v1"))
+      (with-scripted-attempts (calls bodies) ((drifting-reasoning-stream) (make-sse-stream (chunk-json "substance")))
+        (is (equal "substance" (gethash "content" (nle::call-provider (user-context)))))
+        (is (= 2 calls) "the loop spent one retry")))))
 
 (deftest the-operators-loop-guard-off-holds-a-guarded-model-unguarded ()
   (with-temp-shared-config ("{\"providers\": {\"quiet\": {\"sdk\": \"openai-completions\",
