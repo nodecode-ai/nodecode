@@ -1002,12 +1002,18 @@ from PROVIDER's own cached listing -- NIL where no source answers."
      ;; window it never had, because the learned floor can only ratchet to
      ;; what the eviction trigger sends. NIL disables the trigger; the
      ;; provider's own rejection teaches the ceiling (CONTEXT-WINDOW-BELIEF).
-     ;; The provider's own listing comes last: a model it ships today, which
-     ;; no catalog carries yet, still has its window (Anthropic's
-     ;; max_input_tokens).
+     ;; The provider's own listing outranks the catalog: it is the endpoint
+     ;; naming the window it serves (vLLM's max_model_len, Anthropic's
+     ;; max_input_tokens), where models.dev is a third party's snapshot and,
+     ;; for a provider it has no namespace for, another seller's row
+     ;; (MODELS-CATALOG-ENTRY). A vLLM serving gpt-oss-120b at 131072 was
+     ;; sized by the first reseller's 40000 and evicted at 34k (#647). A
+     ;; listing past its TTL still speaks for this base_url, which no catalog
+     ;; row does; the catalog sizes what the listing does not, a model it
+     ;; does not list or lists with no window.
      :context-tokens (or operator
-                         (and entry (catalog-model-context entry))
-                         (listed-context-window model-id provider))
+                         (listed-context-window model-id provider)
+                         (and entry (catalog-model-context entry)))
      :context-tokens-operator-p (and operator t)
      :output-limit (or (getf override :output-limit)
                        (and entry (catalog-model-output entry)))
