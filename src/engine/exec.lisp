@@ -565,7 +565,8 @@ swallows the soft interrupt condition forces). BY names who stopped it --
   (let ((wakers nil))
     (bt2:with-lock-held ((exec-process-wakers-lock process))
       (when (and by (null process.stopped) (eq :running process.status))
-        (setf process.stopped (list :by by :reason reason :at (get-internal-real-time)
+        (setf process.stopped (list :by by :reason reason :message message
+                                    :at (get-internal-real-time)
                                     :end (exec-total-len process))))
       (when process.stopped
         (setf wakers (shiftf (exec-process-wakers process) nil))))
@@ -2407,6 +2408,10 @@ after N s] line."
             ;; The status on the evaluation, as the verdict its exit is shown
             ;; with: a surface reads the field, never the [exit N] line.
             (when snippet (setf (exec-process-shell-exit snippet) status))
+            (when (and snippet (exec-process-stopped snippet))
+              (apply #'error 'background-eval-interrupt
+                     (let ((msg (getf (exec-process-stopped snippet) :message)))
+                       (and msg (list :message msg)))))
             (values (if (eql status 0)
                         answer
                         (format nil "~a~&[exit ~a]" answer status))

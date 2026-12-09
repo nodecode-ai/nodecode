@@ -304,8 +304,9 @@
                    (nlk:spawn "waker-late-enroll-worker"
                      (ignore-errors
                       (nlk:with-cancellable-wait (turn)
-                        (setf own (%loopback-connect listener))
-                        (sb-thread:signal-semaphore ready)
+                        (let ((nlk::*cancellable-wait-turn* nil))
+                          (setf own (%loopback-connect listener))
+                          (sb-thread:signal-semaphore ready))
                         (sb-thread:wait-on-semaphore release :timeout 5)))))
              (is (sb-thread:wait-on-semaphore entered :timeout 5) "the real connect reached enrollment")
              (nlk:request-cancel-turn "waker-late-enroll" turn.turn-id :operator)
