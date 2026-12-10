@@ -921,7 +921,6 @@ FAKE-LAUNCHD made from OPTIONS."
                (loop for agent being the hash-values of (fake-launchd-agents fake)
                      do (setf (fake-agent-pid agent) (- pid 1000)))
                (with-stubbed-fdefinition (nlk::store-death-verdict (path)
-                                          (declare (ignore path))
                                           (if (sb-ext:process-alive-p organism)
                                               (values :live pid 9100)
                                               (values :clean-shutdown nil nil)))
@@ -1159,3 +1158,207 @@ FAKE-LAUNCHD made from OPTIONS."
            (is (every (lambda (th) (not (sb-thread:thread-alive-p th))) workers) "shutdown joined every pool worker thread before returning")
            (is (= 0 (nle::gateway-pooled-taskmaster-worker-count taskmaster)) "worker-count is zero after shutdown"))
       (unless stopped (ignore-errors (hunchentoot:stop acceptor :soft t))))))
+(deftest gateway-report-names-an-orphaned-gateway ()
+  (let ((silent-orphan (nlk::make-gateway-state :unit "nodecode-gateway" :supported t
+                                                :installed :ours :enabled t :active "active"
+                                                :sub "running" :main-pid 99 :owner-pid 42
+                                                :owner-port 9100 :owner-gateway t))
+        (stopped-orphan (nlk::make-gateway-state :unit "nodecode-gateway" :supported t
+                                                 :installed :ours :enabled t :active "inactive"
+                                                 :sub "dead" :main-pid nil :owner-pid 42
+                                                 :owner-port 9100 :owner-gateway t))
+        (shell-owner (nlk::make-gateway-state :unit "nodecode-gateway" :supported t
+                                              :installed :ours :enabled t :active "active"
+                                              :sub "running" :main-pid 99 :owner-pid 42
+                                              :owner-port 9100 :owner-gateway nil)))
+    (is-carrying (text (nlk:gateway-report silent-orphan :live '(:unanswered 3)
+                                                         :command "nodecode gateway"))
+      "on, not responding: orphaned gateway (pid 42, port 9100) - run nodecode gateway restart"
+      (:absent "waiting:")
+      (:absent "runs the organism now"))
+    (is-carrying (text (nlk:gateway-report stopped-orphan :live '(:unanswered 3)
+                                                          :command "nodecode gateway"))
+      "on, not responding: orphaned gateway (pid 42, port 9100) - run nodecode gateway restart"
+      (:absent "on, but stopped"))
+    (is-carrying (text (nlk:gateway-report silent-orphan :live '(:version "0.1.20")
+                                                         :command "nodecode gateway"))
+      "on, waiting on an older gateway (pid 42, port 9100) - run nodecode gateway restart"
+      (:absent "when that closes"))
+    (is-carrying (text (nlk:gateway-report shell-owner :command "nodecode gateway"))
+      "waiting: pid 42 runs the organism now"
+      (:absent "older gateway"))))
+
+#-win32
+(deftest inside-gateway-p-recognizes-an-orphaned-gateway ()
+  (let ((ppid (sb-posix:getppid)))
+    (is (nlk::inside-gateway-p (nlk::make-gateway-state :main-pid 999999 :owner-pid ppid :owner-gateway t)) "an orphaned gateway ancestor is inside")
+    (is (not (nlk::inside-gateway-p (nlk::make-gateway-state :main-pid 999999 :owner-pid ppid :owner-gateway nil))) "a foreground shell ancestor is not")))
+
+#-win32
+(deftest launchd-unit-rewrite-waits-past-the-kill-watch-before-bootstrapping
+    (with-scripted-launchd (fake))
+  ;; When a release upgrade rewrites the plist on a frozen gateway, launchd
+  ;; keeps the agent loaded until the launcher's child dies. boot-out-agent
+  ;; must wait past *gateway-stop-seconds* so the kill watch ends the frozen
+  ;; child before bootstrap runs (otherwise bootout times out at 10 s,
+  ;; bootstrap fails against the still-loaded agent, and the 15 s kill watch is
+  ;; abandoned before firing).
+  (let ((seen-seconds nil))
+    (nlk:gateway-on :program +test-binary+)
+    (let ((organism (sb-ext:run-program "/bin/sleep" '("600") :wait nil))
+          (nlk::*gateway-stop-seconds* 1)
+          (base-runner nlk:*unit-runner*)
+          (real-bootout (symbol-function 'nlk::boot-out-agent)))
+      (unwind-protect
+           (let ((pid (sb-ext:process-pid organism)))
+             (loop for agent being the hash-values of (fake-launchd-agents fake)
+                   do (setf (fake-agent-pid agent) (- pid 1000)))
+             ;; Keep agent.loaded true until organism actually exits, as launchd does.
+             (setf nlk:*unit-runner*
+                   (lambda (argv)
+                     (if (and (equal (first argv) "launchctl")
+                              (equal (second argv) "bootout"))
+                         (values "" "" 0)
+                         (progn
+                           (unless (sb-ext:process-alive-p organism)
+                             (loop for agent being the hash-values of (fake-launchd-agents fake)
+                                   do (setf (fake-agent-loaded agent) nil
+                                            (fake-agent-running agent) nil
+                                            (fake-agent-pid agent) nil)))
+                           (funcall base-runner argv)))))
+             (with-stubbed-fdefinition (nlk::store-death-verdict (path)
+                                        (if (sb-ext:process-alive-p organism)
+                                            (values :live pid 9100)
+                                            (values :clean-shutdown nil nil)))
+               (with-stubbed-fdefinition (nlk::boot-out-agent (label &key (seconds 10))
+                                          (setf seen-seconds seconds)
+                                          (funcall real-bootout label :seconds seconds))
+                 (let ((said (with-output-to-string (*error-output*)
+                               (nlk:gateway-restart :program "/opt/nodecode/v2/nodecode"))))
+                   (is (not (sb-ext:process-alive-p organism)) "frozen organism killed before bootstrap")
+                   (is (>= seen-seconds (+ nlk::*gateway-stop-seconds* 5)) "boot-out-agent waited past the kill watch")
+                   (is (search (format nil "pid ~d did not stop after 1s (killed)" pid) said) "kill reported")
+                   (is (search "/opt/nodecode/v2/nodecode" (uiop:read-file-string (nlk:gateway-unit-path))) "new plist bootstrapped")))))
+        (when (sb-ext:process-alive-p organism)
+          (sb-ext:process-kill organism 9))
+        (sb-ext:process-wait organism)))
+    ;; Verify the default 15s stop watch also gives boot-out-agent > 15s.
+    (let ((seen-default nil))
+      (with-stubbed-fdefinition (nlk::boot-out-agent (label &key (seconds 10))
+                                 (setf seen-default seconds)
+                                 (loop for agent being the hash-values of (fake-launchd-agents fake)
+                                       do (setf (fake-agent-loaded agent) nil))
+                                 t)
+        (nlk:gateway-restart :program "/opt/nodecode/v3/nodecode")
+        (is (> seen-default nlk::*gateway-stop-seconds*) "default 15s stop watch gives boot-out-agent headroom past 15s")))))
+
+#+(or linux darwin)
+(deftest launchd-status-restart-and-off-handle-an-orphaned-frozen-gateway
+    (with-scripted-launchd (fake))
+  ;; An earlier launchd stop left a frozen `nodecode gateway run' orphaned
+  ;; holding the store while launchd spawned a replacement launcher/child
+  ;; (owner-pid != main-pid). Status must name it as an unanswered orphaned
+  ;; gateway, and restart/off must kill it instead of leaving it behind.
+  (let ((counter 0))
+    (flet ((term-ignoring-orphan ()
+             (let* ((ready (nlk:home (format nil "orphan-ready-~d" (incf counter))))
+                    (path (uiop:native-namestring ready))
+                    (proc (sb-ext:run-program
+                           "/bin/sh"
+                           (list "-c" "trap '' TERM; : > \"$2\"; while :; do sleep 1; done" "gateway" "run" path)
+                           :wait nil)))
+               (nlk:wait-until (lambda () (and (probe-file ready)
+                                               (nlk:gateway-process-p (sb-ext:process-pid proc))))
+                               (nlk:deadline-after 5) 0.05)
+               proc)))
+      (nlk:gateway-on :program +test-binary+)
+      (multiple-value-bind (listener port) (silent-listener)
+        (unwind-protect
+             (dolist (stop (list (lambda () (nlk:gateway-restart :program +test-binary+))
+                                 (lambda () (nlk:gateway-off))))
+               (let ((orphan (term-ignoring-orphan))
+                     (nlk::*gateway-stop-seconds* 1))
+                 (unwind-protect
+                      (let ((pid (sb-ext:process-pid orphan)))
+                        (with-stubbed-fdefinition (nlk::store-death-verdict (path)
+                                                   (if (sb-ext:process-alive-p orphan)
+                                                       (values :live pid port)
+                                                       (values :clean-shutdown nil nil)))
+                          (let ((status (nlk:gateway-text '("status")
+                                                          :command "nodecode gateway"
+                                                          :live #'nle::gateway-live-facts)))
+                            (is (search (format nil "on, not responding: orphaned gateway (pid ~d, port ~d)" pid port) status) "status names the silent orphaned gateway")
+                            (is (not (search "runs the organism now" status)) "never calls an orphaned gateway a foreground shell"))
+                          (let ((said (with-output-to-string (*error-output*)
+                                        (funcall stop))))
+                            (nlk:wait-until (lambda () (not (sb-ext:process-alive-p orphan)))
+                                            (nlk:deadline-after 3) 0.05)
+                            (is (not (sb-ext:process-alive-p orphan)) "the orphaned frozen gateway was ended")
+                            (is (search (format nil "pid ~d did not stop after 1s (killed)" pid) said) "and the stop said so"))))
+                   (when (sb-ext:process-alive-p orphan)
+                     (sb-ext:process-kill orphan 9))
+                   (sb-ext:process-wait orphan))))
+          (ignore-errors (usocket:socket-close listener)))))))
+
+#+linux
+(deftest systemd-restart-and-off-end-an-orphaned-gateway-and-spare-a-shell
+    (with-scripted-systemd (fake))
+  (nlk:gateway-on :program +test-binary+)
+  ;; 1. A responsive orphaned gateway outside the unit exits cleanly on SIGTERM.
+  (let ((orphan (sb-ext:run-program "/bin/sh" '("-c" "trap 'kill $! 2>/dev/null; exit 0' TERM; sleep 30 & wait" "gateway" "run") :wait nil))
+        (nlk::*gateway-stop-seconds* 2))
+    (unwind-protect
+         (let ((pid (sb-ext:process-pid orphan)))
+           (nlk:wait-until (lambda () (nlk:gateway-process-p pid)) (nlk:deadline-after 5) 0.05)
+           (with-stubbed-fdefinition (nlk::store-death-verdict (path)
+                                      (if (sb-ext:process-alive-p orphan)
+                                          (values :live pid 9100)
+                                          (values :clean-shutdown nil nil)))
+             (let ((said (with-output-to-string (*error-output*)
+                           (nlk:gateway-restart :program +test-binary+))))
+               (nlk:wait-until (lambda () (not (sb-ext:process-alive-p orphan)))
+                               (nlk:deadline-after 3) 0.05)
+               (is (not (sb-ext:process-alive-p orphan)) "responsive orphan stopped on SIGTERM")
+               (is (not (search "so it was killed" said)) "no SIGKILL needed when SIGTERM stops it"))))
+      (when (sb-ext:process-alive-p orphan)
+        (sb-ext:process-kill orphan 9))
+      (sb-ext:process-wait orphan)))
+  ;; 2. A foreground shell holding the store is never signaled by gateway restart.
+  (let ((shell (sb-ext:run-program "/bin/sleep" '("600") :wait nil))
+        (nlk::*gateway-stop-seconds* 1))
+    (unwind-protect
+         (let ((pid (sb-ext:process-pid shell)))
+           (with-stubbed-fdefinition (nlk::store-death-verdict (path)
+                                      (if (sb-ext:process-alive-p shell)
+                                          (values :live pid 9100)
+                                          (values :clean-shutdown nil nil)))
+             (nlk:gateway-restart :program +test-binary+)
+             (is (sb-ext:process-alive-p shell) "a non-gateway shell holding the store is left alone")))
+      (when (sb-ext:process-alive-p shell)
+        (sb-ext:process-kill shell 9))
+      (sb-ext:process-wait shell)))
+  ;; 3. A SIGTERM-ignoring orphaned gateway is SIGKILLed on gateway off.
+  (let* ((ready (nlk:home "systemd-orphan-ready"))
+         (path (uiop:native-namestring ready))
+         (stuck (sb-ext:run-program
+                 "/bin/sh"
+                 (list "-c" "trap '' TERM; : > \"$2\"; while :; do sleep 1; done" "gateway" "run" path)
+                 :wait nil))
+         (nlk::*gateway-stop-seconds* 1))
+    (unwind-protect
+         (let ((pid (sb-ext:process-pid stuck)))
+           (nlk:wait-until (lambda () (and (probe-file ready) (nlk:gateway-process-p pid)))
+                           (nlk:deadline-after 5) 0.05)
+           (with-stubbed-fdefinition (nlk::store-death-verdict (path)
+                                      (if (sb-ext:process-alive-p stuck)
+                                          (values :live pid 9100)
+                                          (values :clean-shutdown nil nil)))
+             (let ((said (with-output-to-string (*error-output*)
+                           (nlk:gateway-off))))
+               (nlk:wait-until (lambda () (not (sb-ext:process-alive-p stuck)))
+                               (nlk:deadline-after 3) 0.05)
+               (is (not (sb-ext:process-alive-p stuck)) "stuck orphan killed on systemd gateway off")
+               (is (search (format nil "pid ~d did not stop after 1s (killed)" pid) said) "kill reported"))))
+      (when (sb-ext:process-alive-p stuck)
+        (sb-ext:process-kill stuck 9))
+      (sb-ext:process-wait stuck))))

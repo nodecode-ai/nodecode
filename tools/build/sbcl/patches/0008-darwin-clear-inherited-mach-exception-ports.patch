@@ -1,0 +1,64 @@
+Clear inherited Mach task exception ports during Darwin runtime init.
+
+On macOS, task exception ports registered via task_set_exception_ports()
+are inherited across fork/exec. Host applications that attach a native
+crash reporter (minidumper / crash-handler, Crashpad -- including Zed's
+external ACP agent spawner in crates/agent_servers/src/acp/transport.rs,
+which goes through util::process::Child::spawn rather than the
+posix_spawnattr_setexceptionports_np path in util::command::darwin) hand
+their EXC_BREAKPOINT and EXC_BAD_ACCESS ports to every child process.
+
+Mach task exception ports preempt BSD signal delivery. On arm64 Darwin,
+SBCL uses `brk #0xa5c` (EXC_BREAKPOINT) for allocation and safepoint
+traps and expects SIGTRAP, and uses mprotect write-barrier faults
+(EXC_BAD_ACCESS) expecting SIGSEGV. With a parent crash-reporter port
+still installed on the child task, the very first `brk` trap never
+reaches SBCL's SIGTRAP handler and the process spins on `brk` before
+reaching Lisp startup.
+
+darwin_init() now resets inherited EXC_MASK_BREAKPOINT, EXC_MASK_BAD_ACCESS,
+EXC_MASK_BAD_INSTRUCTION and EXC_MASK_ARITHMETIC task exception ports to
+MACH_PORT_NULL unless a debugger is tracing the process (P_TRACED).
+tools/build/sbcl/exception-port-check.c is the proof: it installs a Mach
+EXC_MASK_BREAKPOINT handler port on itself, spawns sbcl, and times out
+on an unpatched runtime while passing on a patched one.
+
+--- a/src/runtime/darwin-os.c
++++ b/src/runtime/darwin-os.c
+@@ -25,6 +25,9 @@
+ #include <stdio.h>
+ #include <errno.h>
+ #include <dlfcn.h>
++#include <mach/mach.h>
++#include <sys/sysctl.h>
++#include <unistd.h>
+ #include <pthread.h>
+ 
+ int sb_GetTID() { return pthread_mach_thread_np(pthread_self()); }
+@@ -55,7 +58,25 @@
+ 
+ void darwin_init(void)
+ {
+-
++    /* macOS inherits Mach task exception ports across fork/exec. A parent
++     * crash reporter (minidumper/crash-handler, Crashpad) hands its
++     * EXC_BREAKPOINT / EXC_BAD_ACCESS ports to child processes; those ports
++     * preempt BSD signal delivery, breaking SBCL's SIGTRAP/SIGSEGV traps.
++     * Clear inherited task ports unless a debugger is tracing us (P_TRACED). */
++    struct kinfo_proc kp;
++    size_t size = sizeof(kp);
++    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid() };
++    int traced = (sysctl(mib, 4, &kp, &size, NULL, 0) == 0 &&
++                  size == sizeof(kp) &&
++                  (kp.kp_proc.p_flag & P_TRACED) != 0);
++    if (!traced) {
++        task_set_exception_ports(mach_task_self(),
++                                 EXC_MASK_BREAKPOINT | EXC_MASK_BAD_ACCESS |
++                                 EXC_MASK_BAD_INSTRUCTION | EXC_MASK_ARITHMETIC,
++                                 MACH_PORT_NULL,
++                                 EXCEPTION_DEFAULT,
++                                 THREAD_STATE_NONE);
++    }
+ }
+ 
+ 
