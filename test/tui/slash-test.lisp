@@ -413,8 +413,8 @@ NOW: two listings and the failed one."
 
 ;;; --- claim 13b: bare /models reads the shared config ------------------------
 ;;; The Zig gateway_models_catalog client pipeline: the models.dev catalog is
-;;; merged with the configured provider models (a known row's missing context
-;;; is filled, config-only models are appended) and retained to the
+;;; merged with the configured provider models (a known row takes the
+;;; configured window, config-only models are appended) and retained to the
 ;;; credentialed provider set, sorted model id then provider id.
 
 (deftest slash-models-picker-reads-the-shared-config ()
@@ -433,8 +433,8 @@ NOW: two listings and the failed one."
 (deftest slash-models-picker-rows-fold-one-place-per-pair ()
   ;; The fold finds a pair by hash, not by asking every row built so
   ;; far — the quadratic scan the rebuild used to pay. A pair the catalog and
-  ;; the config both name stays ONE row, its context budget filled by
-  ;; whichever source has it. A display name stays even when its spelling
+  ;; the config both name stays ONE row, sized by the config's window, as a
+  ;; turn on it is. A display name stays even when its spelling
   ;; differs from the codename only in case and punctuation.
   (with-model-listings (:config '(:providers (:anthropic (:api_key "k"
                                                           :models #((:id "claude-x"
@@ -445,8 +445,31 @@ NOW: two listings and the failed one."
 }")
     (is-let* ((rows (nle::models-catalog-picker-rows)))
       ((length rows) = 2 "one row per pair, not one per source")
-      ((mapcar #'row-facts rows) '(("claude-x" "anthropic" "  • ctx 100k" ("anthropic" "claude-x"))
+      ((mapcar #'row-facts rows) '(("claude-x" "anthropic" "  • ctx 200k" ("anthropic" "claude-x"))
                                    ("Claude Y" "anthropic" "" ("anthropic" "claude-y")))))))
+
+(deftest slash-models-picker-sizes-a-row-as-a-turn-on-it-is ()
+  ;; #647: the window a row shows is the one a turn on it budgets against --
+  ;; the operator's, then the provider's own listing, then the catalog's.
+  ;; The picker let the catalog's outrank both, and showed a window the turn
+  ;; never used.
+  (with-model-listings (:config "{\"providers\": {\"acme\": {\"sdk\": \"openai-completions\", \"base_url\": \"https://api.acme.dev/v1\", \"api_key\": \"k\",
+                                                      \"models\": [{\"id\": \"acme-y\", \"context_window\": 64000}]}}}"
+                        :catalog "{\"acme\": {\"npm\": \"@ai-sdk/openai-compatible\", \"api\": \"https://api.acme.dev/v1\", \"models\": {
+    \"acme-x\": {\"tool_call\": true, \"limit\": {\"context\": 100000}},
+    \"acme-y\": {\"tool_call\": true, \"limit\": {\"context\": 100000}},
+    \"acme-z\": {\"tool_call\": true, \"limit\": {\"context\": 300000}}}}}"
+                        :cache (format nil "{\"acme\": {\"fetched_at\": ~d, \"base_url\": \"https://api.acme.dev/v1\", \"error\": null, \"models\": [{\"id\": \"acme-x\", \"context_window\": 150000}, {\"id\": \"acme-y\", \"context_window\": 500000}, {\"id\": \"acme-z\"}]}}"
+                                       (get-universal-time)))
+    (let ((nle::*model-capability-memo* nil)
+          (rows (mapcar #'row-facts (nle::models-catalog-picker-rows))))
+      (flet ((shown (id) (third (find (list "acme" id) rows :key #'fourth :test #'equal))))
+        (is (equal "  • ctx 150k" (shown "acme-x")) "the listing's window over the catalog's")
+        (is (equal "  • ctx 64k" (shown "acme-y")) "the config's over both")
+        (is (equal "  • ctx 300k" (shown "acme-z")) "the catalog's where the listing names none")
+        ;; Each the window a turn on it budgets against.
+        (is (equal '(150000 64000 300000)
+                   (mapcar (lambda (id) (nle::model-context-tokens id "acme")) '("acme-x" "acme-y" "acme-z"))))))))
 
 (deftest slash-models-picker-names-a-row-its-own-namespace-lacks ()
   ;; A relay lists ids its own models.dev namespace never carries.

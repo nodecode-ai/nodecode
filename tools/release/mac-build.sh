@@ -227,6 +227,10 @@ fi
 step 'code loads under signals'
 sbcl --non-interactive --no-sysinit --no-userinit --load "$sys"/tools/build/sbcl/load-signal-check.lisp
 
+step 'inherited Mach exception ports'
+cc -O2 -Wall -o "$run"/exception-port-check "$sys"/tools/build/sbcl/exception-port-check.c
+"$run"/exception-port-check "$B/sbcl/bin/sbcl"
+
 step 'quicklisp on the pinned dist'
 dist=2026-01-01
 if [ ! -f "$HOME/quicklisp/setup.lisp" ]; then

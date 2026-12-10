@@ -1,0 +1,97 @@
+---
+title: LiteLLM, Open WebUI, LibreChat, and Continue with Cyber v1
+rail: LiteLLM & UI clients
+summary: "Configuring Cyber v1 in LiteLLM Proxy, Open WebUI, LibreChat, and Continue over the OpenAI-compatible endpoint at https://api.nodecode.ai/v1."
+---
+
+Any router, self-hosted chat UI, or IDE extension that speaks OpenAI Chat Completions works with Cyber v1 (`nodecode-cyber-v1`) at `https://api.nodecode.ai/v1`. Create a key at [nodecode.ai/account/keys](https://nodecode.ai/account/keys) and drop in the config for your client below.
+
+## LiteLLM Proxy
+
+Add `nodecode-cyber-v1` to `config.yaml` with `openai/` routing and explicit per-token pricing:
+
+```yaml
+model_list:
+  - model_name: nodecode-cyber-v1
+    litellm_params:
+      model: openai/nodecode-cyber-v1
+      api_base: https://api.nodecode.ai/v1
+      api_key: os.environ/NODECODE_API_KEY
+    model_info:
+      max_input_tokens: 1048576
+      max_output_tokens: 131072
+      input_cost_per_token: 0.00000033
+      cache_read_input_token_cost: 0.000000009
+      output_cost_per_token: 0.00000132
+```
+
+From Python directly:
+
+```python
+import os
+from litellm import completion
+
+resp = completion(
+    model="openai/nodecode-cyber-v1",
+    api_base="https://api.nodecode.ai/v1",
+    api_key=os.environ["NODECODE_API_KEY"],
+    messages=[{"role": "user", "content": "Review this Nginx reverse proxy block for SSRF."}],
+)
+print(resp.choices[0].message.content)
+```
+
+## Open WebUI
+
+In **Admin Panel -> Settings -> Connections -> OpenAI API**, add a connection:
+
+- **URL:** `https://api.nodecode.ai/v1`
+- **API Key:** `sk-nc-...`
+
+Or pass the environment variables to the Open WebUI container:
+
+```sh
+OPENAI_API_BASE_URL=https://api.nodecode.ai/v1
+OPENAI_API_KEY=sk-nc-...
+```
+
+Open WebUI fetches `nodecode-cyber-v1` automatically from `GET https://api.nodecode.ai/v1/models`.
+
+## LibreChat
+
+Add a custom OpenAI-compatible endpoint to `librechat.yaml`:
+
+```yaml
+endpoints:
+  custom:
+    - name: "Nodecode"
+      apiKey: "${NODECODE_API_KEY}"
+      baseURL: "https://api.nodecode.ai/v1"
+      models:
+        default: ["nodecode-cyber-v1"]
+        fetch: true
+      titleConvo: true
+      titleModel: "nodecode-cyber-v1"
+      modelDisplayLabel: "Nodecode Cyber v1"
+```
+
+## Continue
+
+Add Cyber v1 to `~/.continue/config.yaml`:
+
+```yaml
+models:
+  - name: Nodecode Cyber v1
+    provider: openai
+    apiBase: https://api.nodecode.ai/v1
+    apiKey: ${{ secrets.NODECODE_API_KEY }}
+    model: nodecode-cyber-v1
+    contextLength: 1048576
+    roles:
+      - chat
+      - edit
+      - apply
+```
+
+## Full reference
+
+See [Cyber v1](cyber.mdx) for OpenAI Responses and Anthropic `/v1/messages` examples, and [Pricing](pricing.mdx#what-a-call-costs) for weekend discounts and long-context cache rates.

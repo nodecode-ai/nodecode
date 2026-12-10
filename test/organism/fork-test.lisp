@@ -421,3 +421,63 @@ UNANSWERED answer nothing. => (values ASK BATCHES), BATCHES the asks it took."
       (fmakunbound keep)
       (unintern keep '#:nodecode.evolved)
       (unintern rival '#:nodecode.evolved))))
+
+(defun call-without-sb-unix-clock (thunk)
+  "Call THUNK with SB-UNIX as an SBCL built without clock_gettime has it --
+Windows', and a Mac's on OS X 10.10 or older: no CLOCK-GETTIME and none of
+the CLOCK- constants. Each symbol comes back as it was, the same object."
+  (let ((hidden (loop for symbol being the external-symbols of :sb-unix
+                      when (eql 0 (search "CLOCK-" (symbol-name symbol)))
+                        collect symbol)))
+    (unwind-protect
+         (progn (sb-ext:without-package-locks
+                  (dolist (symbol hidden) (unintern symbol :sb-unix)))
+                (funcall thunk))
+      (sb-ext:without-package-locks
+        (dolist (symbol hidden)
+          (import symbol :sb-unix)
+          (export symbol :sb-unix))))))
+
+(defun read-source-forms (path)
+  "Every form of the Lisp source at PATH, read as COMPILE-FILE reads it, each
+IN-PACKAGE followed."
+  (with-open-file (in path :external-format :utf-8)
+    (let ((*package* (find-package :cl-user)) (forms '()))
+      (loop for form = (read in nil in)
+            until (eq form in)
+            do (when (and (consp form) (eq (first form) 'in-package))
+                 (setf *package* (find-package (second form))))
+               (push form forms))
+      (nreverse forms))))
+
+(defun system-source-files (name)
+  "The Lisp source files of the ASDF system NAME, in its order."
+  (labels ((walk (component)
+             (if (typep component 'asdf:parent-component)
+                 (mapcan #'walk (copy-list (asdf:component-children component)))
+                 (and (typep component 'asdf:cl-source-file) (list component)))))
+    (walk (asdf:find-system name))))
+
+(deftest the-organism-reads-and-the-race-clock-ticks-without-clock-gettime ()
+  ;; nodecode#655: SBCL leaves SB-UNIX:CLOCK-GETTIME out on a Mac before OS X
+  ;; 10.11 (Darwin 15), and reading the race's clock in fork.lisp failed the
+  ;; build there: Symbol "CLOCK-GETTIME" not found in the SB-UNIX package.
+  ;; No SBCL in CI lacks it on a Unix, so every file of the organism is read
+  ;; here with SB-UNIX as such an SBCL has it.
+  (call-without-sb-unix-clock
+   (lambda ()
+     (let ((unread '()) (clock nil))
+       (dolist (file (mapcan #'system-source-files '("nodecode/openssl" "nodecode" "nodecode/bin")))
+         (handler-case
+             (dolist (form (read-source-forms (asdf:component-pathname file)))
+               (when (and (consp form) (eq (first form) 'defun) (eq (second form) 'nlk::fork-nanoseconds))
+                 (setf clock (compile nil `(lambda () ,@(cdddr form))))))
+           (error (condition)
+             (push (format nil "~a: ~a" (asdf:component-name file) condition) unread))))
+       (is (null unread) (format nil "every file of the organism reads: ~{~a~^; ~}" unread))
+       (is clock "fork.lisp's clock is read")
+       (when clock
+         (let* ((before (funcall clock))
+                (elapsed (- (progn (sleep 0.01) (funcall clock)) before)))
+           (is (integerp before))
+           (is (<= 5000000 elapsed 1000000000) (format nil "10 ms read as ~d ns" elapsed))))))))

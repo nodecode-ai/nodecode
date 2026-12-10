@@ -2303,10 +2303,13 @@ PORT, SID the id it painted on: what MODEL's launch asked for
                ;; store first: a shell that won that race would leave the gateway
                ;; waiting behind it, the wrong way round (AWAIT-GATEWAY-STORE).
                (await-gateway-store path)
-               ;; A store nobody holds gets its organism from this shell, in a
-               ;; process of its own (FRONT-ORGANISM); a held one is attached to
-               ;; as it is, through the sidecar the reconnector polls.
-               (unless (nlk::store-lease-held-p path)
+               ;; A store supervised by an installed gateway unit is attach-only:
+               ;; never hijack history.db with a shell-launched `serve' even if
+               ;; the unit is recovering from Result=watchdog or a >60s outage.
+               ;; An unsupervised store nobody holds gets its organism from this
+               ;; shell, in a process of its own (FRONT-ORGANISM).
+               (when (and (shell-may-own-store-p path)
+                          (not (nlk::store-lease-held-p path)))
                  (front-organism path)
                  (nlk:note-boot-phase "organism-serving"))))))
       ;; A shell that never attached has no session to resume (ENDED NIL),

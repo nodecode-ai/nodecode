@@ -1556,3 +1556,23 @@ VMADDR."
                          (nlk::settled-file-stamp path))))
       (is (equal (subseq before 1 3) (subseq after 1 3)) "an edit in place can leave size and mtime as they were")))
   (is (null (nlk::settled-file-stamp (temp-path "absent" "txt"))) "no file, no stamp"))
+
+(deftest a-utf-8-stream-reads-a-lead-byte-past-unicode-as-malformed ()
+  ;; SBCL's fd-stream decoder took F5-FF for a four-byte lead: F5 91 A9 AE
+  ;; built a code past U+10FFFF and CODE-CHAR signalled a TYPE-ERROR, which
+  ;; no :REPLACEMENT and no decoding-error handler catches. A file read is
+  ;; the same decoder a child's pipe is.
+  (with-temp-file (path :type "bin")
+    (with-open-file (out path :direction :output :element-type '(unsigned-byte 8))
+      (write-sequence (coerce #(97 #xf5 #x91 #xa9 #xae 98 #xf8 #x88 #x80 #x80 #x80 99 #xff 100 10)
+                              '(vector (unsigned-byte 8)))
+                      out))
+    (is (equal "a????b?????c?d"
+               (with-open-file (in path :external-format '(:utf-8 :replacement #\?)) (read-line in))))
+    (is (equal "a????b?????c?d"
+               (with-open-file (in path :external-format '(:utf-8 :replacement #\?))
+                 (coerce (loop for char = (read-char in nil) until (eql char #\Newline) collect char)
+                         'string))))
+    (is (typep (handler-case (with-open-file (in path :external-format :utf-8) (read-line in))
+                 (error (condition) condition))
+               'sb-int:stream-decoding-error))))

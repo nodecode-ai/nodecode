@@ -61,3 +61,28 @@
                    :held-p (lambda (path) (declare (ignore path)) nil)
                    :seconds 5 :pause 0.01)) "no gateway supervises the store: nothing to wait for")
         (is (zerop asked) "and no service manager is asked")))))
+
+(deftest managed-store-shells-are-strictly-attach-only ()
+  (let ((store nlk::*default-store-path*))
+    (with-stubbed-fdefinition (nle::gateway-supervises-p (path) (declare (ignore path)) t)
+      (is (null (nle::shell-may-own-store-p
+                 store :state (lambda () (nlk::make-gateway-state :supported t :enabled t :active "active" :sub "running")))) "active supervised unit stays attach-only")
+      (is (null (nle::shell-may-own-store-p
+                 store :state (lambda () (nlk::make-gateway-state :supported t :enabled t :active "activating" :sub "auto-restart" :result "watchdog")))) "watchdog auto-restart unit stays attach-only")
+      (is (eq t (nle::shell-may-own-store-p
+                 store :state (lambda () (nlk::make-gateway-state :supported t :enabled t :active "failed" :sub "failed" :result "start-limit-hit")))) "failed StartLimitBurst unit allows shell fallback")
+      (is (eq t (nle::shell-may-own-store-p
+                 store :state (lambda () (nlk::make-gateway-state :supported t :enabled nil :active "inactive" :sub "dead")))) "stopped or unloaded unit allows shell fallback")
+      (is (eq t (nle::shell-may-own-store-p
+                 store :state (lambda () (nlk::make-gateway-state :supported t :enabled t :off t :active "active" :sub "running")))) "gateway-off marker allows shell fallback")
+      (is (eq t (nle::shell-may-own-store-p
+                 store :state (lambda () (nlk::make-gateway-state :supported nil :active nil :sub nil)))) "unsupported manager allows shell fallback")
+      (is (null (nle::gateway-returning-p (unit-state "activating" "auto-restart" "watchdog"))) "watchdog result is non-clean"))
+    (with-stubbed-fdefinition (nle::gateway-supervises-p (path) (declare (ignore path)) nil)
+      (is (eq t (nle::shell-may-own-store-p store)) "unsupervised store still allows shell-launched serve"))
+    (is (equal "systemd" (nle::gateway-manager-label :systemd)) "systemd manager label is accurate")
+    (is (equal "launchd" (nle::gateway-manager-label :launchd)) "launchd manager label is accurate")
+    (is (equal "the service manager" (nle::gateway-manager-label nil)) "fallback manager label is generic")
+    (let ((samples (loop repeat 20 collect (nle::reconnect-jitter-seconds 1.0 0.35))))
+      (is (every (lambda (x) (and (<= 0.0 x) (<= x 0.35))) samples) "reconnect jitter stays bounded")
+      (is (zerop (nle::reconnect-jitter-seconds 0.0 0.35)) "zero base produces zero jitter"))))

@@ -961,11 +961,19 @@ KEEP its own -- or NIL when it does not compile clean in this image."
 (defun fork-nanoseconds ()
   "The monotonic clock, in nanoseconds: fine enough to time one call, which
 GET-INTERNAL-REAL-TIME is not -- SBCL reads Linux's coarse clock for it, one
-kernel tick (1 ms here), so a 100 us call timed with it reads 0. Windows'
-SB-UNIX has no CLOCK-GETTIME: there it is internal real time, scaled."
-  #-win32 (multiple-value-bind (seconds nanoseconds) (sb-unix:clock-gettime sb-unix:clock-monotonic)
-            (+ (* seconds 1000000000) nanoseconds))
-  #+win32 (* (get-internal-real-time) (floor 1000000000 internal-time-units-per-second)))
+kernel tick (1 ms here), so a 100 us call timed with it reads 0. SB-UNIX has
+no CLOCK-GETTIME on Windows, nor on a Mac before OS X 10.11 (SBCL leaves it
+out below Darwin 15), so it is found by name when this loads, never read:
+where it is missing the clock is internal real time, scaled, which on such a
+Mac SBCL takes from gettimeofday, not from a coarse clock."
+  (let ((clock-gettime (load-time-value (find-symbol "CLOCK-GETTIME" "SB-UNIX") t))
+        (monotonic (load-time-value (let ((name (find-symbol "CLOCK-MONOTONIC" "SB-UNIX")))
+                                      (and name (symbol-value name)))
+                                    t)))
+    (if clock-gettime
+        (multiple-value-bind (seconds nanoseconds) (funcall clock-gettime monotonic)
+          (+ (* seconds 1000000000) nanoseconds))
+        (* (get-internal-real-time) (floor 1000000000 internal-time-units-per-second)))))
 
 (defun fork-race-live (keep entrants)
   "Serve KEEP's live calls among ENTRANTS -- (:LABEL L :FUNCTION F), or

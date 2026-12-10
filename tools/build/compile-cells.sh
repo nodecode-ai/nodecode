@@ -33,7 +33,9 @@ test -x "$binary" || { echo "compile-cells: $binary is not executable" >&2; exit
 test -d "$cells" || { echo "compile-cells: $cells is not a directory" >&2; exit 2; }
 mkdir -p "$fasl"
 
-home="$(mktemp -d)"
+# A template, never a bare `mktemp -d': the mktemp of OS X 10.10 and before
+# takes no call without one (a source build there stopped on its usage).
+home="$(mktemp -d "${TMPDIR:-/tmp}/nodecode-cells.XXXXXX")"
 diagnostics="$home/diagnostics.txt"
 trap 'rm -rf "$home"' EXIT
 mkdir -p "$home/.nodecode/cells"

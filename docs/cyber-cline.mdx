@@ -1,0 +1,34 @@
+---
+title: Cline, Roo Code, and Kilo Code with Cyber v1
+rail: Cline / Roo Code
+summary: "Connecting Cline, Roo Code, and Kilo Code to Cyber v1 over OpenAI-compatible chat completions with 1M context and $0.009/1M cached input."
+---
+
+[Cline](https://cline.bot), Roo Code, and Kilo Code support any OpenAI-compatible provider with custom context and pricing fields. Cyber v1 (`nodecode-cyber-v1`) drops straight in for long coding and security-audit loops without mid-task refusals.
+
+## Setup in Cline, Roo Code, or Kilo Code
+
+Open the extension settings, choose **OpenAI Compatible** as the API Provider, and enter:
+
+| Field | Value |
+| --- | --- |
+| Base URL | `https://api.nodecode.ai/v1` |
+| API Key | `sk-nc-...` (from [Account keys](https://nodecode.ai/account/keys)) |
+| Model ID | `nodecode-cyber-v1` |
+| Context Window | `1048576` |
+| Max Output Tokens | `131072` |
+| Input Price (per 1M) | `0.33` |
+| Cache Reads Price (per 1M) | `0.009` |
+| Output Price (per 1M) | `1.32` |
+
+Check **Supports Prompt Cache** and **Supports Images** if your version shows capability toggles.
+
+## Reasoning tokens and turn budgets
+
+Cyber v1 is a reasoning model: it thinks before writing tool calls, and `max_tokens` covers both thinking and final output. Leave the output token cap at `8192` or higher so long edits and tool calls never truncate mid-thought.
+
+## Cost on long agent runs
+
+Cline and Roo Code resend the workspace prompt and tool definitions on each step, so cached input rate governs total spend. On weekdays Cyber v1 charges [$0.009 per 1M cached tokens](pricing.mdx#what-a-call-costs); on Saturday and Sunday (Europe/Amsterdam time) every token rate drops by 50% ($0.165 input / $0.0045 cached / $0.66 output).
+
+See [Cyber v1 quickstart](cyber.mdx) for direct SDK examples and [nodecode.ai/zero-data-retention](https://nodecode.ai/zero-data-retention) for memory-only ZDR invariants.
