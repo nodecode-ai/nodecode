@@ -1873,12 +1873,14 @@ watcher pass prove live. A native store wait is bounded by the external watchdog
   (let ((progress *gateway-watchdog-progress*))
     (when (and seconds progress *gateway-bound-port* (not (watchdog-progress-http-failed progress)))
       (let ((began (get-internal-real-time)) (budget (/ seconds 3)))
-        ;; No redirects, pool, helper thread or provider-contacting doctor call.
+        ;; No redirects, pool, helper thread or provider-contacting doctor call,
+        ;; and no connection worker either: the listener thread answers this one
+        ;; exchange itself (GATEWAY-HEALTH-EXCHANGE), so clients that hold every
+        ;; worker cannot make a serving gateway look dead.
         ;; One failed request latches unhealthy: do not pile up stuck workers.
         (unless (ignore-errors
                   (multiple-value-bind (body status headers clipped)
-                      (nlk:http :get (format nil "http://127.0.0.1:~d/healthz" *gateway-bound-port*)
-                                :timeout budget :max-bytes 1024 :max-redirects 0)
+                      (gateway-health-exchange *gateway-bound-port* budget)
                     (declare (ignore headers))
                     (and (eql status 200) (not clipped)
                          (let ((answer (nlk:decode-json body :whole t)))
@@ -5470,6 +5472,7 @@ invariant MAX-ACCEPT-COUNT > MAX-THREAD-COUNT >= 1."
   (worker-count 0 :type fixnum)
   (workers nil)
   (active-sockets nil)
+  (health-ports nil)
   (idle-timeout *gateway-worker-idle-timeout*)
   (shutdown-p nil :type boolean)
   (dispatched 0 :type fixnum)
@@ -5526,6 +5529,116 @@ CLOS make-instance ctor compilation or allocating unused parent wait locks."
 
 (defun gateway-pooled-taskmaster-rejected (taskmaster)
   (pool-state-rejected (gateway-pooled-taskmaster-state taskmaster)))
+
+(defun gateway-pooled-taskmaster-health-ports (taskmaster)
+  (pool-state-health-ports (gateway-pooled-taskmaster-state taskmaster)))
+
+;;; The health lane. The serving watchdog proves the gateway live by asking
+;;; its own /healthz through its own listener, and every connection the
+;;; listener accepts waits for a pool worker: with the workers all held -- 57
+;;; shells returning to a restarted gateway, 2026-12-10 -- the probe met the
+;;; pool's 503, the pulse latched unhealthy, and systemd ended a gateway that
+;;; was serving. So the probe says which connection is its own before
+;;; it makes it: it binds its socket, reserves the port it was given, and
+;;; connects; the taskmaster answers a loopback peer on a reserved port on the
+;;; listener thread and hands every other connection to the pool as before.
+;;; The proof is still the whole path -- the accept loop, the acceptor, the
+;;; application -- and it spends no worker, no queue slot and no new thread.
+;;; Only this process can hold a reservation: the port is one its own socket
+;;; is bound to.
+
+(defparameter *gateway-health-answer-seconds* 5
+  "How long the listener thread gives one health exchange before it drops it
+and accepts again.")
+
+(defun reserve-gateway-health-port (taskmaster port)
+  "Say the next loopback connection from PORT is TASKMASTER's own health probe."
+  (let ((state (gateway-pooled-taskmaster-state taskmaster)))
+    (bt2:with-lock-held ((pool-state-lock state))
+      (pushnew port (pool-state-health-ports state)))))
+
+(defun release-gateway-health-port (taskmaster port)
+  "Forget PORT's reservation, taken or not."
+  (let ((state (gateway-pooled-taskmaster-state taskmaster)))
+    (bt2:with-lock-held ((pool-state-lock state))
+      (setf (pool-state-health-ports state)
+            (delete port (pool-state-health-ports state))))))
+
+(defun take-gateway-health-connection-p (state socket)
+  "Whether SOCKET is the gateway's own health probe -- a loopback peer on a
+port the probe reserved -- taking the reservation when it is."
+  (declare (type gateway-pool-state state))
+  ;; Read without the lock first: no probe in flight is every connection but one.
+  (and (pool-state-health-ports state)
+       (let ((port (ignore-errors (usocket:get-peer-port socket))))
+         (and port
+              (equalp #(127 0 0 1) (ignore-errors (usocket:get-peer-address socket)))
+              (bt2:with-lock-held ((pool-state-lock state))
+                (and (not (pool-state-shutdown-p state))
+                     (member port (pool-state-health-ports state))
+                     (progn (setf (pool-state-health-ports state)
+                                  (delete port (pool-state-health-ports state)))
+                            t)))))))
+
+(defun answer-gateway-health-connection (taskmaster socket)
+  "Serve SOCKET, the gateway's own health probe, on this thread, the listener's."
+  ;; Bounded, and never an error out of here: this is the accept loop's thread.
+  (handler-case
+      (sb-sys:with-deadline (:seconds *gateway-health-answer-seconds*)
+        (hunchentoot:process-connection (hunchentoot:taskmaster-acceptor taskmaster) socket))
+    (serious-condition ()
+      (ignore-errors (usocket:socket-close socket)))))
+
+(defun gateway-health-exchange (port seconds &optional (taskmaster *gateway-taskmaster*))
+  "One GET /healthz of the gateway listening on PORT, within SECONDS, over a
+connection TASKMASTER answers on its listener thread. => (values BODY STATUS
+HEADERS TRUNCATED-P) as NLK:HTTP answers them, BODY octets and HEADERS NIL;
+a failure below HTTP signals."
+  ;; HTTP/1.0, so the answer ends with the connection and is never chunked.
+  ;; Without a pooled taskmaster the connection is an ordinary one.
+  (let ((socket (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp))
+        (reserved nil))
+    (unwind-protect
+         (sb-sys:with-deadline (:seconds seconds)
+           (sb-bsd-sockets:socket-bind socket #(127 0 0 1) 0)
+           (when taskmaster
+             (setf reserved (nth-value 1 (sb-bsd-sockets:socket-name socket)))
+             (reserve-gateway-health-port taskmaster reserved))
+           ;; A connect the kernel cannot complete at once -- a full backlog --
+           ;; is waited on under the deadline, never inside connect(2).
+           #-win32
+           (progn
+             (setf (sb-bsd-sockets:non-blocking-mode socket) t)
+             (handler-case (sb-bsd-sockets:socket-connect socket #(127 0 0 1) port)
+               (sb-bsd-sockets:operation-in-progress () nil))
+             (unless (sb-sys:wait-until-fd-usable
+                      (sb-bsd-sockets:socket-file-descriptor socket) :output seconds)
+               (error "the gateway's listener on port ~d took no connection in ~as" port seconds))
+             (setf (sb-bsd-sockets:non-blocking-mode socket) nil))
+           #+win32 (sb-bsd-sockets:socket-connect socket #(127 0 0 1) port)
+           (let ((stream (sb-bsd-sockets:socket-make-stream
+                          socket :input t :output t :element-type '(unsigned-byte 8)
+                          :buffering :full))
+                 (answer (make-array 4096 :element-type '(unsigned-byte 8))))
+             (write-sequence
+              (sb-ext:string-to-octets
+               (format nil "GET /healthz HTTP/1.0~c~cHost: 127.0.0.1:~d~c~c~c~c"
+                       #\Return #\Newline port #\Return #\Newline #\Return #\Newline)
+               :external-format :ascii)
+              stream)
+             (finish-output stream)
+             (let* ((end (read-sequence answer stream))
+                    (head (search #(13 10 13 10) answer :end2 end))
+                    (line (sb-ext:octets-to-string
+                           answer :end (or (position 13 answer :end end) end)
+                           :external-format :latin-1))
+                    (space (position #\Space line)))
+               (values (and head (subseq answer (+ head 4) end))
+                       (and space (parse-integer line :start (1+ space) :junk-allowed t))
+                       nil
+                       (= end (length answer))))))
+      (when reserved (release-gateway-health-port taskmaster reserved))
+      (ignore-errors (sb-bsd-sockets:socket-close socket :abort t)))))
 
 (defun send-gateway-503-and-close (socket)
   "Write an HTTP/1.1 503 Service Unavailable response to SOCKET and close it."
@@ -5628,6 +5741,11 @@ close the socket handle as well."
          (rejected nil)
          (spawn-index nil))
     (declare (type gateway-pool-state state))
+    ;; The gateway's own health probe is answered here, on the listener
+    ;; thread, whatever the pool holds (the health lane, above).
+    (when (take-gateway-health-connection-p state socket)
+      (answer-gateway-health-connection taskmaster socket)
+      (return-from hunchentoot:handle-incoming-connection nil))
     (bt2:with-lock-held (lock)
       (cond
         ((or (pool-state-shutdown-p state)

@@ -1449,3 +1449,66 @@ FAKE-LAUNCHD made from OPTIONS."
       (sb-thread:signal-semaphore hold-out)
       (when t1 (ignore-errors (bt2:join-thread t1)))
       (ignore-errors (hunchentoot:stop acceptor :soft t)))))
+
+(deftest gateway-pooled-taskmaster-answers-its-own-health-probe-with-every-worker-held ()
+  ;; Given a gateway-pooled-taskmaster with max-thread-count=1, max-accept-count=2,
+  ;; 1 request holding the sole worker and 1 filling the queue
+  ;; When the gateway probes its own /healthz
+  ;; Then the probe is answered on the listener thread: no worker, no queue slot, no 503
+  ;; And a stranger's connection still receives HTTP 503
+  (let* ((port (nle::local-port 0))
+         (taskmaster (make-instance 'nle::gateway-pooled-taskmaster
+                                    :max-thread-count 1
+                                    :max-accept-count 2
+                                    :idle-timeout 5))
+         (entered (sb-thread:make-semaphore))
+         (release (sb-thread:make-semaphore))
+         (app (lambda (env)
+                (let ((path (getf env :path-info)))
+                  (when (string= path "/hold")
+                    (sb-thread:signal-semaphore entered)
+                    (sb-thread:wait-on-semaphore release :timeout 10))
+                  (if (string= path "/healthz")
+                      '(200 (:content-type "application/json") ("{\"ok\":true,\"component\":\"gateway\"}"))
+                      '(200 (:content-type "text/plain") ("ok"))))))
+         (acceptor (make-instance 'clack.handler.hunchentoot::clack-acceptor
+                                  :app app :address "127.0.0.1" :port port
+                                  :access-log-destination nil
+                                  :error-template-directory nil
+                                  :persistent-connections-p nil
+                                  :taskmaster taskmaster))
+         (t1 nil)
+         (t2 nil)
+         (stranger nil))
+    (unwind-protect
+         (progn
+           (hunchentoot:start acceptor)
+           (setf t1 (nlk:spawn "pool-hold-1"
+                      (ignore-errors
+                       (dex:get (format nil "http://127.0.0.1:~d/hold" port) :keep-alive nil))))
+           (is (sb-thread:wait-on-semaphore entered :timeout 5) "first request holds the single worker")
+           (setf t2 (nlk:spawn "pool-queue-2"
+                      (ignore-errors
+                       (dex:get (format nil "http://127.0.0.1:~d/q" port) :keep-alive nil))))
+           (is (nlk:wait-until
+                (lambda () (= 1 (nle::gateway-pooled-taskmaster-queued taskmaster)))
+                (nlk:deadline-after 5) 0.01) "second request occupies the single queue slot")
+           (let ((dispatched (nle::gateway-pooled-taskmaster-dispatched taskmaster))
+                 (rejected (nle::gateway-pooled-taskmaster-rejected taskmaster)))
+             (multiple-value-bind (body status)
+                 (nle::gateway-health-exchange port 3 taskmaster)
+               (is (eql 200 status) "the probe is answered, not refused with a 503")
+               (is (equal "{\"ok\":true,\"component\":\"gateway\"}" (and body (babel:octets-to-string body))) "by the application's own /healthz"))
+             (is (= dispatched (nle::gateway-pooled-taskmaster-dispatched taskmaster)) "no worker took the probe")
+             (is (= rejected (nle::gateway-pooled-taskmaster-rejected taskmaster)) "the probe was not counted as overflow")
+             (is (= 1 (nle::gateway-pooled-taskmaster-queued taskmaster)) "the queued request kept its slot"))
+           (handler-case
+               (setf stranger (nth-value 1 (dex:get (format nil "http://127.0.0.1:~d/healthz" port) :keep-alive nil)))
+             (dex:http-request-failed (e)
+               (setf stranger (dex:response-status e))))
+           (is (eql 503 stranger) "any other connection still meets the full pool")
+           (is (null (nle::gateway-pooled-taskmaster-health-ports taskmaster)) "a finished probe leaves no reservation behind"))
+      (sb-thread:signal-semaphore release)
+      (when t1 (ignore-errors (bt2:join-thread t1)))
+      (when t2 (ignore-errors (bt2:join-thread t2)))
+      (ignore-errors (hunchentoot:stop acceptor :soft t)))))
