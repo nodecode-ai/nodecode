@@ -1362,3 +1362,90 @@ FAKE-LAUNCHD made from OPTIONS."
       (when (sb-ext:process-alive-p stuck)
         (sb-ext:process-kill stuck 9))
       (sb-ext:process-wait stuck))))
+
+(deftest gateway-pooled-taskmaster-shuts-down-promptly-with-open-keep-alive ()
+  ;; Given a gateway-pooled-taskmaster holding an idle HTTP/1.1 keep-alive connection
+  ;; When hunchentoot:stop runs
+  ;; Then shutdown unblocks the keep-alive reader promptly instead of stalling for the join timeout
+  (let* ((port (nle::local-port 0))
+         (taskmaster (make-instance 'nle::gateway-pooled-taskmaster
+                                    :max-thread-count 4
+                                    :max-accept-count 8
+                                    :idle-timeout 30))
+         (app (lambda (env)
+                (declare (ignore env))
+                '(200 (:content-type "text/plain" :content-length 2) ("ok"))))
+         (acceptor (make-instance 'clack.handler.hunchentoot::clack-acceptor
+                                  :app app :address "127.0.0.1" :port port
+                                  :access-log-destination nil
+                                  :error-template-directory nil
+                                  :persistent-connections-p t
+                                  :taskmaster taskmaster))
+         (sock nil)
+         (stopped nil))
+    (unwind-protect
+         (progn
+           (hunchentoot:start acceptor)
+           (setf sock (usocket:socket-connect "127.0.0.1" port :element-type '(unsigned-byte 8)))
+           (let ((st (usocket:socket-stream sock)))
+             (write-sequence
+              (sb-ext:string-to-octets
+               (format nil "GET / HTTP/1.1~C~CHost: 127.0.0.1~C~CConnection: keep-alive~C~C~C~C"
+                       #\Return #\Newline #\Return #\Newline #\Return #\Newline #\Return #\Newline))
+              st)
+             (finish-output st)
+             (read-byte st)
+             (sleep 0.05))
+           (let ((t0 (get-internal-real-time)))
+             (hunchentoot:stop acceptor :soft nil)
+             (setf stopped t)
+             (let ((elapsed (/ (- (get-internal-real-time) t0)
+                               (float internal-time-units-per-second 1d0))))
+               (is (< elapsed 2.0d0) "keep-alive worker unwound promptly on shutdown")
+               (is (= 0 (nle::gateway-pooled-taskmaster-worker-count taskmaster)) "zero workers remain after keep-alive shutdown"))))
+      (when sock (ignore-errors (usocket:socket-close sock)))
+      (unless stopped (ignore-errors (hunchentoot:stop acceptor :soft nil))))))
+
+(deftest gateway-pooled-taskmaster-spawns-past-idle-worker-under-burst ()
+  ;; Given one idle warmed worker and a concurrent burst of two connections where the first blocks
+  ;; When both arrive together
+  ;; Then the taskmaster spawns a second worker immediately instead of starving the second connection
+  (let* ((port (nle::local-port 0))
+         (taskmaster (make-instance 'nle::gateway-pooled-taskmaster
+                                    :max-thread-count 4
+                                    :max-accept-count 8
+                                    :idle-timeout 30))
+         (hold-in (sb-thread:make-semaphore))
+         (hold-out (sb-thread:make-semaphore))
+         (app (lambda (env)
+                (when (string= (getf env :path-info) "/hold")
+                  (sb-thread:signal-semaphore hold-in)
+                  (sb-thread:wait-on-semaphore hold-out :timeout 5))
+                '(200 (:content-type "text/plain") ("ok"))))
+         (acceptor (make-instance 'clack.handler.hunchentoot::clack-acceptor
+                                  :app app :address "127.0.0.1" :port port
+                                  :access-log-destination nil
+                                  :error-template-directory nil
+                                  :persistent-connections-p nil
+                                  :taskmaster taskmaster))
+         (t1 nil))
+    (unwind-protect
+         (progn
+           (hunchentoot:start acceptor)
+           (dex:get (format nil "http://127.0.0.1:~d/warm" port) :keep-alive nil)
+           (is (nlk:wait-until
+                (lambda () (= 1 (nle::gateway-pooled-taskmaster-idle taskmaster)))
+                (nlk:deadline-after 2) 0.01) "one warmed worker is idle")
+           (setf t1 (nlk:spawn "pool-burst-hold"
+                      (ignore-errors
+                       (dex:get (format nil "http://127.0.0.1:~d/hold" port) :keep-alive nil))))
+           (is (sb-thread:wait-on-semaphore hold-in :timeout 3) "first request occupied the warmed worker")
+           (let ((t0 (get-internal-real-time)))
+             (multiple-value-bind (body status)
+                 (dex:get (format nil "http://127.0.0.1:~d/fast" port) :keep-alive nil)
+               (is (and (= 200 status) (string= "ok" body)) "second request completed while first held a worker")
+               (is (< (/ (- (get-internal-real-time) t0)
+                         (float internal-time-units-per-second 1d0)) 2.0d0) "second request did not wait for the held worker"))))
+      (sb-thread:signal-semaphore hold-out)
+      (when t1 (ignore-errors (bt2:join-thread t1)))
+      (ignore-errors (hunchentoot:stop acceptor :soft t)))))

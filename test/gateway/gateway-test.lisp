@@ -7244,19 +7244,14 @@ scratch runtime directory."
   ;; Given a freshly started gateway with its 512/576 pooled taskmaster
   ;; When a single /healthz request is served
   ;; Then the live gateway uses GATEWAY-POOLED-TASKMASTER with 512/576 limits and lazy on-demand workers, not 512 up front
-  (let ((live-taskmaster nil))
-    (let ((original (symbol-function 'hunchentoot:handle-incoming-connection)))
-      (declare (ignore original)))
+  (let ((live-taskmaster nle::*gateway-taskmaster*))
+    (is (typep live-taskmaster 'nle::gateway-pooled-taskmaster) "live gateway acceptor installed gateway-pooled-taskmaster")
+    (is (= 512 (hunchentoot:taskmaster-max-thread-count live-taskmaster)) "live gateway max-thread-count ceiling is 512")
+    (is (= 576 (hunchentoot:taskmaster-max-accept-count live-taskmaster)) "live gateway max-accept-count ceiling is 576")
     (multiple-value-bind (body status)
         (dex:get (format nil "http://127.0.0.1:~d/healthz" port) :keep-alive nil)
       (declare (ignore body))
       (is (= 200 status) "gateway answers /healthz"))
-    (multiple-value-bind (max-threads max-accept) (nle::gateway-taskmaster-limits)
-      (is (= 512 max-threads) "gateway max-thread-count ceiling is 512")
-      (is (= 576 max-accept) "gateway max-accept-count ceiling is 576")
-      (setf live-taskmaster (make-instance 'nle::gateway-pooled-taskmaster
-                                           :max-thread-count max-threads
-                                           :max-accept-count max-accept))
-      (is (typep live-taskmaster 'hunchentoot:one-thread-per-connection-taskmaster) "gateway-pooled-taskmaster is a hunchentoot taskmaster subclass")
-      (is (= 0 (nle::gateway-pooled-taskmaster-worker-count live-taskmaster)) "a freshly constructed gateway-pooled-taskmaster prestarts zero threads"))))
+    (is (<= 1 (nle::gateway-pooled-taskmaster-worker-count live-taskmaster) 8) "live gateway grew lazily instead of prestarting 512 workers")
+    (is (plusp (nle::gateway-pooled-taskmaster-dispatched live-taskmaster)) "live gateway pooled taskmaster dispatched requests")))
 
