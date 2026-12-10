@@ -34,12 +34,14 @@ would not stop, NIL when none is left."
   ;; Called with the gateway stopped (STOP-GATEWAY: cells, execs, the
   ;; listener), so what is left are the threads nobody stops -- a keeper's
   ;; sleep loop, a cell that starts a thread and declares no :STOP. Each is
-  ;; ended the way a process exit ends it, and one that will not end within
-  ;; SECONDS refuses the save: a fork beside it is not allowed.
+  ;; ended the way a process exit ends it, through TERMINATE-THREAD-SAFELY so
+  ;; the unwind lands only where no C library's lock is held, and one that
+  ;; will not end within SECONDS refuses the save: a fork beside it is not
+  ;; allowed.
   (disarm-timers)
   (let ((others (remove sb-thread:*current-thread* (sb-thread:list-all-threads))))
     (dolist (thread others)
-      (ignore-errors (sb-thread:terminate-thread thread)))
+      (ignore-errors (terminate-thread-safely thread :within seconds)))
     (dolist (thread others)
       (ignore-errors (sb-thread:join-thread thread :default nil :timeout seconds)))
     (loop for thread in (sb-thread:list-all-threads)

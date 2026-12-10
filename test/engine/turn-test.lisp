@@ -6984,15 +6984,41 @@ own provider with one model pinned to another lane.")
               (nle::*provider-models-memo* nil)
               (nle::*model-capability-memo* nil))
           (with-temp-file (nle::*provider-models-cache-path*
-                           :contents (format nil "{\"acme\": {\"fetched_at\": ~d, \"base_url\": \"https://api.acme.dev/v1\", \"error\": null, \"models\": [{\"id\": \"brand-new\", \"context_window\": 400000}, {\"id\": \"acme-large\", \"context_window\": 1}]}}"
+                           :contents (format nil "{\"acme\": {\"fetched_at\": ~d, \"base_url\": \"https://api.acme.dev/v1\", \"error\": null, \"models\": [{\"id\": \"brand-new\", \"context_window\": 400000}, {\"id\": \"acme-large\", \"context_window\": 131072}]}}"
                                              (get-universal-time)))
             (let ((new (nle::resolve-model-capability "brand-new" "acme")))
               (is (eql 400000 (nle::model-capability-context-tokens new)) "a model no catalog carries has the window its provider's listing names")
               (is (not (nle::model-capability-context-tokens-operator-p new)) "a prior, not the operator's contract"))
-            (is (eql 200000 (nle::model-capability-context-tokens (nle::resolve-model-capability "acme-large" "acme"))) "the catalog's window outranks the listing's")
+            (is (eql 131072 (nle::model-capability-context-tokens (nle::resolve-model-capability "acme-large" "acme"))) "the provider's listing outranks even its own catalog row")
             (is (null (nle::model-capability-context-tokens (nle::resolve-model-capability "brand-new" "elsewhere"))) "another provider's listing is not this one's")
             (nle::write-provider-models-cache (nlk:decode-json (format nil "{\"acme\": {\"fetched_at\": ~d, \"base_url\": \"https://api.acme.dev/v1\", \"error\": null, \"models\": [{\"id\": \"brand-new\", \"context_window\": 500000}]}}" (get-universal-time))))
-            (is (eql 500000 (nle::model-capability-context-tokens (nle::resolve-model-capability "brand-new" "acme"))) "a new listing moves the window at once")))))))
+            (is (eql 500000 (nle::model-capability-context-tokens (nle::resolve-model-capability "brand-new" "acme"))) "a new listing moves the window at once")
+            (is (eql 200000 (nle::model-capability-context-tokens (nle::resolve-model-capability "acme-large" "acme"))) "a model the listing drops is sized by the catalog again")))))))
+
+(deftest an-endpoints-listed-window-outranks-the-catalog ()
+  ;; #647: a vLLM serving gpt-oss-120b at max_model_len 131072 was sized by
+  ;; the first catalog namespace carrying that id (40000), since models.dev
+  ;; has no namespace for an operator's own endpoint, and every session
+  ;; evicted at 34k. The endpoint names the window it serves: a catalog row
+  ;; neither lowers nor raises it, and the operator's window outranks both.
+  (with-catalog-fixture (catalog)
+    (with-temp-auth (auth "{}")
+      (let ((nle::*auth-file-path* auth)
+            (nle::*provider-models-memo* nil)
+            (nle::*model-capability-memo* nil))
+        ;; a month old: a listing past its TTL still speaks for this base_url
+        (with-temp-file (nle::*provider-models-cache-path*
+                         :contents (format nil "{\"vllm\": {\"fetched_at\": ~d, \"base_url\": \"http://127.0.0.1:8000/v1\", \"error\": null, \"models\": [{\"id\": \"acme-large\", \"context_window\": 262144}, {\"id\": \"acme-mini\", \"context_window\": 16384}, {\"id\": \"acme-plain\"}]}}"
+                                           (- (get-universal-time) (* 30 86400))))
+          (flet ((window (model) (nle::model-capability-context-tokens (nle::resolve-model-capability model "vllm"))))
+            (with-temp-shared-config ("{\"providers\": {\"vllm\": {\"sdk\": \"openai-completions\", \"base_url\": \"http://127.0.0.1:8000/v1\", \"api_key\": \"k\"}}}")
+              (is (eql 262144 (window "acme-large")) "acme's 200000 row does not lower the endpoint's window")
+              (is (eql 16384 (window "acme-mini")) "nor its 32000 row raise it")
+              (is (not (nle::model-capability-context-tokens-operator-p (nle::resolve-model-capability "acme-large" "vllm"))) "a prior: the server's rejection still teaches a ceiling"))
+            (with-temp-shared-config ("{\"providers\": {\"vllm\": {\"sdk\": \"openai-completions\", \"base_url\": \"http://127.0.0.1:8000/v1\", \"api_key\": \"k\", \"models\": [{\"id\": \"acme-large\", \"context_window\": 100000}]}}}")
+              (is (eql 100000 (window "acme-large")) "the operator's window outranks the endpoint's"))
+            (with-temp-shared-config ("{\"providers\": {\"vllm\": {\"sdk\": \"openai-completions\", \"base_url\": \"http://127.0.0.1:9000/v1\", \"api_key\": \"k\"}}}")
+              (is (eql 200000 (window "acme-large")) "a listing fetched from another address speaks for none"))))))))
 
 (defparameter +blanked-catalog-json+
   "{\"blanked\": {\"name\": \"Blanked AI\", \"npm\": \"@ai-sdk/openai-compatible\",

@@ -32,6 +32,18 @@ nodecode 0.1.17+121590a33
 The version comes first and the build label, the commit the release was built from, follows the `+`. An installed build moves to a new release by itself, between turns. `nodecode update` moves it now. See [Updates](updates.mdx).
 
 {/* source: tools/release/publish.sh */}
+## 0.1.23
+
+Linux, macOS (Apple Silicon and Intel) and Windows. Changes since 0.1.22 (`e25449a46`).
+
+- Composer completion lanes and configurable sigils: profiles can remap file completion off `@` via `sigils.json`, cells can register inline composer completion lanes (`/api/gateway/lanes`), and recognised/unresolved lane tokens paint live in the composer without blocking input (#502).
+- Provider and loop-guard accuracy: an endpoint's own listed context window now outranks `models.dev` in both turn budgeting and `/models` while keeping operator overrides on top (#651), and `loop-guard` now reads a model's `models.dev` family before falling back to model-id substrings so renamed models keep their family's guard level (#650).
+- TUI, terminal, and shell reliability: quitting or `SIGHUP` now bypasses a busy worker with bounded teardown joins and blocks on `/dev/tty` instead of 1 ms polling (#664), `sh` replaces UTF-8 lead bytes past `U+10FFFF` with `?` instead of failing with a `TYPE-ERROR` (#641), `!` shell output streams in 4 KB chunks capped at 2,000 characters per line (#582), and the folder walk joins ASCII paths without wide-string copies (#564).
+- Gateway, channels, and cells: timer callbacks reuse a bounded worker pool (#644), supervised-store shells stay attach-only on live/restarting units with jittered reconnects (#645), WebSocket handshake timeouts check deadline identity instead of wall-clock drift (#660), channel setup automatically switches off-by-import `"enabled": false` sections on before starting (#600), completed cell commands can dismiss pickers (#500), cell draft effects enter as pastes (#583), cell status rows clean up with their cell (#580), Google Gemini unsigned first `functionCall` sends `skip_thought_signature_validator` (#528), and `eval` unknown-keyword errors name the callee and accepted keywords (#584).
+- Bundled cells (`bbe46ac69`, plus `619ba15be`): `nodecode-channel-discord` uses pointer-sized words and `size_t` in `dave.lisp` so 32-bit builds compile cleanly (#659, cells#206), `nodecode-goal` ends multi-attempt goals as `failed` instead of `met` when the kept patch fails to apply (cells#202), `nodecode-channel-kit` supervised laps retry on deadline timeouts (#661, cells#207), and `nodecode-chrome` fixes profile refusal and listbox snapshots (cells#204).
+- Older macOS and docs: source builds now work on OS X 10.10 and earlier (`clock_gettime` fallback and `mktemp` templates, #656, #658), and `/docs/cyber` adds Claude Code, Cline, OpenCode, and LiteLLM/UI guides (#642, #653).
+
+{/* source: tools/release/publish.sh */}
 ## 0.1.22
 
 Linux, macOS (Apple Silicon and Intel) and Windows. Changes since 0.1.21 (`7f31fef2b`).
