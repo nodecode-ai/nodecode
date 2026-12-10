@@ -20,6 +20,9 @@
  * one answer holds across every update.
  */
 #include <errno.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -63,6 +66,13 @@ int main(int argc, char **argv) {
   posix_spawnattr_setsigmask(&attr, &none);
   posix_spawnattr_setsigdefault(&attr, &held);
   posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+#ifdef __APPLE__
+  /* Clear any Mach task exception ports inherited from a parent crash
+     reporter (minidumper/Crashpad) so the child's SIGTRAP/SIGSEGV traps
+     reach SBCL rather than hanging on the parent's exception port. */
+  posix_spawnattr_setexceptionports_np(&attr, EXC_MASK_ALL, MACH_PORT_NULL,
+                                       EXCEPTION_DEFAULT, THREAD_STATE_NONE);
+#endif
   err = posix_spawn(&pid, argv[1], NULL, &attr, argv + 1, environ);
   posix_spawnattr_destroy(&attr);
   if (err != 0) {
