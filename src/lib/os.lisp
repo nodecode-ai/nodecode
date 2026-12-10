@@ -3083,11 +3083,45 @@ forgotten (pooled) before the lock is taken is never cut by that waker.")
 ;;; and only when that duplicate is still the socket noted. A duplicate pins
 ;;; what it names, so nothing can change between the check and the shutdown.
 
+(defun socket-endpoint-identity (fd)
+  "Local and peer sockaddr bytes of connected socket FD, or NIL: identifies
+sockets on kernels (such as Darwin) where fstat zeroes st_dev and st_ino."
+  #-win32
+  (handler-case
+      (sb-alien:with-alien ((lbuf (array sb-alien:unsigned-char 128))
+                            (pbuf (array sb-alien:unsigned-char 128))
+                            (llen sb-alien:unsigned-int 128)
+                            (plen sb-alien:unsigned-int 128))
+        (let ((r1 (sb-alien:alien-funcall
+                   (sb-alien:extern-alien "getsockname"
+                                          (function sb-alien:int sb-alien:int
+                                                    (* sb-alien:unsigned-char)
+                                                    (* sb-alien:unsigned-int)))
+                   fd (sb-alien:cast lbuf (* sb-alien:unsigned-char)) (sb-alien:addr llen)))
+              (r2 (sb-alien:alien-funcall
+                   (sb-alien:extern-alien "getpeername"
+                                          (function sb-alien:int sb-alien:int
+                                                    (* sb-alien:unsigned-char)
+                                                    (* sb-alien:unsigned-int)))
+                   fd (sb-alien:cast pbuf (* sb-alien:unsigned-char)) (sb-alien:addr plen))))
+          (when (and (zerop r1) (zerop r2) (< 0 llen 129) (< 0 plen 129))
+            (cons (loop for i below llen collect (sb-alien:deref lbuf i))
+                  (loop for i below plen collect (sb-alien:deref pbuf i))))))
+    (error () nil))
+  #+win32 (progn fd nil))
+
 (defun fd-identity (fd)
-  "(DEV . INO) of the open file FD names, or NIL."
-  #-win32 (handler-case (let ((stat (sb-posix:fstat fd)))
-                          (cons (sb-posix:stat-dev stat) (sb-posix:stat-ino stat)))
-            (error () nil))
+  "(DEV . INO) of the open file FD names when non-zero, else its connected
+socket endpoints (Darwin fstat zeroes dev/ino on sockets), or NIL."
+  #-win32
+  (handler-case
+      (let* ((stat (sb-posix:fstat fd))
+             (dev (sb-posix:stat-dev stat))
+             (ino (sb-posix:stat-ino stat)))
+        (if (and (zerop dev) (zerop ino))
+            (socket-endpoint-identity fd)
+            (cons dev ino)))
+    (error () nil))
   #+win32 (progn fd nil))
 
 (defun duplicate-fd (fd)
@@ -3099,9 +3133,11 @@ forgotten (pooled) before the lock is taken is never cut by that waker.")
 (defun shutdown-owned-fd (fd identity)
   "Shut down FD only through a duplicate still naming IDENTITY. Caller holds
 *cancel-fd-lock*, so pool publication cannot race the ownership check."
+  #-win32
   (when-let (copy (duplicate-fd fd))
     (unwind-protect (and (equal identity (fd-identity copy)) (shutdown-fd copy))
-      (ignore-errors (sb-posix:close copy)))))
+      (ignore-errors (sb-posix:close copy))))
+  #+win32 (progn fd identity nil))
 
 (defun note-cancel-fd (fd)
   "Remember FD for this wait. If cancellation won before a connect returned,
@@ -3163,32 +3199,34 @@ keep-alive or TLS wrapper. Does not close anything."
   "Note the fd of a socket this thread opens or borrows while a cancellable
 wait is running. Idempotent. A missing library is skipped."
   (unless *cancel-socket-hooks*
-    (setf *cancel-socket-hooks* t)
-    (when (and (fboundp 'usocket:socket-connect)
-               (not (sb-int:encapsulated-p 'usocket:socket-connect 'cancel-fd)))
-      (sb-int:encapsulate
-       'usocket:socket-connect 'cancel-fd
-       (lambda (next &rest args)
-         (let ((socket (apply next args)))
-           (ignore-errors
-            (note-cancel-fd (sb-bsd-sockets:socket-file-descriptor (usocket:socket socket))))
-           socket))))
-    (when (and (fboundp 'dexador.connection-cache:steal-connection)
-               (not (sb-int:encapsulated-p 'dexador.connection-cache:steal-connection 'cancel-fd)))
-      (sb-int:encapsulate
-       'dexador.connection-cache:steal-connection 'cancel-fd
-       (lambda (next &rest args)
-         (let ((stream (apply next args)))
-           (note-cancel-stream stream)
-           stream))))
-    ;; Pooled, a connection's next owner may be any thread: the wait that
-    ;; used it stops owning it before the pool can hand it out.
-    (when (and (fboundp 'dexador.connection-cache:push-connection)
-               (not (sb-int:encapsulated-p 'dexador.connection-cache:push-connection 'cancel-fd)))
-      (sb-int:encapsulate
-       'dexador.connection-cache:push-connection 'cancel-fd
-       (lambda (next host-port stream &rest more)
-         (forget-cancel-fd (ignore-errors (stream-fd stream)))
-         (apply next host-port stream more)))))
+    (bt2:with-lock-held (*cancel-fd-lock*)
+      (unless *cancel-socket-hooks*
+        (when (and (fboundp 'usocket:socket-connect)
+                   (not (sb-int:encapsulated-p 'usocket:socket-connect 'cancel-fd)))
+          (sb-int:encapsulate
+           'usocket:socket-connect 'cancel-fd
+           (lambda (next &rest args)
+             (let ((socket (apply next args)))
+               (ignore-errors
+                (note-cancel-fd (sb-bsd-sockets:socket-file-descriptor (usocket:socket socket))))
+               socket))))
+        (when (and (fboundp 'dexador.connection-cache:steal-connection)
+                   (not (sb-int:encapsulated-p 'dexador.connection-cache:steal-connection 'cancel-fd)))
+          (sb-int:encapsulate
+           'dexador.connection-cache:steal-connection 'cancel-fd
+           (lambda (next &rest args)
+             (let ((stream (apply next args)))
+               (note-cancel-stream stream)
+               stream))))
+        ;; Pooled, a connection's next owner may be any thread: the wait that
+        ;; used it stops owning it before the pool can hand it out.
+        (when (and (fboundp 'dexador.connection-cache:push-connection)
+                   (not (sb-int:encapsulated-p 'dexador.connection-cache:push-connection 'cancel-fd)))
+          (sb-int:encapsulate
+           'dexador.connection-cache:push-connection 'cancel-fd
+           (lambda (next host-port stream &rest more)
+             (forget-cancel-fd (ignore-errors (stream-fd stream)))
+             (apply next host-port stream more))))
+        (setf *cancel-socket-hooks* t))))
   t)
 

@@ -568,7 +568,7 @@ swallows the soft interrupt condition forces). BY names who stopped it --
         (setf process.stopped (list :by by :reason reason :message message
                                     :at (get-internal-real-time)
                                     :end (exec-total-len process))))
-      (when process.stopped
+      (when (or process.stopped hard)
         (setf wakers (shiftf (exec-process-wakers process) nil))))
     (dolist (entry wakers)
       (nlk::run-waker-entry entry)))
@@ -2165,7 +2165,22 @@ wrapper (setsid) may fork, and the command then leads a session of its own
 that a signal to PID's group never reaches. A descendant is signalled only
 while its start time is the one enumerated, so a number freed and handed out
 again meanwhile is left alone; PID is unreaped, so its number is still its."
-  #-linux (nlk::signal-child-group pid :grace grace)
+  #+win32 (progn grace (kill-process-tree pid))
+  #-(or linux win32)
+  (let ((victims (proc-descendants pid)))
+    (flet ((hit (signal)
+             (dolist (victim victims)
+               (ignore-errors (sb-posix:kill (- victim) signal))
+               (ignore-errors (sb-posix:kill victim signal)))
+             (ignore-errors (sb-posix:kill (- pid) signal))
+             (ignore-errors (sb-posix:kill pid signal))))
+      (hit sb-posix:sigterm)
+      (loop with deadline = (+ (get-internal-real-time)
+                               (round (* grace internal-time-units-per-second)))
+            while (and (pid-live-p pid) (< (get-internal-real-time) deadline))
+            do (sleep 0.02))
+      (when (or (pid-live-p pid) (some #'pid-live-p victims))
+        (hit sb-posix:sigkill))))
   #+linux
   (let ((tree (loop for child in (proc-descendants pid)
                     for start = (proc-start-ticks child)

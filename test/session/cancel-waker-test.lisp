@@ -35,6 +35,7 @@
 
 (deftest a-cancel-cuts-the-socket-its-wait-still-owns ()
   ;; The control: the waker is real, and %CUT-P sees it.
+  #-win32
   (%with-cancel-fixture (turn listener "waker-owned")
     (let* ((entered (sb-thread:make-semaphore)) (release (sb-thread:make-semaphore))
            (own nil)
@@ -54,6 +55,7 @@
         (when own (usocket:socket-close own))))))
 
 (deftest a-socket-the-wait-closed-is-not-cut-under-its-reused-number ()
+  #-win32
   (%with-cancel-fixture (turn listener "waker-reuse")
     (let* ((entered (sb-thread:make-semaphore)) (release (sb-thread:make-semaphore))
            (closed-fd nil) (other nil)
@@ -288,10 +290,11 @@
 (deftest audit-a-socket-enrolled-after-cancel-is-still-woken ()
   ;; Hold the actual connect hook just before ownership enrollment. The
   ;; cancel sees an empty region, then CONNECT returns into that region.
+  #-win32
   (%with-cancel-fixture (turn listener "waker-late-enroll")
     (let ((entered (sb-thread:make-semaphore)) (enroll (sb-thread:make-semaphore))
           (ready (sb-thread:make-semaphore)) (release (sb-thread:make-semaphore))
-          (original (symbol-function 'nlk::note-cancel-fd))
+          (saved-note-cancel-fd (symbol-function 'nlk::note-cancel-fd))
           (own nil) (worker nil))
       (unwind-protect
            (with-stubbed-fdefinition
@@ -299,7 +302,7 @@
                  (sb-thread:signal-semaphore entered)
                  (unless (sb-thread:wait-on-semaphore enroll :timeout 5)
                    (error "late enrollment barrier timed out"))
-                 (funcall original fd))
+                 (funcall saved-note-cancel-fd fd))
              (setf worker
                    (nlk:spawn "waker-late-enroll-worker"
                      (ignore-errors
@@ -339,3 +342,26 @@
       (is (= 1 fired) "active exec-stop waker fired on stop")
       (is (= 0 retired) "retired exec-stop waker never fired after its wait left")
       (is (= 1 immediate) "already-stopped process fired newly registered waker at once"))))
+
+(deftest socket-endpoint-identity-distinguishes-a-reused-fd ()
+  ;; Darwin fstat zeroes st_dev and st_ino on sockets, so FD-IDENTITY falls
+  ;; back to local+peer sockaddr bytes. Verify a closed-and-reopened loopback
+  ;; socket gets a distinct identity even when the kernel reuses the fd number.
+  #-win32
+  (let* ((listener (%loopback-listener))
+         (first nil) (second nil))
+    (unwind-protect
+         (progn
+           (setf first (%loopback-connect listener))
+           (let* ((fd1 (%socket-fd first))
+                  (id1 (nlk::socket-endpoint-identity fd1))
+                  (id1-again (nlk::socket-endpoint-identity fd1)))
+             (is (and id1 (equal id1 id1-again)) "endpoint identity is non-nil and stable")
+             (usocket:socket-close first)
+             (setf first nil)
+             (setf second (%loopback-connect listener))
+             (let ((id2 (nlk::socket-endpoint-identity (%socket-fd second))))
+               (is (and id2 (not (equal id1 id2))) "a new socket on the reused fd has a distinct endpoint identity"))))
+      (when first (ignore-errors (usocket:socket-close first)))
+      (when second (ignore-errors (usocket:socket-close second)))
+      (ignore-errors (usocket:socket-close listener)))))
