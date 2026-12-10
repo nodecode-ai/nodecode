@@ -73,6 +73,8 @@ While serving on Linux under an armed systemd watchdog, each heartbeat requires 
 `/healthz` response without redirects, a read through the shared store connection and a newly
 completed background watcher pass. An idle gateway is healthy: no new tokens,
 messages or events are required. A blocked store or watcher stops the heartbeat.
+The listener answers that probe itself, outside the connection workers: clients
+that hold every worker do not stop the heartbeat.
 A failed HTTP probe stops heartbeats until restart, rather than accumulating
 requests against a stuck listener. The check does not contact a model provider.
 The systemd watchdog, not a forced unwind of a native call, bounds a stuck check.

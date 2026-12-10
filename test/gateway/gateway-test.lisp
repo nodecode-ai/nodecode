@@ -7133,9 +7133,9 @@ scratch runtime directory."
                         (nle::*gateway-watchdog-progress* (nle::make-watchdog-progress)))
       (with-stubbed-fdefinitions
           ((nlk::systemd-watchdog-window () 30)
-           (nlk:http (method url &rest keys)
+           (nle::gateway-health-exchange (port seconds &optional taskmaster)
              (incf http-calls)
-             (is (eql 0 (getf keys :max-redirects)) "health never follows a redirect")
+             (is (eql 1 port) "health asks the gateway's own bound port")
              (if (eq mode :error) (error "probe failed")
                  (values (babel:string-to-octets
                           (case mode
@@ -7179,6 +7179,32 @@ scratch runtime directory."
             (is (null (nle::gateway-watchdog-pulse)) "a later call cannot revive this listener")
             (is (= before http-calls) "no accumulating requests after a failed probe")))
         (is (= 2 beats) "only the two newly completed healthy passes refreshed the watchdog")))))
+
+;;; 2026-12-05 and 2026-12-10: shells returning to a restarted gateway
+;;; held every connection worker. The watchdog's own /healthz went through the
+;;; same pool, was refused with the 503 the pool answers when it is full, and
+;;; that one refusal latched the gateway unhealthy: systemd ended a gateway
+;;; that was serving, and the next start met the same shells.
+(deftest the-serving-watchdog-beats-while-clients-hold-every-worker ()
+  ;; Given a serving gateway whose one worker and one queue slot are held by clients,
+  ;; when its watchdog pulse runs,
+  ;; then the pulse beats, and nothing latches the gateway unhealthy.
+  (with-saved-globals ((nle::*gateway-max-thread-count* 1) (nle::*gateway-max-accept-headroom* 1))
+    (with-temp-gateway (port)
+      (let ((beats 0) (held '()) (taskmaster nle::*gateway-taskmaster*))
+        (with-stubbed-fdefinition (nlk:systemd-watchdog () (incf beats))
+          (unwind-protect
+               (progn
+                 ;; A client that connects and says nothing holds its worker for the read timeout.
+                 (push (usocket:socket-connect "127.0.0.1" port) held)
+                 (is (await (:tries 50) (= 1 (nle::gateway-pooled-taskmaster-active taskmaster))) "one client holds the only worker")
+                 (push (usocket:socket-connect "127.0.0.1" port) held)
+                 (is (await (:tries 50) (= 1 (nle::gateway-pooled-taskmaster-queued taskmaster))) "another fills the queue")
+                 (is (await (:tries 50) (nle::watchdog-progress-completed-at nle::*gateway-watchdog-progress*)) "the watcher has completed a pass")
+                 (is (nle::gateway-watchdog-pulse 6) "the pulse proves the gateway live with its pool full")
+                 (is (= 1 beats) "and refreshes the watchdog")
+                 (is (not (nle::watchdog-progress-http-failed nle::*gateway-watchdog-progress*)) "nothing is latched unhealthy"))
+            (dolist (socket held) (ignore-errors (usocket:socket-close socket)))))))))
 
 (deftest a-retired-watchers-late-completion-cannot-prove-its-successor
     (with-saved-globals ((nle::*background-exec-watcher* nil) (nle::*gateway-watchdog-progress* nil)))
