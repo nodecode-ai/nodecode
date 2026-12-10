@@ -5221,15 +5221,22 @@ organism's log (LOG-SOURCE), never to the *ERROR-OUTPUT* it was made under."
   ;; body it cannot read -- each stood as a raw `[date [WARNING]] ...' toast.
   ;; Standard error is the severed-stdio log under a shell, the journal under
   ;; the gateway's unit.
-  (setf (hunchentoot:acceptor-message-log-destination acceptor) sb-sys:*stderr*)
-  (let ((limits (take-gateway-pooled-port (hunchentoot:acceptor-port acceptor))))
-    (when limits
-      (let ((tm (make-instance 'gateway-pooled-taskmaster
-                               :max-thread-count (car limits)
-                               :max-accept-count (cdr limits))))
-        (setf (hunchentoot:taskmaster-acceptor tm) acceptor
-              (slot-value acceptor 'hunchentoot::taskmaster) tm
-              *gateway-taskmaster* tm)))))
+  (setf (hunchentoot:acceptor-message-log-destination acceptor) sb-sys:*stderr*))
+
+(defmethod make-instance :around
+    ((class (eql (find-class 'clack.handler.hunchentoot::clack-acceptor)))
+     &rest initargs &key port taskmaster &allow-other-keys)
+  "Supply GATEWAY-POOLED-TASKMASTER directly for the gateway's own acceptors so
+Hunchentoot's default-initarg never allocates a discarded stock taskmaster."
+  (let ((limits (and (null taskmaster) (integerp port) (take-gateway-pooled-port port))))
+    (if limits
+        (let* ((tm (make-gateway-pooled-taskmaster :max-thread-count (car limits)
+                                                   :max-accept-count (cdr limits)))
+               (acceptor (apply #'call-next-method class :taskmaster tm initargs)))
+          (setf (hunchentoot:taskmaster-acceptor tm) acceptor
+                *gateway-taskmaster* tm)
+          acceptor)
+        (call-next-method))))
 
 (defun drain-request-body (request)
   "Read what is left of REQUEST's body, so the next request on its connection
@@ -5452,28 +5459,73 @@ invariant MAX-ACCEPT-COUNT > MAX-THREAD-COUNT >= 1."
   (bt2:with-lock-held (*gateway-pooled-ports-lock*)
     (remhash port *gateway-pooled-ports*)))
 
+(defstruct (gateway-pool-state (:conc-name pool-state-))
+  (lock (bt2:make-lock :name "gateway-pooled-taskmaster"))
+  (cv (bt2:make-condition-variable :name "gateway-pooled-taskmaster"))
+  (head nil)
+  (tail nil)
+  (queued 0 :type fixnum)
+  (active 0 :type fixnum)
+  (idle 0 :type fixnum)
+  (worker-count 0 :type fixnum)
+  (workers nil)
+  (active-sockets nil)
+  (idle-timeout *gateway-worker-idle-timeout*)
+  (shutdown-p nil :type boolean)
+  (dispatched 0 :type fixnum)
+  (rejected 0 :type fixnum))
+
 (defclass gateway-pooled-taskmaster (hunchentoot:one-thread-per-connection-taskmaster)
-  ((lock :initform (bt2:make-lock :name "gateway-pooled-taskmaster")
-         :reader gateway-pooled-taskmaster-lock)
-   (cv :initform (bt2:make-condition-variable :name "gateway-pooled-taskmaster")
-       :reader gateway-pooled-taskmaster-cv)
-   (head :initform nil :accessor gateway-pooled-taskmaster-head)
-   (tail :initform nil :accessor gateway-pooled-taskmaster-tail)
-   (queued :initform 0 :type fixnum :accessor gateway-pooled-taskmaster-queued)
-   (active :initform 0 :type fixnum :accessor gateway-pooled-taskmaster-active)
-   (idle :initform 0 :type fixnum :accessor gateway-pooled-taskmaster-idle)
-   (worker-count :initform 0 :type fixnum :accessor gateway-pooled-taskmaster-worker-count)
-   (workers :initform nil :accessor gateway-pooled-taskmaster-workers)
-   (active-sockets :initform (make-hash-table :test #'eq)
-                   :reader gateway-pooled-taskmaster-active-sockets)
-   (idle-timeout :initarg :idle-timeout :initform *gateway-worker-idle-timeout*
-                 :accessor gateway-pooled-taskmaster-idle-timeout)
-   (shutdown-p :initform nil :type boolean :accessor gateway-pooled-taskmaster-shutdown-p)
-   (dispatched :initform 0 :type fixnum :accessor gateway-pooled-taskmaster-dispatched)
-   (rejected :initform 0 :type fixnum :accessor gateway-pooled-taskmaster-rejected))
+  ((pool-state :initarg :pool-state
+               :initform (make-gateway-pool-state)))
   (:documentation "Gateway-only lazy-grow worker-pool taskmaster. Starts with
 zero threads, grows on demand up to MAX-THREAD-COUNT, reuses idle workers until
 IDLE-TIMEOUT, returns HTTP 503 on overflow, and joins all workers on shutdown."))
+
+(defun make-gateway-pooled-taskmaster (&key (max-thread-count *gateway-max-thread-count*)
+                                            (max-accept-count (+ max-thread-count *gateway-max-accept-headroom*))
+                                            (idle-timeout *gateway-worker-idle-timeout*)
+                                            acceptor)
+  "Construct a GATEWAY-POOLED-TASKMASTER directly without triggering per-call-site
+CLOS make-instance ctor compilation or allocating unused parent wait locks."
+  (let ((tm (allocate-instance (find-class 'gateway-pooled-taskmaster))))
+    (setf (slot-value tm 'hunchentoot:acceptor) acceptor
+          (slot-value tm 'hunchentoot::acceptor-process) nil
+          (slot-value tm 'hunchentoot::max-thread-count) max-thread-count
+          (slot-value tm 'hunchentoot::max-accept-count) max-accept-count
+          (slot-value tm 'hunchentoot::thread-count) 0
+          (slot-value tm 'hunchentoot::accept-count) 0
+          (slot-value tm 'hunchentoot::worker-thread-name-format) "gateway-worker-~A"
+          (slot-value tm 'pool-state) (make-gateway-pool-state :idle-timeout idle-timeout))
+    tm))
+
+(defmethod initialize-instance :after ((taskmaster gateway-pooled-taskmaster) &key (idle-timeout nil idle-timeout-p))
+  (when idle-timeout-p
+    (setf (pool-state-idle-timeout (slot-value taskmaster 'pool-state)) idle-timeout)))
+
+(defun gateway-pooled-taskmaster-state (taskmaster)
+  (slot-value taskmaster 'pool-state))
+
+(defun gateway-pooled-taskmaster-queued (taskmaster)
+  (pool-state-queued (gateway-pooled-taskmaster-state taskmaster)))
+
+(defun gateway-pooled-taskmaster-active (taskmaster)
+  (pool-state-active (gateway-pooled-taskmaster-state taskmaster)))
+
+(defun gateway-pooled-taskmaster-idle (taskmaster)
+  (pool-state-idle (gateway-pooled-taskmaster-state taskmaster)))
+
+(defun gateway-pooled-taskmaster-worker-count (taskmaster)
+  (pool-state-worker-count (gateway-pooled-taskmaster-state taskmaster)))
+
+(defun gateway-pooled-taskmaster-workers (taskmaster)
+  (pool-state-workers (gateway-pooled-taskmaster-state taskmaster)))
+
+(defun gateway-pooled-taskmaster-dispatched (taskmaster)
+  (pool-state-dispatched (gateway-pooled-taskmaster-state taskmaster)))
+
+(defun gateway-pooled-taskmaster-rejected (taskmaster)
+  (pool-state-rejected (gateway-pooled-taskmaster-state taskmaster)))
 
 (defun send-gateway-503-and-close (socket)
   "Write an HTTP/1.1 503 Service Unavailable response to SOCKET and close it."
@@ -5491,95 +5543,110 @@ IDLE-TIMEOUT, returns HTTP 503 on overflow, and joins all workers on shutdown.")
     (ignore-errors (usocket:socket-close socket))))
 
 (defun shutdown-gateway-socket (socket)
-  "Unblock a worker reading SOCKET during shutdown without closing its fd out
-from under it (the worker's own unwind closes the socket)."
+  "Unblock a worker reading SOCKET during shutdown. On POSIX, SHUT_RDWR wakes
+blocking reads without closing the fd out from under the worker; on Windows,
+Winsock shutdown alone does not wake a blocking recv on another thread, so
+close the socket handle as well."
   (ignore-errors
-   (sb-bsd-sockets:socket-shutdown (usocket:socket socket) :direction :io)))
+   (sb-bsd-sockets:socket-shutdown (usocket:socket socket) :direction :io))
+  #+win32
+  (progn
+    (ignore-errors (usocket:socket-close socket))
+    (ignore-errors (sb-bsd-sockets:socket-close (usocket:socket socket)))))
 
-(defun run-gateway-pooled-worker (taskmaster)
+(defun pool-state-record-socket (state thread socket)
+  (let ((table (or (pool-state-active-sockets state)
+                   (setf (pool-state-active-sockets state)
+                         (make-hash-table :test #'eq)))))
+    (setf (gethash thread table) socket)))
+
+(defun pool-state-clear-socket (state thread)
+  (let ((table (pool-state-active-sockets state)))
+    (when table (remhash thread table))))
+
+(defun run-gateway-pooled-worker (taskmaster state)
+  (declare (type gateway-pool-state state))
   (let ((self sb-thread:*current-thread*)
-        (lock (gateway-pooled-taskmaster-lock taskmaster))
-        (cv (gateway-pooled-taskmaster-cv taskmaster))
-        (active-sockets (gateway-pooled-taskmaster-active-sockets taskmaster)))
+        (lock (pool-state-lock state))
+        (cv (pool-state-cv state)))
     (bt2:with-lock-held (lock)
-      (push self (gateway-pooled-taskmaster-workers taskmaster)))
+      (push self (pool-state-workers state)))
     (unwind-protect
          (loop
            (let ((socket nil))
              (bt2:with-lock-held (lock)
                (let ((deadline (+ (get-internal-real-time)
-                                  (round (* (max 0.01 (gateway-pooled-taskmaster-idle-timeout taskmaster))
+                                  (round (* (max 0.01 (pool-state-idle-timeout state))
                                             internal-time-units-per-second)))))
                  (loop
-                   (when (gateway-pooled-taskmaster-shutdown-p taskmaster)
+                   (when (pool-state-shutdown-p state)
                      (return-from run-gateway-pooled-worker nil))
-                   (when (gateway-pooled-taskmaster-head taskmaster)
-                     (let ((cell (gateway-pooled-taskmaster-head taskmaster)))
+                   (when (pool-state-head state)
+                     (let ((cell (pool-state-head state)))
                        (setf socket (car cell)
-                             (gateway-pooled-taskmaster-head taskmaster) (cdr cell))
-                       (unless (gateway-pooled-taskmaster-head taskmaster)
-                         (setf (gateway-pooled-taskmaster-tail taskmaster) nil))
-                       (setf (gethash self active-sockets) socket)
-                       (decf (gateway-pooled-taskmaster-queued taskmaster))
-                       (incf (gateway-pooled-taskmaster-active taskmaster))
-                       (incf (gateway-pooled-taskmaster-dispatched taskmaster)))
+                             (pool-state-head state) (cdr cell))
+                       (unless (pool-state-head state)
+                         (setf (pool-state-tail state) nil))
+                       (pool-state-record-socket state self socket)
+                       (decf (pool-state-queued state))
+                       (incf (pool-state-active state))
+                       (incf (pool-state-dispatched state)))
                      (return))
                    (let ((remaining (/ (- deadline (get-internal-real-time))
                                        (float internal-time-units-per-second 1d0))))
                      (when (<= remaining 0d0)
                        (return-from run-gateway-pooled-worker nil))
-                     (incf (gateway-pooled-taskmaster-idle taskmaster))
+                     (incf (pool-state-idle state))
                      (unwind-protect
                           (bt2:condition-wait cv lock :timeout remaining)
-                       (decf (gateway-pooled-taskmaster-idle taskmaster)))))))
+                       (decf (pool-state-idle state)))))))
              (unwind-protect
                   (handler-case
                       (hunchentoot:process-connection (hunchentoot:taskmaster-acceptor taskmaster) socket)
                     (error ()
                       (ignore-errors (usocket:socket-close socket))))
                (bt2:with-lock-held (lock)
-                 (remhash self active-sockets)
-                 (decf (gateway-pooled-taskmaster-active taskmaster))))))
+                 (pool-state-clear-socket state self)
+                 (decf (pool-state-active state))))))
       (bt2:with-lock-held (lock)
-        (remhash self active-sockets)
+        (pool-state-clear-socket state self)
         ;; During shutdown, keep SELF in WORKERS so SHUTDOWN joins every worker
         ;; thread cleanly before returning; on idle scale-down, unlink SELF now.
-        (unless (gateway-pooled-taskmaster-shutdown-p taskmaster)
-          (setf (gateway-pooled-taskmaster-workers taskmaster)
-                (delete self (gateway-pooled-taskmaster-workers taskmaster) :test #'eq)))
-        (decf (gateway-pooled-taskmaster-worker-count taskmaster))
-        (when (zerop (gateway-pooled-taskmaster-worker-count taskmaster))
+        (unless (pool-state-shutdown-p state)
+          (setf (pool-state-workers state)
+                (delete self (pool-state-workers state) :test #'eq)))
+        (decf (pool-state-worker-count state))
+        (when (zerop (pool-state-worker-count state))
           (bt2:condition-broadcast cv))))))
 
 (defmethod hunchentoot:handle-incoming-connection ((taskmaster gateway-pooled-taskmaster) socket)
-  (let* ((max-threads (or (hunchentoot:taskmaster-max-thread-count taskmaster) 100))
+  (let* ((state (gateway-pooled-taskmaster-state taskmaster))
+         (max-threads (or (hunchentoot:taskmaster-max-thread-count taskmaster) 100))
          (max-accept (or (hunchentoot:taskmaster-max-accept-count taskmaster) (+ max-threads 20)))
-         (lock (gateway-pooled-taskmaster-lock taskmaster))
-         (cv (gateway-pooled-taskmaster-cv taskmaster))
+         (lock (pool-state-lock state))
+         (cv (pool-state-cv state))
          (rejected nil)
          (spawn-index nil))
+    (declare (type gateway-pool-state state))
     (bt2:with-lock-held (lock)
       (cond
-        ((or (gateway-pooled-taskmaster-shutdown-p taskmaster)
-             (>= (+ (gateway-pooled-taskmaster-active taskmaster)
-                    (gateway-pooled-taskmaster-queued taskmaster))
-                 max-accept))
-         (incf (gateway-pooled-taskmaster-rejected taskmaster))
+        ((or (pool-state-shutdown-p state)
+             (>= (+ (pool-state-active state) (pool-state-queued state)) max-accept))
+         (incf (pool-state-rejected state))
          (setf rejected t))
         (t
          (let ((cell (list socket)))
-           (if (gateway-pooled-taskmaster-tail taskmaster)
-               (setf (cdr (gateway-pooled-taskmaster-tail taskmaster)) cell
-                     (gateway-pooled-taskmaster-tail taskmaster) cell)
-               (setf (gateway-pooled-taskmaster-head taskmaster) cell
-                     (gateway-pooled-taskmaster-tail taskmaster) cell)))
-         (incf (gateway-pooled-taskmaster-queued taskmaster))
-         (when (and (< (- (gateway-pooled-taskmaster-worker-count taskmaster)
-                          (gateway-pooled-taskmaster-active taskmaster))
-                       (gateway-pooled-taskmaster-queued taskmaster))
-                    (< (gateway-pooled-taskmaster-worker-count taskmaster) max-threads))
-           (incf (gateway-pooled-taskmaster-worker-count taskmaster))
-           (setf spawn-index (gateway-pooled-taskmaster-worker-count taskmaster)))
+           (if (pool-state-tail state)
+               (setf (cdr (pool-state-tail state)) cell
+                     (pool-state-tail state) cell)
+               (setf (pool-state-head state) cell
+                     (pool-state-tail state) cell)))
+         (incf (pool-state-queued state))
+         (when (and (< (- (pool-state-worker-count state) (pool-state-active state))
+                       (pool-state-queued state))
+                    (< (pool-state-worker-count state) max-threads))
+           (incf (pool-state-worker-count state))
+           (setf spawn-index (pool-state-worker-count state)))
          (bt2:condition-notify cv))))
     (cond
       (rejected
@@ -5588,36 +5655,40 @@ from under it (the worker's own unwind closes the socket)."
       (spawn-index
        (handler-case
            (sb-thread:make-thread
-            (lambda () (run-gateway-pooled-worker taskmaster))
+            (lambda () (run-gateway-pooled-worker taskmaster state))
             :name (format nil "gateway-worker-~d" spawn-index))
          (error ()
            (let ((stranded nil))
              (bt2:with-lock-held (lock)
-               (decf (gateway-pooled-taskmaster-worker-count taskmaster))
-               (when (zerop (gateway-pooled-taskmaster-worker-count taskmaster))
-                 (setf stranded (shiftf (gateway-pooled-taskmaster-head taskmaster) nil)
-                       (gateway-pooled-taskmaster-tail taskmaster) nil
-                       (gateway-pooled-taskmaster-queued taskmaster) 0)
+               (decf (pool-state-worker-count state))
+               (when (zerop (pool-state-worker-count state))
+                 (setf stranded (shiftf (pool-state-head state) nil)
+                       (pool-state-tail state) nil
+                       (pool-state-queued state) 0)
                  (bt2:condition-broadcast cv)))
              (dolist (sock stranded)
                (send-gateway-503-and-close sock)))))))))
 
 (defmethod hunchentoot:shutdown ((taskmaster gateway-pooled-taskmaster))
   (call-next-method)
-  (let ((lock (gateway-pooled-taskmaster-lock taskmaster))
-        (cv (gateway-pooled-taskmaster-cv taskmaster))
-        (self sb-thread:*current-thread*)
-        (queued-sockets nil)
-        (live-sockets nil)
-        (threads nil))
+  (let* ((state (gateway-pooled-taskmaster-state taskmaster))
+         (lock (pool-state-lock state))
+         (cv (pool-state-cv state))
+         (self sb-thread:*current-thread*)
+         (queued-sockets nil)
+         (live-sockets nil)
+         (threads nil))
+    (declare (type gateway-pool-state state))
     (bt2:with-lock-held (lock)
-      (setf (gateway-pooled-taskmaster-shutdown-p taskmaster) t
-            queued-sockets (shiftf (gateway-pooled-taskmaster-head taskmaster) nil)
-            (gateway-pooled-taskmaster-tail taskmaster) nil
-            (gateway-pooled-taskmaster-queued taskmaster) 0)
-      (maphash (lambda (thread sock)
-                 (unless (eq thread self) (push sock live-sockets)))
-               (gateway-pooled-taskmaster-active-sockets taskmaster))
+      (setf (pool-state-shutdown-p state) t
+            queued-sockets (shiftf (pool-state-head state) nil)
+            (pool-state-tail state) nil
+            (pool-state-queued state) 0)
+      (let ((table (pool-state-active-sockets state)))
+        (when table
+          (maphash (lambda (thread sock)
+                     (unless (eq thread self) (push sock live-sockets)))
+                   table)))
       (bt2:condition-broadcast cv))
     (dolist (sock queued-sockets)
       (ignore-errors (usocket:socket-close sock)))
@@ -5626,14 +5697,18 @@ from under it (the worker's own unwind closes the socket)."
     ;; Wait for every worker (including any thread just spawned before reaching
     ;; PUSH WORKERS) to unwind, then join each worker thread cleanly.
     (let ((deadline (+ (get-internal-real-time)
-                       (* 10 internal-time-units-per-second))))
+                       (round (* #+win32 0.5 #-win32 10 internal-time-units-per-second)))))
       (bt2:with-lock-held (lock)
-        (loop while (plusp (gateway-pooled-taskmaster-worker-count taskmaster))
+        (loop while (plusp (pool-state-worker-count state))
               for remaining = (/ (- deadline (get-internal-real-time))
                                  (float internal-time-units-per-second 1d0))
               while (> remaining 0d0)
-              do (bt2:condition-wait cv lock :timeout (min 0.25d0 remaining)))
-        (setf threads (shiftf (gateway-pooled-taskmaster-workers taskmaster) nil))))
+              do (bt2:condition-wait cv lock :timeout (min 0.1d0 remaining)))
+        (setf threads (shiftf (pool-state-workers state) nil))))
+    #+win32
+    (dolist (thread threads)
+      (when (and (not (eq thread self)) (sb-thread:thread-alive-p thread))
+        (ignore-errors (nlk:terminate-thread-safely thread))))
     (dolist (thread threads)
       (when (and (not (eq thread self)) (sb-thread:thread-alive-p thread))
         (ignore-errors (sb-thread:join-thread thread :default nil :timeout 2)))))
@@ -5723,9 +5798,7 @@ SERVE-GATEWAY."
         (unwind-protect
              (progn
                (setf *gateway-handler*
-                     (clackup-listening (make-sync-app) bound
-                                        :max-thread-count max-threads
-                                        :max-accept-count max-accept))
+                     (clackup-listening (make-sync-app) bound))
                (nlk:note-boot-phase "gateway-clacked" bound)
                (unless (await-gateway-acceptance bound)
                  ;; clackup binds on its own handler thread, so a bind failure never
