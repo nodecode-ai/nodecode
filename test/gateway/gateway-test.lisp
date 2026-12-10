@@ -7237,3 +7237,21 @@ scratch runtime directory."
         (is (eq :observed (catch 'observed
                             (nle:serve-organism-candidate :wait t :store-path path))))
         (is (= attempts 2))))))
+
+;;; --- lazy-grow gateway-only pooled taskmaster (PR #652) ----------------------
+
+(deftest gateway-pooled-taskmaster-starts-lazy-with-zero-workers (with-temp-gateway (port))
+  ;; Given a freshly started gateway with its 512/576 pooled taskmaster
+  ;; When a single /healthz request is served
+  ;; Then the live gateway uses GATEWAY-POOLED-TASKMASTER with 512/576 limits and lazy on-demand workers, not 512 up front
+  (let ((live-taskmaster nle::*gateway-taskmaster*))
+    (is (typep live-taskmaster 'nle::gateway-pooled-taskmaster) "live gateway acceptor installed gateway-pooled-taskmaster")
+    (is (= 512 (hunchentoot:taskmaster-max-thread-count live-taskmaster)) "live gateway max-thread-count ceiling is 512")
+    (is (= 576 (hunchentoot:taskmaster-max-accept-count live-taskmaster)) "live gateway max-accept-count ceiling is 576")
+    (multiple-value-bind (body status)
+        (dex:get (format nil "http://127.0.0.1:~d/healthz" port) :keep-alive nil)
+      (declare (ignore body))
+      (is (= 200 status) "gateway answers /healthz"))
+    (is (<= 1 (nle::gateway-pooled-taskmaster-worker-count live-taskmaster) 8) "live gateway grew lazily instead of prestarting 512 workers")
+    (is (plusp (nle::gateway-pooled-taskmaster-dispatched live-taskmaster)) "live gateway pooled taskmaster dispatched requests")))
+
