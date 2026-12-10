@@ -80,7 +80,8 @@
   ;; bodies now instead of at the next stream chunk or the body's
   ;; return (the gateway wakeSession-on-cancel posture applied to the
   ;; provider wait).
-  (waiting-threads '()))
+  (waiting-threads '())
+  (wakers '()))
 
 (access (signal cancellation-signal))
 
@@ -153,6 +154,42 @@ elsewhere.")
   (when (and *cancellable-wait-turn* (turn-cancellation-requested-p *cancellable-wait-turn*))
     (throw *cancellable-wait-turn* t)))
 
+(defstruct (waker-entry (:constructor make-waker-entry (function)))
+  (function nil :read-only t)
+  (lock (bt2:make-lock :name "cancel-waker") :read-only t)
+  (live t))
+
+(defun run-waker-entry (entry)
+  "Call ENTRY's waker under its lock if its wait still holds it."
+  (bt2:with-lock-held ((waker-entry-lock entry))
+    (when (waker-entry-live entry)
+      (ignore-errors (funcall (waker-entry-function entry))))))
+
+(defun call-with-cancellation-waker (turn waker thunk)
+  "Register WAKER on TURN while THUNK runs. A cancel already pending calls
+WAKER before THUNK. REQUEST-CANCEL-TURN calls each registered waker once,
+outside the signal lock, after the flag is set, and never after THUNK's
+extent has ended."
+  (if (or (null turn) (not (functionp waker)))
+      (funcall thunk)
+      (let ((signal (turn-signal turn))
+            (entry (make-waker-entry waker))
+            (run nil))
+        (sb-ext:with-locked-hash-table (*turn-cancellation-signals*)
+          (if (cancellation-signal-requested-p signal)
+              (setf run t)
+              (push entry signal.wakers)))
+        (when run (run-waker-entry entry))
+        (unwind-protect (funcall thunk)
+          (sb-ext:with-locked-hash-table (*turn-cancellation-signals*)
+            (setf signal.wakers (remove entry signal.wakers :count 1)))
+          (bt2:with-lock-held ((waker-entry-lock entry))
+            (setf (waker-entry-live entry) nil))))))
+
+(defmacro with-cancellation-waker ((turn-form waker-form) &body body)
+  "Register WAKER-FORM on TURN-FORM for the dynamic extent of BODY."
+  `(call-with-cancellation-waker ,turn-form ,waker-form (lambda () ,@body)))
+
 (defun call-with-cancellable-wait (turn thunk &aux (signal (and turn (turn-signal turn))))
   "Run THUNK as TURN's interruptible waiter, or plain when TURN is nil."
   ;; A cancel that arrived before the region opened signals on entry, before
@@ -167,7 +204,13 @@ elsewhere.")
             (sb-ext:with-locked-hash-table (*turn-cancellation-signals*)
               (ensure-turn-not-cancelled turn)
               (pushnew (bt2:current-thread) signal.waiting-threads))
-            (return-from done (let ((*cancellable-wait-turn* turn)) (funcall thunk)))))
+            (install-cancel-socket-hooks)
+            (let* ((*cancellable-wait-turn* turn)
+                   (region (make-cancel-fd-region :parent *cancel-wake-fds*))
+                   (*cancel-wake-fds* region))
+              (return-from done
+                (call-with-cancellation-waker
+                 turn (lambda () (shutdown-owned-fds region)) thunk)))))
         ;; Reached only via the interruption's throw: the cancel is pending.
         (ensure-turn-not-cancelled turn))))
 
@@ -251,16 +294,19 @@ for the operator's own stop from a surface (TURN-CANCEL-CAUSE)."
   (when-let (turn (find-active-turn session-id turn-id))
     (let* ((signal (turn-signal turn))
            (operator (eq reason :operator))
+           (wakers nil)
            (waiting
              (sb-ext:with-locked-hash-table (*turn-cancellation-signals*)
                (setf signal.requested-p t
                      signal.reason (if operator "stopped by the operator" (princ-to-string reason))
                      signal.operator-p (or signal.operator-p operator)
-                     signal.retract-p (or signal.retract-p (and retract t)))
+                     signal.retract-p (or signal.retract-p (and retract t))
+                     wakers (shiftf signal.wakers nil))
                (copy-list signal.waiting-threads))))
-      ;; Interrupt outside the lock: the interruption's own unwind re-takes it
-      ;; in WITH-CANCELLABLE-WAIT's cleanup. A stale delivery is harmless — the
-      ;; interruption function is a guarded no-op once the region is gone.
+      ;; Run cooperative wakers outside the signal lock first, then interrupt
+      ;; waiting threads so both cooperative and fallback paths stay intact.
+      (dolist (entry wakers)
+        (run-waker-entry entry))
       (dolist (thread waiting)
         (ignore-errors (interrupt-thread-safely thread #'cancel-wait-interruption))))
     turn))
