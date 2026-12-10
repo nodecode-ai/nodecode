@@ -667,14 +667,18 @@ session the shell ended on, or NIL when it never attached."
               ;; UNANSWERED: this lap's handshake had no answer at all.
               with (outage-started failure-reported last-resurrect shutdown-reported
                     ensure ensure-reported unresolved-since unresolved-reported
-                    starting-reported unanswered unanswered-reported may-own-checked) = nil
+                    starting-reported unanswered unanswered-reported may-own-checked
+                    ;; ATTACHED: this shell stood on a gateway once. TURN-TAKEN:
+                    ;; it waited its turn for this outage's returning gateway.
+                    attached turn-taken) = nil
               with may-own-cached = t
               ;; An attach ends the outage: the next one walks the ladder from its start.
               with reset-outage = (lambda ()
                                     (setf delay *sync-backoff-base-seconds* failures 0
                                           outage-started nil failure-reported nil
                                           resurrect-attempts 0 last-resurrect nil
-                                          shutdown-reported nil unanswered-reported nil))
+                                          shutdown-reported nil unanswered-reported nil
+                                          attached t turn-taken nil))
               ;; A spawn the ladder may make now: counted and stamped, => true.
               with resurrect = (lambda (failures elapsed)
                                  (when (resurrection-due-p
@@ -683,6 +687,23 @@ session the shell ended on, or NIL when it never attached."
                                         (and last-resurrect (/ (since-ms last-resurrect) 1000)))
                                    (incf resurrect-attempts)
                                    (setf last-resurrect (get-internal-real-time))))
+              ;; This shell's turn among the shells that return to one
+              ;; gateway together (REATTACH-STAGGER-SECONDS), waited once an
+              ;; outage and only by a shell that stood on a gateway before:
+              ;; => true when it waited.
+              with take-turn = (lambda ()
+                                 (when (and attached (not turn-taken))
+                                   (setf turn-taken t)
+                                   (let* ((siblings (sibling-shell-count))
+                                          (turn (reattach-stagger-seconds siblings)))
+                                     (when (plusp turn)
+                                       (when (>= turn 1)
+                                         (report-transport-error
+                                          program :reconnecting
+                                          "attaching in ~ds, in turn with ~d other shell~:p"
+                                          (round turn) siblings))
+                                       (await-reattach-turn turn :stop-p (lambda () stop))
+                                       t))))
               until stop
               do (block lap
                    ;; The organism this shell fronts died at boot before the
@@ -760,6 +781,12 @@ session the shell ended on, or NIL when it never attached."
                          ;; own, which signals nothing here: a short lap
                          ;; dials within moments of the port landing.
                          (sleep 0.005)
+                         (return-from lap))
+                       ;; A gateway back from a stop is seen by every shell
+                       ;; that lost it in the same beat: this one waits its
+                       ;; turn among them and reads the endpoint again after
+                       ;; it. A first attach waits for nothing.
+                       (when (funcall take-turn)
                          (return-from lap))
                        (nlk:note-boot-phase "endpoint-seen" published)
                        (setf may-own-checked nil
@@ -1095,6 +1122,13 @@ holding the store; spawned a replacement owner (attempt ~d/~d)"
 holding the store; could not spawn a replacement (~a) — restart ~
 nodecode manually"
                                         owner-pid reason)))))))))
+                     ;; A gateway that holds the store and still answered
+                     ;; no dial after the drop is one every sibling is
+                     ;; dialing too: the turn is taken here, where no
+                     ;; endpoint went away to be seen coming back. A lone
+                     ;; drop the next dial mends never reaches this.
+                     (when (and port (>= failures 2))
+                       (funcall take-turn))
                      (sleep (+ delay (reconnect-jitter-seconds delay)))
                      ;; Sync backoff_cap_ms 5000, factor 2.
                      (setf delay (min 5.0 (* 2 delay))))))))

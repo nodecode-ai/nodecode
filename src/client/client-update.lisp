@@ -1005,6 +1005,68 @@ per process so simultaneously restored shells spread out their reconnect dials."
                          (setf *reconnect-jitter-state* (make-random-state t)))))
           (random span state)))))
 
+;;; The jitter above spreads the dials that follow a failed one. A gateway
+;;; that comes back is met before any dial fails: every shell that lost it
+;;; watches the store's sidecar, and every one of them sees the new port in
+;;; the same few milliseconds. 57 shells did (2026-12-10), each with a session
+;;; ensure, a socket and a facts read: the gateway's connection workers
+;;; filled, its own health probe found none, and its watchdog ended it six
+;;; times running. So a shell that was attached waits a turn of its own before
+;;; it dials the gateway's return, drawn from a window as wide as the shells
+;;; on its home are many. A shell alone, and a shell's first attach, wait for
+;;; nothing.
+
+(defparameter *reattach-stagger-seconds-per-shell* 0.2
+  "Seconds each sibling shell adds to the window the shells of one home
+spread their re-attach over: sixty shells share twelve seconds.")
+
+(defparameter *reattach-stagger-cap-seconds* 15.0
+  "The widest window a returning gateway's shells spread over, however many.")
+
+(defun sibling-shell-count (&optional (path *shell-presence-path*))
+  "How many other live shells on this home keep a presence record beside
+PATH, this shell's own: the shells that lost the same gateway and return to
+it together. Zero where this process keeps no record."
+  ;; A record names its shell's home, and a shell on another home or profile
+  ;; attaches to another gateway. A dead shell's leftover and a record caught
+  ;; half-written count for nothing. Never an error: the shell re-attaches
+  ;; whatever its runtime directory holds.
+  (let ((home (uiop:native-namestring (nlk:home))))
+    (if path
+        (count-if (lambda (file)
+                    (let* ((record (ignore-errors (nlk:decode-json (uiop:read-file-string file))))
+                           (pid (and (hash-table-p record) (gethash "pid" record))))
+                      (and (integerp pid)
+                           (/= pid (sb-posix:getpid))
+                           (equal home (gethash "home" record))
+                           (pid-live-p pid))))
+                  (ignore-errors
+                   (uiop:directory-files (uiop:pathname-directory-pathname path) "*.json")))
+        0)))
+
+(defun reattach-window-seconds (siblings)
+  "The seconds SIBLINGS other shells and this one spread their re-attach over."
+  (min *reattach-stagger-cap-seconds*
+       (* *reattach-stagger-seconds-per-shell* (max 0 siblings))))
+
+(defun reattach-stagger-seconds (siblings &optional state)
+  "This shell's turn: seconds in [0, the window SIBLINGS make), drawn per
+process (STATE, else the reconnect jitter's own state)."
+  (let ((window (reattach-window-seconds siblings)))
+    (if (plusp window)
+        (random window (or state
+                           *reconnect-jitter-state*
+                           (setf *reconnect-jitter-state* (make-random-state t))))
+        0.0)))
+
+(defun await-reattach-turn (seconds &key (stop-p (constantly nil)) (pause 0.05))
+  "Wait SECONDS, or until STOP-P answers true: a shell that is closed does
+not sit out its turn."
+  (loop with until = (+ (get-internal-real-time)
+                        (round (* seconds internal-time-units-per-second)))
+        until (or (funcall stop-p) (>= (get-internal-real-time) until))
+        do (sleep pause)))
+
 (defun gateway-returning-p (state)
   "Whether STATE's gateway serves, or is on its way back from an exit with
 no fault in it: running, starting, stopping, or waiting out the restart its
