@@ -129,7 +129,9 @@ Nodecode captures the session's folder at turn and tool boundaries. Undo restore
 
 | Fact | Value |
 | --- | --- |
-| Repository | A bare git repository at `<cwd>/.nodecode/workspace_snapshots`. |
+| Repository | A bare git repository in the home, `snapshots/<id>/`, one per folder. |
+| Never captured | `/`, your home folder, system folders, and a Nodecode home or the folder of profile homes. A session there runs without undo. |
+| Leftovers | Before each repack, a pack file a killed git left more than a minute ago is deleted. |
 | Tool | The `git` command. Without git there is no capture. The turn still runs. |
 | Scope | Files under the session's folder. Writes elsewhere are not captured. |
 | Restore | Per file. A file changed by something else is left alone. The web page reports the conflict; the shell does not. |

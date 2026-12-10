@@ -369,3 +369,55 @@ names that definition in one line, and the operator's function stands."
      (is (eq :mine (funcall (stray-user-symbol "NEW"))) "the operator's function stands")
      (is (not (eq :external (nth-value 1 (find-symbol "NEW" "UPG-STRAY-PKG")))) "upg-stray-pkg does not export new")
      (is (eq :old (funcall (stray-user-symbol "UPG-STRAY-F"))) "the caller is the old tree's"))))
+
+(deftest upgrade-cell-ignores-test-system-and-converges-hot-definitions ()
+  ;; A cell folder's .asd sits directly inside the cell folder and often
+  ;; declares a <cell>/test system beside it (like nodecode-claude-code/test).
+  ;; CLASSIFY-CELL-UPGRADE reads only primary systems (ignoring test/ files and
+  ;; test-only deps) and CONVERGE-CELL evaluates hot changes atomically without
+  ;; touching *SOURCE-ROOT* or *EFFECTIVE-VERSION*.
+  (let* ((pkg-name (format nil "UPG-CELL-~36r" (random (expt 36 6))))
+         (cell-name (string-downcase pkg-name))
+         (asd (format nil "(defsystem ~s :depends-on (\"uiop\") :serial t :components ((:file \"pkg\") (:file \"wire\")))
+(defsystem ~s :depends-on (~s \"no-such-test-only-dep\") :pathname \"test/\" :components ((:file \"cell-test\")))~%"
+                      cell-name (format nil "~a/test" cell-name) cell-name)))
+    (with-temp-trees ((old "upg-cell-old") (new "upg-cell-new"))
+      (let ((pkg-file (format nil "(defpackage #:~a (:use #:cl) (:export #:answer))~%" cell-name))
+            (wire-old (format nil "(in-package #:~a)~%(defstruct existing-box slot)~%(defun answer () :old)~%" cell-name))
+            (wire-hot (format nil "(in-package #:~a)~%(defstruct existing-box slot)~%(defstruct fresh-box val)~%(defun answer () :hot)~%" cell-name))
+            (wire-held (format nil "(in-package #:~a)~%(defstruct existing-box slot extra)~%(defun answer () :held)~%" cell-name)))
+        (write-temp-file (merge-pathnames (format nil "~a.asd" cell-name) old) asd)
+        (write-temp-file (merge-pathnames "pkg.lisp" old) pkg-file)
+        (write-temp-file (merge-pathnames "wire.lisp" old) wire-old)
+        (write-temp-file (merge-pathnames "test/cell-test.lisp" old) "(format nil \"old top-level\")~%")
+        (write-temp-file (merge-pathnames (format nil "~a.asd" cell-name) new) asd)
+        (write-temp-file (merge-pathnames "pkg.lisp" new) pkg-file)
+        (write-temp-file (merge-pathnames "wire.lisp" new) wire-hot)
+        (write-temp-file (merge-pathnames "test/cell-test.lisp" new) "(format nil \"changed top-level\")~%")
+        (unwind-protect
+             (progn
+               (load (merge-pathnames "pkg.lisp" old))
+               (load (merge-pathnames "wire.lisp" old))
+               (is (eq :old (funcall (find-symbol "ANSWER" pkg-name))) "old code runs before converge")
+               (let* ((saved-root nlk:*source-root*)
+                      (saved-ver nlk::*effective-version*)
+                      (plan (nlk::classify-cell-upgrade old new)))
+                 (is (eq :hot (getf plan :verdict))
+                     (format nil "test/ top-level and new defstruct stay hot: ~a" (nlk::upgrade-plan-line plan)))
+                 (multiple-value-bind (count files) (nlk::converge-cell plan new)
+                   (is (= 2 count) "new defstruct and changed defun converged")
+                   (is (= 1 files) "one file evaluated"))
+                 (is (eq :hot (funcall (find-symbol "ANSWER" pkg-name))) "converged defun is live")
+                 (is (equal saved-root nlk:*source-root*) "*SOURCE-ROOT* is untouched")
+                 (is (equal saved-ver nlk::*effective-version*) "*EFFECTIVE-VERSION* is untouched"))
+               ;; A changed existing defstruct holds for restart
+               (write-temp-file (merge-pathnames "wire.lisp" new) wire-held)
+               (let ((plan (nlk::classify-cell-upgrade old new)))
+                 (is (eq :restart (getf plan :verdict)) "changed existing defstruct requires restart")
+                 (is (signals-error nlk:upgrade-refusal (nlk::converge-cell plan new)) "converge-cell refuses :restart"))
+               ;; A changed vendor/bundle.lisp also holds for restart
+               (write-temp-file (merge-pathnames "wire.lisp" new) wire-hot)
+               (write-temp-file (merge-pathnames "vendor/bundle.lisp" new) ";; new bundle~%")
+               (let ((plan (nlk::classify-cell-upgrade old new)))
+                 (is (eq :restart (getf plan :verdict)) "changed vendor/bundle.lisp requires restart")))
+          (when (find-package pkg-name) (delete-package pkg-name)))))))

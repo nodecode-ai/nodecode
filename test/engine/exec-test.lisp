@@ -832,6 +832,21 @@ completed. BODY runs with SID bound."
     (is (search "x?y" output) output)
     (is (eql 3 status) "the status survives the bad byte")))
 
+(deftest sh-reads-a-lead-byte-past-unicode-as-?-never-a-type-error ()
+  ;; SBCL's fd-stream decoder took F5-FF for a four-byte lead: F5 91 A9 AE
+  ;; built a code past U+10FFFF, CODE-CHAR signalled a TYPE-ERROR before
+  ;; :REPLACEMENT was asked, and the command's whole output was lost; F8 88
+  ;; 80 80 80 read as U+8000. Every byte of either reads ? now, as
+  ;; OCTETS-TO-STRING reads them, and a character after them reads whole.
+  (multiple-value-bind (output status)
+      (nle:sh "printf 'a\\365\\221\\251\\256b\\370\\210\\200\\200\\200c\\377d\\342\\202\\254'; exit 3")
+    (is (eql 0 (search (format nil "a????b?????c?d~c" (code-char #x20ac)) output)) output)
+    (is (eql 3 status) "the status survives the bad bytes"))
+  ;; The report's case: a binary's worth of bytes reads whole, as text.
+  (multiple-value-bind (output status) (nle:sh "head -c 20000 /dev/urandom")
+    (is (eql 0 status) output)
+    (is (< 1000 (length output)))))
+
 (deftest sh-feeds-end-of-file-on-stdin ()
   ;; A program reading stdin finds it empty rather than a terminal nobody
   ;; holds; a heredoc in the command is the way to feed it.

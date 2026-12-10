@@ -105,6 +105,20 @@ them spells the message out."
     (is (null (search "no /v1/messages" text)) "the gateway serves the Messages wire")
     (is (null (search "no /v1/responses" text)) "and the Responses wire")))
 
+(deftest cyber-docs-claude-code-block-names-the-window-and-keeps-the-checks-its-own ()
+  ;; docs/cyber.mdx's Claude Code block, as written, opened Claude Code 2.1.323 with "Model
+  ;; nodecode-cyber-v1 isn't recognized" and held the first tool call on auto mode's
+  ;; classifier-billing notice: Cyber v1 cannot run Anthropic's server-side checks.
+  (let* ((text (uiop:read-file-string (asdf:system-relative-pathname "nodecode" "docs/cyber.mdx")))
+         (start (search "### Claude Code" text))
+         (section (and start (subseq text start (search (format nil "~%### ") text :start2 (1+ start))))))
+    (is section "docs/cyber.mdx has a Claude Code section")
+    (when section
+      (is-carrying section
+        ("export ANTHROPIC_MODEL=nodecode-cyber-v1" "the block names the model")
+        ("export CLAUDE_CODE_MAX_CONTEXT_TOKENS=1048576" "and its real window, so no unrecognized-model warning")
+        ("export CLAUDE_CODE_AUTO_MODE_SERVER=0" "and asks for no server-side checks, so no held tool call")))))
+
 (deftest help-indexes-verbs-and-topics-and-answers-a-miss-with-the-index ()
   (is-carrying (index (nle:help))
     (dolist (verb nle::*help-verbs*)
@@ -6970,15 +6984,41 @@ own provider with one model pinned to another lane.")
               (nle::*provider-models-memo* nil)
               (nle::*model-capability-memo* nil))
           (with-temp-file (nle::*provider-models-cache-path*
-                           :contents (format nil "{\"acme\": {\"fetched_at\": ~d, \"base_url\": \"https://api.acme.dev/v1\", \"error\": null, \"models\": [{\"id\": \"brand-new\", \"context_window\": 400000}, {\"id\": \"acme-large\", \"context_window\": 1}]}}"
+                           :contents (format nil "{\"acme\": {\"fetched_at\": ~d, \"base_url\": \"https://api.acme.dev/v1\", \"error\": null, \"models\": [{\"id\": \"brand-new\", \"context_window\": 400000}, {\"id\": \"acme-large\", \"context_window\": 131072}]}}"
                                              (get-universal-time)))
             (let ((new (nle::resolve-model-capability "brand-new" "acme")))
               (is (eql 400000 (nle::model-capability-context-tokens new)) "a model no catalog carries has the window its provider's listing names")
               (is (not (nle::model-capability-context-tokens-operator-p new)) "a prior, not the operator's contract"))
-            (is (eql 200000 (nle::model-capability-context-tokens (nle::resolve-model-capability "acme-large" "acme"))) "the catalog's window outranks the listing's")
+            (is (eql 131072 (nle::model-capability-context-tokens (nle::resolve-model-capability "acme-large" "acme"))) "the provider's listing outranks even its own catalog row")
             (is (null (nle::model-capability-context-tokens (nle::resolve-model-capability "brand-new" "elsewhere"))) "another provider's listing is not this one's")
             (nle::write-provider-models-cache (nlk:decode-json (format nil "{\"acme\": {\"fetched_at\": ~d, \"base_url\": \"https://api.acme.dev/v1\", \"error\": null, \"models\": [{\"id\": \"brand-new\", \"context_window\": 500000}]}}" (get-universal-time))))
-            (is (eql 500000 (nle::model-capability-context-tokens (nle::resolve-model-capability "brand-new" "acme"))) "a new listing moves the window at once")))))))
+            (is (eql 500000 (nle::model-capability-context-tokens (nle::resolve-model-capability "brand-new" "acme"))) "a new listing moves the window at once")
+            (is (eql 200000 (nle::model-capability-context-tokens (nle::resolve-model-capability "acme-large" "acme"))) "a model the listing drops is sized by the catalog again")))))))
+
+(deftest an-endpoints-listed-window-outranks-the-catalog ()
+  ;; #647: a vLLM serving gpt-oss-120b at max_model_len 131072 was sized by
+  ;; the first catalog namespace carrying that id (40000), since models.dev
+  ;; has no namespace for an operator's own endpoint, and every session
+  ;; evicted at 34k. The endpoint names the window it serves: a catalog row
+  ;; neither lowers nor raises it, and the operator's window outranks both.
+  (with-catalog-fixture (catalog)
+    (with-temp-auth (auth "{}")
+      (let ((nle::*auth-file-path* auth)
+            (nle::*provider-models-memo* nil)
+            (nle::*model-capability-memo* nil))
+        ;; a month old: a listing past its TTL still speaks for this base_url
+        (with-temp-file (nle::*provider-models-cache-path*
+                         :contents (format nil "{\"vllm\": {\"fetched_at\": ~d, \"base_url\": \"http://127.0.0.1:8000/v1\", \"error\": null, \"models\": [{\"id\": \"acme-large\", \"context_window\": 262144}, {\"id\": \"acme-mini\", \"context_window\": 16384}, {\"id\": \"acme-plain\"}]}}"
+                                           (- (get-universal-time) (* 30 86400))))
+          (flet ((window (model) (nle::model-capability-context-tokens (nle::resolve-model-capability model "vllm"))))
+            (with-temp-shared-config ("{\"providers\": {\"vllm\": {\"sdk\": \"openai-completions\", \"base_url\": \"http://127.0.0.1:8000/v1\", \"api_key\": \"k\"}}}")
+              (is (eql 262144 (window "acme-large")) "acme's 200000 row does not lower the endpoint's window")
+              (is (eql 16384 (window "acme-mini")) "nor its 32000 row raise it")
+              (is (not (nle::model-capability-context-tokens-operator-p (nle::resolve-model-capability "acme-large" "vllm"))) "a prior: the server's rejection still teaches a ceiling"))
+            (with-temp-shared-config ("{\"providers\": {\"vllm\": {\"sdk\": \"openai-completions\", \"base_url\": \"http://127.0.0.1:8000/v1\", \"api_key\": \"k\", \"models\": [{\"id\": \"acme-large\", \"context_window\": 100000}]}}}")
+              (is (eql 100000 (window "acme-large")) "the operator's window outranks the endpoint's"))
+            (with-temp-shared-config ("{\"providers\": {\"vllm\": {\"sdk\": \"openai-completions\", \"base_url\": \"http://127.0.0.1:9000/v1\", \"api_key\": \"k\"}}}")
+              (is (eql 200000 (window "acme-large")) "a listing fetched from another address speaks for none"))))))))
 
 (defparameter +blanked-catalog-json+
   "{\"blanked\": {\"name\": \"Blanked AI\", \"npm\": \"@ai-sdk/openai-compatible\",
@@ -7133,6 +7173,7 @@ cloudflare-workers-ai's and databricks' do: one in the path, one the host.")
     (is (equal "timeout" (label 'usocket:timeout-error)))
     (is (equal "connection refused" (label 'usocket:connection-refused-error)))
     (is (equal "host not found" (label 'usocket:ns-host-not-found-error)))
+    (is (equal "temporary DNS failure" (label 'usocket:ns-try-again-error)) "a lookup that failed for now is no unknown host")
     (is (equal "tls certificate rejected" (label 'cl+ssl::ssl-error-verify)))
     (is (equal "tls failure" (label 'cl+ssl::ssl-error-ssl)))
     ;; a class no row names keeps its name, never its printed self
@@ -7154,6 +7195,47 @@ cloudflare-workers-ai's and databricks' do: one in the path, one the host.")
     (is (equal "nothing listens at api.example.com:443" (refused-at "https://api.example.com/v1")))
     (is (equal "timeout" (nle::transport-failure-label (make-condition 'usocket:timeout-error)
                                                        "http://127.0.0.1:1/v1")) "any other failure keeps its label")))
+
+(deftest winhttp-failures-read-as-the-transport-vocabulary ()
+  ;; On Windows dexador speaks WinHTTP, whose failures below HTTP are one
+  ;; WINHTTP::WIN-ERROR with a code: unnamed, a provider's refused dial read
+  ;; `the request to ... failed (win-error)', never as transient, and a
+  ;; sign-in's name lookup that failed for now was not asked again. Each code
+  ;; the vocabulary has a class for is signalled as that class.
+  (let ((url "https://api.example.test:8443/v1/chat/completions"))
+    (flet ((failure (code &optional timeout) (nlk::winhttp-failure code url timeout))
+           (label (code) (nle::transport-failure-label (nlk::winhttp-failure code url) url)))
+      (is (typep (failure 12007) 'usocket:ns-error) "a name not resolved is a host error, as usocket's is")
+      (is (equal "name not resolved at api.example.test:8443" (label 12007)))
+      ;; WinHTTP says one code for a name not found and a resolver that failed for now
+      (is (nle::transient-transport-failure-p (failure 12007)) "a name not resolved is worth one more ask")
+      (is (typep (failure 12029) 'usocket:connection-refused-error))
+      (is (equal "nothing listens at api.example.test:8443" (label 12029)))
+      (is (typep (failure 12030) 'usocket:connection-reset-error))
+      (is (equal "connection reset" (label 12030)))
+      (is (nle::transient-transport-failure-p (failure 12030)) "a reset earns a second attempt, as everywhere")
+      (is (typep (failure 12002 30) 'nlk::http-timeout) "a timeout whose limit is known is the exchange's own")
+      (is (equal "api.example.test did not answer within 30 seconds" (princ-to-string (failure 12002 30))))
+      (is (equal "timeout" (label 12002)))
+      (is (equal "tls handshake refused" (label 12175)))
+      (is (not (nle::transient-transport-failure-p (failure 12175))) "a refused handshake answers the same way twice")
+      (is (null (failure 12345)) "a code with no class stays WinHTTP's own"))))
+
+#+win32
+(deftest a-provider-request-on-windows-reads-winhttp-s-failure-as-its-class ()
+  ;; The turn's request rides dexador's WinHTTP backend on Windows: a refused dial was a
+  ;; WIN-ERROR, a provider error that read `the request to ... failed (win-error)' and was never
+  ;; told from a host not found.
+  (flet ((post-failing (code)
+           (handler-case (nle::cancellable-post ("{}" "http://127.0.0.1:9/v1/chat/completions")
+                           (error 'winhttp::win-error :code code))
+             (error (condition) condition))))
+    (let ((refused (post-failing 12029)))
+      (is (typep refused 'nle::provider-connection-refused) (format nil "a refusal, named as one: ~a" refused))
+      (is (equal "nothing listens at 127.0.0.1:9 — is the server running?" (nle::provider-error-detail refused))))
+    (let ((unresolved (post-failing 12007)))
+      (is (typep unresolved 'nle::provider-path-down) (format nil "a name not resolved is the path down: ~a" unresolved))
+      (is (equal "name not resolved at 127.0.0.1:9" (nle::provider-error-detail unresolved))))))
 
 (deftest a-host-not-found-names-the-host-and-never-a-class ()
   ;; The import's check, offline, read `Anthropic not checked: PROVIDER-ERROR:
@@ -7858,6 +7940,28 @@ cloudflare-workers-ai's and databricks' do: one in the path, one the host.")
       ;; the signed call replays its signature on the same part, the other unsigned
       (is (equal "sig-a" (gethash "thoughtSignature" (aref parts 0))))
       (is (null (nth-value 1 (gethash "thoughtSignature" (aref parts 1))))))))
+
+(deftest google-unsigned-first-tool-call-uses-skip-sentinel (let ((nle::*provider* "google")
+                                                                  (nle::*model* "gemini-4-neon")
+                                                                  (nle::*api-key* "k")))
+  ;; Harness-synthesized tool calls (exit-wake-message) and cross-provider tool
+  ;; calls carry no Gemini thoughtSignature. Without Google's bypass sentinel on
+  ;; the first functionCall, Gemini 3+ rejects the request with HTTP 400.
+  (let* ((wake (nle::exit-wake-message '(42 43)))
+         (calls (gethash "tool_calls" wake))
+         (contents (gethash "contents"
+                            (nle::google-request-body
+                             (compiled-context
+                              (list (nle::message "user" "run")
+                                    wake
+                                    (nle::message "tool" "ok" :name "eval"
+                                                  :tool-call-id (gethash "id" (aref calls 0)))
+                                    (nle::message "tool" "ok" :name "eval"
+                                                  :tool-call-id (gethash "id" (aref calls 1))))))))
+         (parts (gethash "parts" (aref contents 1))))
+    (is (= 2 (length parts)))
+    (is (equal "skip_thought_signature_validator" (gethash "thoughtSignature" (aref parts 0))))
+    (is (null (nth-value 1 (gethash "thoughtSignature" (aref parts 1)))))))
 
 (deftest google-eof-is-normal-completion (let ((nle::*provider* "google")
                                                (nle::*api-key* "k")))
@@ -10000,6 +10104,41 @@ signals is a decider that cannot be reached. Every other call goes out."
     (", calling SNIPPET-ARITY-PROBE" result))
   (is-eval "(error \"plain\")"
     (:absent "calling" "an error that is not an arity error carries no callee")))
+
+(deftest eval-snippet-an-unknown-keyword-names-the-callee-and-its-keys ()
+  ;; SBCL names only the refused keyword, so the result names the ones the
+  ;; callee takes.
+  (nle:eval-string "(defun snippet-key-probe (a &key b ((:see c)) (d 1)) (list a b c d))")
+  (is-eval "(snippet-key-probe 1 :limit 3)"
+    ("Unknown &KEY argument: :LIMIT" result)
+    (", calling SNIPPET-KEY-PROBE, whose keywords are :b, :see, :d" "the keys it takes are named"))
+  (nle:eval-string "(defun snippet-nokey-probe (a &key) a)")
+  (is-eval "(snippet-nokey-probe 1 :limit 3)"
+    (", whose keywords are none" result))
+  (is-eval "(funcall (lambda (&key a) a) :b 1)"
+    ;; Some SBCLs append IN <source> to this anonymous frame's name.
+    (is (or (search ", calling (LAMBDA (&KEY A))" result)
+            (search ", calling (LAMBDA (&KEY A) IN " result)))
+    (:absent "whose keywords" "an anonymous callee's keys are unknown, so none are claimed"))
+  (is-eval "(snippet-nokey-probe)"
+    (:absent "whose keywords" "an argument-count error lists no keywords"))
+  ;; A key that is not a keyword is written as the symbol it is.
+  (nle:eval-string "(defun snippet-plain-key-probe (a &key ((plain p) 2)) (list a p))")
+  (is-eval "(snippet-plain-key-probe 1 :plain 3)"
+    (", calling SNIPPET-PLAIN-KEY-PROBE, whose keywords are 'plain" result))
+  ;; Signalled from Lisp: the callee is the function that signalled, past the
+  ;; handler and ERROR, and one without &key claims no keywords.
+  (nle:eval-string "(defun snippet-signal-probe (x) (error 'sb-ext:unknown-keyword-argument :name :bad) x)")
+  (is-eval "(snippet-signal-probe 1)"
+    (", calling SNIPPET-SIGNAL-PROBE" result)
+    (:absent "whose keywords" "a function without &key claims none")
+    (:absent "NOTE-ARITY-CALLEE" "the handler's own frame is never the callee"))
+  ;; A frame whose keys hold the refused one is not the function that refused
+  ;; it (a local function compiled into its caller): no claim.
+  (is (null (nle::accepted-keywords 'nle::snippet-key-probe :b)))
+  (is (null (nle::accepted-keywords 'nle::snippet-signal-probe :bad)))
+  (is (equal ":b, :see, :d" (nle::accepted-keywords 'nle::snippet-key-probe :limit)))
+  (is (equal "none" (nle::accepted-keywords 'nle::snippet-nokey-probe :limit))))
 
 (deftest eval-value-a-multi-line-string-prints-as-text ()
   ;; A file, a listing, a command's output: read as text, not as a literal

@@ -109,6 +109,11 @@ in the EVOLVED package, loaded from source at every boot."))
 (defvar *cells* '()
   "Every folder the last LOAD-CELLS saw, in load order.")
 
+(defvar *loaded-hub-pins* (make-hash-table :test 'equal :synchronized t)
+  "Cell folder name -> the HUB-PIN (GIT COMMIT PATH) this image loaded it at
+when it was a hub clone: lets a live organism detect a loaded hub cell whose
+folder on disk moved on.")
+
 (defvar *cell-load-lock* (bt2:make-recursive-lock :name "cell-load")
   "Held while a folder loads, by LOAD-CELLS and LOAD-CELL alike, and while
 anything reads ASDF (UNAVAILABLE-SYSTEMS): ASDF's tables and SBCL's class and
@@ -157,24 +162,77 @@ is NIL. => the entry, or NIL when cleared."
 
 (defvar *status-rows* '()
   "((KEY TEXT OPTIONS) ...) in first-posting order, OPTIONS the row's plist
-of :SESSION-ID, :DRAFT, :RUN and :VERB (NLE:STATUS-ROW).")
+of :SESSION-ID, :DRAFT, :RUN and :VERB (NLE:STATUS-ROW), and :CELL, the
+token of the cell that set it, when one did.")
 
-(defun note-status-row (key text &optional options)
+(defvar *cell-at-work* nil
+  "The token, (NAME . LIVE), of the cell whose start or stop this thread is
+running, or NIL: bound around a cell's start and its stop (NLE::%START-CELLS,
+NLE::%STOP-CELLS), on that thread only.")
+
+(defun row-cell-may-clear-p (row cell)
+  "Whether a clear made under CELL may take ROW: always outside a cell, and
+under one unless ROW is another cell's."
+  (let ((owner (getf (third row) :cell)))
+    (or (null cell) (null owner) (eq owner cell))))
+
+(defun note-status-row (key text &optional options &aux (cell *cell-at-work*))
   "Make TEXT, with OPTIONS, the status row under KEY, or clear KEY when TEXT
-is NIL. => the entry, or NIL when cleared."
+is NIL. A row set under a cell's start or stop (*CELL-AT-WORK*) is that
+cell's; a clear made there leaves a row another cell has set since; and one
+set under a start that has ended changes nothing. => the entry, or NIL when
+cleared or refused."
   (check-type key string)
   (check-type text (or null string))
   (check-type options list)
   (bt2:with-lock-held (*notices-lock*)
-    (setf *status-rows* (if text
-                            (put-in-place *status-rows* key (list text options) #'string=)
-                            (remove key *status-rows* :key #'first :test #'string=)))
-    (and text (list key text options))))
+    (unless (and cell (not (cdr cell)))
+      (if text
+          (setf *status-rows* (put-in-place *status-rows* key
+                                            (list text (if cell (list* :cell cell options) options))
+                                            #'string=))
+          (let ((row (find key *status-rows* :key #'first :test #'string=)))
+            (when (and row (row-cell-may-clear-p row cell))
+              (setf *status-rows* (remove row *status-rows*)))))
+      (and text (list key text options)))))
 
 (defun status-rows ()
   "A copy of the status rows: ((KEY TEXT OPTIONS) ...)."
   (bt2:with-lock-held (*notices-lock*)
     (copy-list *status-rows*)))
+
+;;; A row set from a cell's own start or stop is that cell's. Each start runs
+;;; under a token of its own, *CELL-AT-WORK*, bound on the starting thread
+;;; and again around the stop, and a row set under it carries it as its
+;;; :CELL. When the start fails, or the stop has run, the token ends and its
+;;; rows go from every shell, whatever ON-STOP cleared or forgot. Threads do
+;;; not carry the token -- a worker may be the organism's, shared, started
+;;; lazily from inside some cell's start -- so a row a cell's thread sets is
+;;; no cell's, as a row set from an eval is, and ON-STOP clearing it stays
+;;; the way to take it out.
+
+(defvar *cells-at-work* (make-hash-table :test 'equal :synchronized t)
+  "Folder name -> the token, (NAME . LIVE), of its start that has not ended.")
+
+(defun begin-cell-at-work (name &aux (token (cons name t)))
+  "A fresh token for the start of folder NAME, to bind as *CELL-AT-WORK*
+around it and its stop. => the token."
+  (setf (gethash name *cells-at-work*) token))
+
+(defun cell-at-work (name)
+  "The token of folder NAME's start that has not ended, or NIL."
+  (values (gethash name *cells-at-work*)))
+
+(defun end-cell-at-work (name &aux (token (gethash name *cells-at-work*)))
+  "End the token of folder NAME's start: its status rows go, and none is set
+under it again. => true when a row went."
+  (when token
+    (remhash name *cells-at-work*)
+    (bt2:with-lock-held (*notices-lock*)
+      (setf (cdr token) nil)
+      (let ((kept (remove token *status-rows* :key (lambda (row) (getf (third row) :cell)))))
+        (prog1 (/= (length kept) (length *status-rows*))
+          (setf *status-rows* kept))))))
 
 ;;; --- the log of what was said -----------------------------------------------
 ;;; THE BOARD STANDS; THE LOG REMEMBERS. A notice WITHOUT a key (gateway.lisp
@@ -1808,8 +1866,11 @@ and the paths. Signals only what SCAN signals."
                                 (make-layer-child pid process input))))
                        home (get-internal-real-time) '())))))
       (let ((handle (and files (ignore-errors (launch files)))))
-        ;; its stdin closes on every path: a `trial' child that reads no form exits 70
-        (with-cleanup ((ignore-errors (close (layer-child-input (first (first handle))))))
+        ;; its stdin closes on every path: a `trial' child that reads no form exits 70.
+        ;; Guarded as the write below is: on Windows no child launches, HANDLE is
+        ;; always NIL, and SBCL 2.6.10 fails the file on the accessor called on it
+        (with-cleanup ((when handle
+                         (ignore-errors (close (layer-child-input (first (first handle)))))))
           (let ((paths (funcall scan)))
             (ignore-errors
              (let ((pending (remove-if (lambda (path)
@@ -2353,6 +2414,10 @@ left (BEFORE for the first) against OWNERS. => the records, in load order."
                          (setf cell.start start)
                          (when (eq cell.kind :library) (setf cell.kind :peripheral)))))))
             (verify-content-key cell folder keys)
+            (when-let (pin (hub-pin folder.name
+                                    (uiop:pathname-parent-directory-pathname
+                                     (uiop:ensure-directory-pathname folder.directory))))
+              (setf (gethash folder.name *loaded-hub-pins*) pin))
             (let ((after (definition-snapshot)))
               ;; fill CELL's lists and advance OWNERS: the next folder is judged against this one
               ;; a changed method count adds methods; a changed definition nobody here owns
@@ -2423,6 +2488,7 @@ also (CELLS) from now on."
             ;; image and calling it pristine.
             (pristine (definition-snapshot)))
         (setf *cells* '())
+        (clrhash *loaded-hub-pins*)
         (unless *pristine-definitions*
           (setf *pristine-definitions* pristine))
         (setf *cells* (folder-records folders (make-hash-table :test 'equal) pristine))
@@ -3420,31 +3486,90 @@ installer's. => TARGET."
                                                           root))))
     (subseq (append (marker-lines marker) (list nil nil nil)) 0 3)))
 
+(defparameter *hub-repository-aliases*
+  '(("https://github.com/nodecode-ai/addons" . "https://github.com/nodecode-ai/cells"))
+  "Former repository URLs whose hub clones moved into the paired repository:
+a clone installed before the repository rename stays on the hub's track
+rather than stranding at its old pin.")
+
+(defun hub-repository-matches-p (old-git new-git)
+  "Whether OLD-GIT is NEW-GIT or a former repository URL migrated into NEW-GIT."
+  (or (equal old-git new-git)
+      (and (member (cons old-git new-git) *hub-repository-aliases* :test #'equal) t)))
+
 (defun hub-clone-behind (name entry &optional (root *cells-directory*))
   "The commit the hub install NAME under ROOT stands at when ENTRY, an offer
-from an index, names its repository and folder pinned at another: what the
-clone was made at before that index moved on. NIL for any other folder, and
-for a clone at ENTRY's pin."
+from an index, names its repository (or a migrated predecessor) at another
+commit or subfolder: what the clone was made at before that index moved on.
+NIL for any other folder, and for a clone already at ENTRY's pin."
   (when-let (pin (and entry (offer-git entry) (hub-pin name root)))
     (destructuring-bind (git commit path) pin
-      (and (equal git (offer-git entry))
-           (equal path (offer-path entry))
-           (not (equal commit (offer-commit entry)))
+      (and (hub-repository-matches-p git (offer-git entry))
+           (or (not (equal git (offer-git entry)))
+               (not (equal path (offer-path entry)))
+               (not (equal commit (offer-commit entry))))
            commit))))
 
-(defun move-hub-clone (entry &optional (root *cells-directory*))
+(defun note-hub-cell-loaded (cell &optional (root *cells-directory*))
+  "Record that this image now runs CELL's folder as it stands on disk under
+ROOT: updates *LOADED-HUB-PINS* and, when its fasls carry a content key,
+CELL's CONTENT-KEY."
+  (when cell
+    (let ((pin (hub-pin cell.name root)))
+      (if pin
+          (setf (gethash cell.name *loaded-hub-pins*) pin)
+          (remhash cell.name *loaded-hub-pins*)))
+    (when (and cell.content-key *peripheral-cache-directory* root (uiop:directory-exists-p root))
+      (let* ((folders (mapcar #'make-cell-folder (cell-folders root)))
+             (keys (peripheral-content-keys folders))
+             (current (content-key keys cell.name)))
+        (when current
+          (setf cell.content-key current)))))
+  cell)
+
+(defun stale-loaded-hub-cells (&optional (root *cells-directory*))
+  "Names of loaded hub cells whose folder on disk under ROOT no longer matches
+what this image loaded, in load order: catches both clones tracked in
+*LOADED-HUB-PINS* and clones loaded before this release via CONTENT-KEY."
+  (when (and root (uiop:directory-exists-p root))
+    (let ((keys nil)
+          (keys-computed nil)
+          (stale '()))
+      (dolist (cell *cells* (nreverse stale))
+        (when (and (eq cell.state :loaded) cell.path)
+          (let ((disk-pin (hub-pin cell.name root)))
+            (multiple-value-bind (loaded-pin tracked-p)
+                (gethash cell.name *loaded-hub-pins*)
+              (cond
+                (tracked-p
+                 (unless (equal loaded-pin disk-pin)
+                   (push cell.name stale)))
+                ((and disk-pin cell.content-key *peripheral-cache-directory*)
+                 (unless keys-computed
+                   (setf keys (ignore-errors
+                                (peripheral-content-keys
+                                 (mapcar #'make-cell-folder (cell-folders root))))
+                         keys-computed t))
+                 (let ((current (and keys (content-key keys cell.name))))
+                   (when (and current (not (equal current cell.content-key)))
+                     (push cell.name stale))))))))))))
+
+(defun move-hub-clone (entry &optional (root *cells-directory*) on-replaced)
   "Put ENTRY's folder, cloned at its commit (CLONE-INSTALL), in place of the
 hub install of its name under ROOT: the clone there is set aside while it
 goes in and put back when that fails (REPLACE-HUB-CLONE). => NIL."
-  (replace-hub-clone (offer-name entry) root (lambda (target) (clone-install entry target))))
+  (replace-hub-clone (offer-name entry) root (lambda (target) (clone-install entry target))
+                     :on-replaced on-replaced))
 
-(defun refresh-hub-clones (&key (root *cells-directory*) (shipped (shipped-cells)) hub (apply t))
+(defun refresh-hub-clones (&key (root *cells-directory*) (shipped (shipped-cells)) hub (apply t) on-moved)
   "Move each hub clone under ROOT on to what stands for it now: this image's
 own folder when this image ships one of its name (SHIPPED), else the commit
 Nodecode's own index pins it at in HUB, the hub's entries as HUB-CELLS
 answers them -- or a function answering them, called once and only when a
 clone needs it -- when that entry still names the clone's repository and
-folder and its pin moved. With APPLY NIL nothing moves.
+folder and its pin moved. With APPLY NIL nothing moves. When ON-MOVED is
+given, it is called with (NAME ASIDE TARGET) after each folder is replaced
+and before ASIDE is deleted.
 => (values the names moved -- or that would move -- in folder order,
 ((NAME . TEXT) ...) for the ones that failed)."
   ;; A clone is pinned to the commit its index named the day it was made, and
@@ -3477,19 +3602,24 @@ folder and its pin moved. With APPLY NIL nothing moves.
                               entry)))
               (when (or own next)
                 (when apply
-                  (if own
-                      (replace-hub-clone name root
-                                         (lambda (target)
-                                           (declare (ignore target))
-                                           (install-cell name :root root :offers (list own))))
-                      (move-hub-clone next root)))
+                  (let ((after (when on-moved
+                                 (lambda (aside target)
+                                   (funcall on-moved name aside target)))))
+                    (if own
+                        (replace-hub-clone name root
+                                           (lambda (target)
+                                             (declare (ignore target))
+                                             (install-cell name :root root :offers (list own)))
+                                           :on-replaced after)
+                        (move-hub-clone next root after))))
                 (push name moved)))))))
     (values (nreverse moved) (nreverse failed))))
 
-(defun replace-hub-clone (name root install)
+(defun replace-hub-clone (name root install &key on-replaced)
   "Put the folder INSTALL, called with the target folder, makes in place of
 the hub clone NAME under ROOT: the clone set aside first, and put back when
-INSTALL signals. => NIL."
+INSTALL signals. When ON-REPLACED is given, it is called with (ASIDE TARGET)
+after INSTALL succeeds and before ASIDE is deleted. => NIL."
   (let* ((target (merge-pathnames (format nil "~a/" name) root))
          (home (uiop:pathname-parent-directory-pathname (uiop:ensure-directory-pathname root)))
          (staging (merge-pathnames ".cell-staging/" home))
@@ -3507,8 +3637,11 @@ INSTALL signals. => NIL."
                                    ((probe-file target) (remove-tree target))))
                             (sb-posix:rename (native-path aside) (native-path target)))))
       (funcall install target))
-    (remove-tree aside)
-    (ignore-errors (uiop:delete-empty-directory staging))
+    (unwind-protect
+         (when on-replaced
+           (funcall on-replaced aside target))
+      (remove-tree aside)
+      (ignore-errors (uiop:delete-empty-directory staging)))
     nil))
 
 (defun install-cell (name &key (root *cells-directory*) (offers (shipped-cells)))

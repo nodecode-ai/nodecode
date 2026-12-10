@@ -3,7 +3,11 @@
     {
       "name": "Getting started",
       "pages": [
-        { "slug": "", "title": "Overview", "summary": "What Nodecode is, and the reference in reading order." },
+        {
+          "slug": "",
+          "title": "Overview",
+          "summary": "What Nodecode is, and the reference in reading order."
+        },
         "install",
         "quickstart",
         "first-run",
@@ -21,15 +25,48 @@
         "websocket",
         "cyber-strix",
         "cyber-pentagi",
-        "cyber-pentestgpt"
+        "cyber-pentestgpt",
+        "cyber-claude-code",
+        "cyber-cline",
+        "cyber-opencode",
+        "cyber-litellm"
       ]
     },
     {
       "name": "Use",
       "pages": [
-        { "fold": "Shell", "pages": ["shell", "sessions", "slash-commands", "cli"] },
-        { "fold": "Configuration", "pages": ["models", "config", "environment", "files", "instructions", "profiles"] },
-        { "fold": "Operations", "pages": ["updates", "security", "gateway", "channels", "rpc", "acp", "operations"] }
+        {
+          "fold": "Shell",
+          "pages": [
+            "shell",
+            "sessions",
+            "slash-commands",
+            "cli"
+          ]
+        },
+        {
+          "fold": "Configuration",
+          "pages": [
+            "models",
+            "config",
+            "environment",
+            "files",
+            "instructions",
+            "profiles"
+          ]
+        },
+        {
+          "fold": "Operations",
+          "pages": [
+            "updates",
+            "security",
+            "gateway",
+            "channels",
+            "rpc",
+            "acp",
+            "operations"
+          ]
+        }
       ]
     },
     {

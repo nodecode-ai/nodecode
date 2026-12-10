@@ -133,6 +133,8 @@ nodecode gateway                 # state, pid, port, uptime, build
 | --- | --- | --- |
 | `This account has no API credit yet: add some at https://nodecode.ai/account/top-up` | An API sign-in on an account with no balance. | Top up. |
 | `nodecode.ai refused this machine's key (HTTP 401) ... Sign in again with /login or nodecode login.` | The saved account key was revoked or replaced. | `/login` or `nodecode login`. |
+| `sign-in: nodecode.ai not reached (temporary DNS failure); try again.` | This machine could not look up nodecode.ai's address across its sign-in retries: the network is still coming up, or its DNS server timed out. A sign-in already waiting for the browser keeps waiting through such an outage for up to a minute. | Check the network, then sign in again. |
+| `sign-in: nodecode.ai not reached (host not found).` | This machine's DNS does not know nodecode.ai: a captive portal, a filter, or no network. | Open any page in a browser to clear a portal, or check the DNS settings. |
 | A `nodecode` model answers `402` | The account has neither a plan nor a balance to pay from. | [Top up](https://nodecode.ai/account/top-up) the balance. |
 
 {/* source: src/client/client-boot.lisp */}

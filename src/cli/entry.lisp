@@ -1441,7 +1441,7 @@ journalctl until it is interrupted."
                                           :error-output :interactive :ignore-error-status t)
             (sb-sys:interactive-interrupt () nil))
           (values "" 0 :output))
-         (t (values (nlk:gateway-text words :command "nodecode gateway" :live #'gateway-live-facts)
+         (t (values (nlk:gateway-text words :command (nlk:gateway-command-name) :live #'gateway-live-facts)
                     0 :output)))
    (nlk:gateway-usage-error (refusal) (values (princ-to-string refusal) 2 :error))))
 

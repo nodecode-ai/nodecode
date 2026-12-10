@@ -1,0 +1,47 @@
+---
+title: OpenCode with Cyber v1
+rail: OpenCode
+summary: "Using Cyber v1 in OpenCode via the built-in models.dev catalog or an explicit opencode.json provider block."
+---
+
+[OpenCode](https://opencode.ai) reads provider definitions from [models.dev](https://models.dev), where Nodecode is listed natively as `nodecode` with `nodecode-cyber-v1` (1,048,576 context, 131,072 max output, reasoning, and tool calling).
+
+## Quick setup via /connect
+
+1. Create an API key at [nodecode.ai/account/keys](https://nodecode.ai/account/keys).
+2. Export `NODECODE_API_KEY="sk-nc-..."` or run `/connect` inside OpenCode and select **Nodecode**.
+3. Pick `nodecode/nodecode-cyber-v1` as your active model.
+
+## Explicit opencode.json configuration
+
+If you prefer pinning the base URL and pricing in project or global config (`~/.config/opencode/opencode.json`), add the provider block below:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "nodecode": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Nodecode",
+      "options": {
+        "baseURL": "https://api.nodecode.ai/v1",
+        "apiKey": "{env:NODECODE_API_KEY}"
+      },
+      "models": {
+        "nodecode-cyber-v1": {
+          "name": "Cyber v1",
+          "limit": {
+            "context": 1048576,
+            "output": 131072
+          }
+        }
+      }
+    }
+  },
+  "model": "nodecode/nodecode-cyber-v1"
+}
+```
+
+## Pricing and privacy
+
+All calls run on volatile memory-only ZDR infrastructure operated by Foresight Labs (Netherlands, EU) with per-org HMAC `cache_salt` isolation and 30-minute idle KV cache expiry. See [Pricing](pricing.mdx#what-a-call-costs) and [Cyber v1](cyber.mdx) for live rates and full wire shapes.

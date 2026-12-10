@@ -667,7 +667,8 @@ session the shell ended on, or NIL when it never attached."
               ;; UNANSWERED: this lap's handshake had no answer at all.
               with (outage-started failure-reported last-resurrect shutdown-reported
                     ensure ensure-reported unresolved-since unresolved-reported
-                    starting-reported unanswered unanswered-reported) = nil
+                    starting-reported unanswered unanswered-reported may-own-checked) = nil
+              with may-own-cached = t
               ;; An attach ends the outage: the next one walks the ladder from its start.
               with reset-outage = (lambda ()
                                     (setf delay *sync-backoff-base-seconds* failures 0
@@ -708,8 +709,15 @@ session the shell ended on, or NIL when it never attached."
                          ;; spending the outage's budget as a resurrection
                          ;; does. One that holds it while it stops is
                          ;; waited out.
-                         (when (and boot (not pinned) (notany alive (list boot-thread takeover))
+                         (when (and boot (not pinned)
+                                    (notany alive (list boot-thread takeover))
                                     (not (ignore-errors (nlk::store-lease-held-p store-path)))
+                                    (progn
+                                      (when (or (null may-own-checked)
+                                                (>= (since-ms may-own-checked) 1000))
+                                        (setf may-own-checked (get-internal-real-time)
+                                              may-own-cached (shell-may-own-store-p store-path)))
+                                      may-own-cached)
                                     (funcall resurrect 1 0))
                            (setf takeover (funcall start-organism)))
                          ;; Quiet fast poll — but never SILENT forever:
@@ -754,7 +762,8 @@ session the shell ended on, or NIL when it never attached."
                          (sleep 0.005)
                          (return-from lap))
                        (nlk:note-boot-phase "endpoint-seen" published)
-                       (setf unresolved-since nil
+                       (setf may-own-checked nil
+                             unresolved-since nil
                              unresolved-reported nil
                              starting-reported nil
                              port published
@@ -1000,11 +1009,11 @@ session the shell ended on, or NIL when it never attached."
                             (when (and unanswered (not unanswered-reported))
                               (setf unanswered-reported t failure-reported t)
                               (report-transport-error
-                               program :failed "the gateway (pid ~a) holds this ~
-store but did not answer in ~ds; ~:[end that process to let another nodecode take ~
-it over~;`nodecode gateway restart' ends it and starts it again~]"
-                               owner-pid nlk::*websocket-handshake-seconds*
-                               (nlk:gateway-installed-p))))
+                               program :failed "Gateway not responding (pid ~a) - ~a"
+                               owner-pid
+                               (if (nlk:gateway-installed-p)
+                                   (format nil "run ~a restart" (nlk:gateway-command-name))
+                                   "stop it, then reopen nodecode"))))
                            (:clean-shutdown
                             (cond
                               ;; The gateway supervises this store: a clean
@@ -1041,7 +1050,15 @@ the store; not respawning — start another nodecode to take ownership"))))
                            (:dirty-death
                             (when (funcall resurrect failures elapsed)
                               (multiple-value-bind (launched reason)
-                                  (cond ((and boot (not pinned))
+                                  (cond ((not (shell-may-own-store-p store-path))
+                                         ;; Supervised by an active or restarting unit:
+                                         ;; never hijack history.db with a shell-launched
+                                         ;; `serve'; drop the stale port and wait for the
+                                         ;; service manager to republish.
+                                         (unless pinned
+                                           (setf port nil))
+                                         (values t :service-manager))
+                                        ((and boot (not pinned))
                                          ;; A shell that starts organisms starts the
                                          ;; replacement too, fronted as the first was
                                          ;; (FRONT-ORGANISM); the dead endpoint goes.
@@ -1055,11 +1072,17 @@ the store; not respawning — start another nodecode to take ownership"))))
                                        ;; base cadence instead of the
                                        ;; outage's accumulated backoff.
                                        (setf delay *sync-backoff-base-seconds*)
-                                       (report-transport-error
-                                        program :reconnecting "gateway (pid ~a) died ~
-holding the store; ~:[spawned a replacement owner~;systemd restarts the gateway~] (attempt ~d/~d)"
-                                        owner-pid (eq reason :systemd) resurrect-attempts
-                                        *sync-resurrect-budget*))
+                                       (if (eq reason :service-manager)
+                                           (report-transport-error
+                                            program :reconnecting "gateway (pid ~a) died ~
+holding the store; ~a restarts the gateway (attempt ~d/~d)"
+                                            owner-pid (gateway-manager-label) resurrect-attempts
+                                            *sync-resurrect-budget*)
+                                           (report-transport-error
+                                            program :reconnecting "gateway (pid ~a) died ~
+holding the store; spawned a replacement owner (attempt ~d/~d)"
+                                            owner-pid resurrect-attempts
+                                            *sync-resurrect-budget*)))
                                       (t
                                        ;; Nothing launched: exhaust the
                                        ;; budget so this reports once,
@@ -1072,7 +1095,7 @@ holding the store; ~:[spawned a replacement owner~;systemd restarts the gateway~
 holding the store; could not spawn a replacement (~a) — restart ~
 nodecode manually"
                                         owner-pid reason)))))))))
-                     (sleep delay)
+                     (sleep (+ delay (reconnect-jitter-seconds delay)))
                      ;; Sync backoff_cap_ms 5000, factor 2.
                      (setf delay (min 5.0 (* 2 delay))))))))
       (call-with-profile-switch

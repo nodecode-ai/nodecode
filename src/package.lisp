@@ -139,7 +139,7 @@ renderer, the program loop.")
    ;; (gateway/background.lisp) ---
    #:*service-manager* #:*unit-directory* #:*unit-runner*
    #:*gateway-watchdog-seconds* #:systemd-notify #:systemd-ready
-   #:systemd-watchdog #:gateway-label #:gateway-unit-name #:gateway-unit-path
+   #:systemd-watchdog #:gateway-label #:gateway-command-name #:gateway-unit-name #:gateway-unit-path
    #:gateway-unit-duplicates #:unit-removal-command
    #:gateway-log-path #:gateway-unit-text #:gateway-on #:gateway-off
    #:gateway-off-p #:gateway-restart #:gateway-start #:gateway-start-argv
@@ -162,7 +162,7 @@ renderer, the program loop.")
    #:call-with-severed-stdio
    ;; --- reaching a peer by name (dial.lisp) ---
    #:*dial-stagger-seconds* #:dial-order #:dial #:http #:proxy-for #:body-text #:decode-octets #:read-events
-   #:sever-websocket
+   #:sever-websocket #:name-not-resolved #:tls-refused #:with-winhttp-failures-named
    ;; --- wire-value waist, both directions (json.lisp) ---
    #:octets #:decode-json #:json-value #:json-array #:with-json
    #:wire-reasoning
@@ -286,7 +286,7 @@ renderer, the program loop.")
    ;; --- the folder: cell load, report, lifecycle (cells.lisp) ---
    #:layer #:cells #:load-cells #:boot-cells #:describe-cells #:find-cell
    #:note-standing #:standing-notices #:standing-notices-text
-   #:note-status-row #:status-rows
+   #:note-status-row #:status-rows #:*cell-at-work* #:begin-cell-at-work #:cell-at-work #:end-cell-at-work
    #:note-said #:notice-log #:+notice-log-size+
    #:cells-report-text #:cells-folder-text #:broken-cell-links #:broken-layer-files
    ;; the shipped catalog, the hub's, and installing from them (cells.lisp)
@@ -533,6 +533,7 @@ renderer, the program loop.")
    #:await-port #:start-gateway #:stop-gateway #:serve-organism-candidate
    ;; --- a cell's slash commands (SLASH-CATALOG, SLASH) ---
    #:register-command #:unregister-commands #:list-dialog
+   #:register-composer-lane #:unregister-composer-lanes
    #:run-row #:ask-row #:ask-line #:bare-args-p
    ;; --- gateway TUI client (G1) ---
    #:gateway-chat-model #:run-chat-gateway #:start-client-organism))

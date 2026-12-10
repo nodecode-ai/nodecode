@@ -19,6 +19,14 @@ The failure and its backtrace are debug-only, never user notifications."
                       (sb-ext:exit :code 1 :abort t))
                   ;; A cleanup or diagnostic that fails while unwinding must
                   ;; still stop only this worker, without recursive reporting.
+                  ;; The condition reached this boundary from Lisp, so
+                  ;; ABORT-THREAD unwinds Lisp frames; a stop delivered inside
+                  ;; C goes through INTERRUPT-THREAD-SAFELY instead, which
+                  ;; avoids unwinding there on Linux x86-64 and Darwin arm64,
+                  ;; the platforms whose classifier reads C frames. A foreign
+                  ;; callback that let a condition escape would be the one
+                  ;; case this cannot tell apart, and none of the organism's
+                  ;; callbacks is foreign.
                   (let ((sb-ext:*invoke-debugger-hook*
                           (lambda-ignoring (condition hook)
                             (sb-thread:abort-thread))))

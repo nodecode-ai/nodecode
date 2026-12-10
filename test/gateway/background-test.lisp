@@ -492,7 +492,7 @@ the unit folder: what another naming of the same home left there."
       (is (says (nlk:gateway-report failed :command "/gateway")
                 "on, but it failed (exit-code) — its log in /gateway says why"))
       (is (says (nlk:gateway-report failed :command "nodecode gateway")
-                "on, but it failed (exit-code) — `nodecode gateway logs' says why")))
+                "on, but it failed (exit-code) — `nodecode gateway logs` says why")))
     (is (reports "restarting after it exited"
                  :installed :ours :enabled t :active "activating" :sub "auto-restart"))
     (is (reports "does not start at login" :installed :ours :enabled nil :active "active"))
@@ -775,6 +775,31 @@ FAKE-LAUNCHD made from OPTIONS."
     (is (nlk:gateway-off-p) "the operator's off is remembered")
     (is (uiop:string-prefix-p "off (you turned it off)" (nlk::gateway-summary state)))))
 
+;; WorkingDirectory= is a systemd unit's, and systemd is Linux's.
+#-win32
+(deftest a-gateway-keeps-its-units-folder-and-never-starts-in-a-home (with-scripted-systemd (fake))
+  ;; A `gateway restart' run from inside one profile's home rewrote six other
+  ;; profiles' units to run there: their lanes' tools then wrote into that
+  ;; home and every checkpoint staged it.
+  (flet ((folder () (ppcre:register-groups-bind (path)
+                            ("(?m)^WorkingDirectory=(.*)$" (uiop:read-file-string (nlk:gateway-unit-path)))
+                          path))
+         (bare (path) (string-right-trim "/" (uiop:native-namestring path))))
+    (with-temp-directory (own "own-folder")
+      (with-temp-directory (other "other-home")
+        (write-temp-file (merge-pathnames "history.db" other))
+        (uiop:with-current-directory (own)
+          (nlk:gateway-on :program +test-binary+))
+        (is (equal (bare own) (folder)) "a new unit runs where it was turned on")
+        (uiop:with-current-directory (other)
+          (nlk:gateway-restart :program "/b/nodecode"))
+        (is (search "/b/nodecode" (uiop:read-file-string (nlk:gateway-unit-path))) "the restart rewrote the unit")
+        (is (equal (bare own) (folder)) "and kept its folder, wherever it was run from")
+        (nlk:gateway-off)
+        (uiop:with-current-directory (other)
+          (nlk:gateway-on :program +test-binary+))
+        (is (equal (bare (or (nlk::account-home) (user-homedir-pathname))) (folder)) "a unit turned on from inside a nodecode home runs in the account's home folder")))))
+
 (deftest launchd-gateway-restart-kickstarts-or-reloads (with-scripted-launchd (fake))
   (nlk:gateway-on :program +test-binary+)
   (setf (fake-launchd-calls fake) '())
@@ -854,9 +879,17 @@ FAKE-LAUNCHD made from OPTIONS."
                                         :owner-port 9100 :linger t)))
     (is-carrying (text (nlk:gateway-report state :live '(:unanswered 3)
                                                  :command "nodecode gateway"))
-      "on, but not answering — pid 42 holds port 9100 and did not answer in 3s"
-      "`nodecode gateway restart' ends it"
-      (:absent "serving"))))
+      "on, not responding: pid 42, port 9100 - run nodecode gateway restart"
+      (:absent "serving") (:absent "not answering") (:absent "holds") (:absent "ends it"))
+    (is-carrying (text (nlk:gateway-report state :live '(:unanswered 3)
+                                                 :command "nodecode -p work gateway"))
+      "on, not responding: pid 42, port 9100 - run nodecode -p work gateway restart")
+    (is-carrying (text (nlk:gateway-report state :live '(:unanswered 3)
+                                                 :command "/gateway"))
+      "on, not responding: pid 42, port 9100 - restart in /gateway"))
+  (is (equal "nodecode gateway" (nlk:gateway-command-name (nlk::default-home))) "default home omits -p")
+  (let ((profile-dir (merge-pathnames "work/" nlk::*profiles-directory*)))
+    (is (equal "nodecode -p work gateway" (nlk:gateway-command-name profile-dir)) "named profile includes -p NAME")))
 
 (deftest gateway-live-facts-of-a-silent-gateway-say-so ()
   (multiple-value-bind (listener port) (silent-listener)
@@ -896,10 +929,73 @@ FAKE-LAUNCHD made from OPTIONS."
                    (nlk:wait-until (lambda () (not (sb-ext:process-alive-p organism)))
                                    (nlk:deadline-after 3) 0.05)
                    (is (not (sb-ext:process-alive-p organism)) "the organism that held the store past the stop is ended")
-                   (is (search (format nil "pid ~d did not stop in 1s, so it was killed" pid) said) "and the stop says so"))))
+                   (is (search (format nil "pid ~d did not stop after 1s (killed)" pid) said) "and the stop says so"))))
           (when (sb-ext:process-alive-p organism)
             (sb-ext:process-kill organism 9))
           (sb-ext:process-wait organism))))))
+
+(deftest timer-callbacks-reuse-bounded-worker-pool ()
+  (let ((count 0)
+        (lock (bt2:make-lock :name "timer-pool-test"))
+        (seen-threads (make-hash-table :test #'eq)))
+    (unwind-protect
+         (progn
+           (dotimes (i 12)
+             (nlk::thread-timer
+              (lambda ()
+                (bt2:with-lock-held (lock)
+                  (setf (gethash sb-thread:*current-thread* seen-threads) t)
+                  (incf count)))
+              "pool-test" 0.01))
+           (is (nlk:wait-until (lambda () (bt2:with-lock-held (lock) (= count 12))) (nlk:deadline-after 5) 0.01) "all 12 timer callbacks ran")
+           (is (<= (hash-table-count seen-threads) nlk::*timer-worker-count*) "12 callbacks reused bounded timer worker pool"))
+      (nlk::stop-timer-scheduler))))
+
+(deftest timer-worker-pool-grows-past-blocked-callbacks ()
+  (let ((gate-lock (bt2:make-lock :name "timer-starve-gate"))
+        (gate-cv (bt2:make-condition-variable :name "timer-starve-gate"))
+        (release nil)
+        (blocked 0)
+        (urgent-ran nil))
+    (unwind-protect
+         (progn
+           (dotimes (i nlk::*timer-worker-count*)
+             (nlk::thread-timer
+              (lambda ()
+                (bt2:with-lock-held (gate-lock)
+                  (incf blocked)
+                  (loop until release
+                        do (bt2:condition-wait gate-cv gate-lock :timeout 0.05))))
+              "blocking-warmer" 0.001))
+           (is (nlk:wait-until (lambda () (bt2:with-lock-held (gate-lock) (= blocked nlk::*timer-worker-count*)))
+                               (nlk:deadline-after 5) 0.01) "all base workers entered the blocked callbacks")
+           (nlk::thread-timer
+            (lambda ()
+              (bt2:with-lock-held (gate-lock) (setf urgent-ran t)))
+            "urgent-timeout" 0.001)
+           (is (nlk:wait-until (lambda () (bt2:with-lock-held (gate-lock) urgent-ran))
+                               (nlk:deadline-after 2) 0.01) "overflow worker runs urgent timer while all base workers are blocked"))
+      (bt2:with-lock-held (gate-lock)
+        (setf release t)
+        (bt2:condition-broadcast gate-cv))
+      (nlk::stop-timer-scheduler 5))))
+
+(deftest stop-timer-scheduler-wakes-idle-workers-and-clears-queue ()
+  (let ((done nil))
+    (unwind-protect
+         (progn
+           (nlk::thread-timer (lambda () (setf done t)) "warm-worker" 0.001)
+           (is (nlk:wait-until (lambda () done) (nlk:deadline-after 5) 0.01) "callback warmed the pool")
+           (let ((t0 (get-internal-real-time)))
+             (nlk::stop-timer-scheduler 5)
+             (let ((elapsed (/ (- (get-internal-real-time) t0)
+                               (float internal-time-units-per-second 1d0))))
+               (is (< elapsed 1.5d0) "stop-timer-scheduler wakes idle workers promptly without waiting out join timeout")
+               (is (null nlk::*timer-due-queue*) "pending timer queue is cleared on stop")
+               (is (null (remove-if-not (lambda (th)
+                                          (uiop:string-prefix-p "Timer " (or (sb-thread:thread-name th) "")))
+                                        (sb-thread:list-all-threads))) "no idle Timer worker threads remain after stop"))))
+      (nlk::stop-timer-scheduler 5))))
 
 (deftest gateway-report-names-an-orphaned-gateway ()
   (let ((silent-orphan (nlk::make-gateway-state :unit "nodecode-gateway" :supported t
@@ -916,18 +1012,16 @@ FAKE-LAUNCHD made from OPTIONS."
                                               :owner-port 9100 :owner-gateway nil)))
     (is-carrying (text (nlk:gateway-report silent-orphan :live '(:unanswered 3)
                                                          :command "nodecode gateway"))
-      "on, but not answering - an orphaned gateway (pid 42) holds port 9100 and did not answer in 3s"
-      "`nodecode gateway restart' ends it"
+      "on, not responding: orphaned gateway (pid 42, port 9100) - run nodecode gateway restart"
       (:absent "waiting:")
       (:absent "runs the organism now"))
     (is-carrying (text (nlk:gateway-report stopped-orphan :live '(:unanswered 3)
                                                           :command "nodecode gateway"))
-      "on, but not answering - an orphaned gateway (pid 42) holds port 9100 and did not answer in 3s"
+      "on, not responding: orphaned gateway (pid 42, port 9100) - run nodecode gateway restart"
       (:absent "on, but stopped"))
     (is-carrying (text (nlk:gateway-report silent-orphan :live '(:version "0.1.20")
                                                          :command "nodecode gateway"))
-      "on, but waiting on an older gateway (pid 42, port 9100)"
-      "`nodecode gateway restart' ends it"
+      "on, waiting on an older gateway (pid 42, port 9100) - run nodecode gateway restart"
       (:absent "when that closes"))
     (is-carrying (text (nlk:gateway-report shell-owner :command "nodecode gateway"))
       "waiting: pid 42 runs the organism now"
@@ -982,7 +1076,7 @@ FAKE-LAUNCHD made from OPTIONS."
                                (nlk:gateway-restart :program "/opt/nodecode/v2/nodecode"))))
                    (is (not (sb-ext:process-alive-p organism)) "frozen organism killed before bootstrap")
                    (is (>= seen-seconds (+ nlk::*gateway-stop-seconds* 5)) "boot-out-agent waited past the kill watch")
-                   (is (search (format nil "pid ~d did not stop in 1s, so it was killed" pid) said) "kill reported")
+                   (is (search (format nil "pid ~d did not stop after 1s (killed)" pid) said) "kill reported")
                    (is (search "/opt/nodecode/v2/nodecode" (uiop:read-file-string (nlk:gateway-unit-path))) "new plist bootstrapped")))))
         (when (sb-ext:process-alive-p organism)
           (sb-ext:process-kill organism 9))
@@ -1032,14 +1126,14 @@ FAKE-LAUNCHD made from OPTIONS."
                           (let ((status (nlk:gateway-text '("status")
                                                           :command "nodecode gateway"
                                                           :live #'nle::gateway-live-facts)))
-                            (is (search (format nil "on, but not answering - an orphaned gateway (pid ~d) holds port ~d" pid port) status) "status names the silent orphaned gateway")
+                            (is (search (format nil "on, not responding: orphaned gateway (pid ~d, port ~d)" pid port) status) "status names the silent orphaned gateway")
                             (is (not (search "runs the organism now" status)) "never calls an orphaned gateway a foreground shell"))
                           (let ((said (with-output-to-string (*error-output*)
                                         (funcall stop))))
                             (nlk:wait-until (lambda () (not (sb-ext:process-alive-p orphan)))
                                             (nlk:deadline-after 3) 0.05)
                             (is (not (sb-ext:process-alive-p orphan)) "the orphaned frozen gateway was ended")
-                            (is (search (format nil "pid ~d did not stop in 1s, so it was killed" pid) said) "and the stop said so"))))
+                            (is (search (format nil "pid ~d did not stop after 1s (killed)" pid) said) "and the stop said so"))))
                    (when (sb-ext:process-alive-p orphan)
                      (sb-ext:process-kill orphan 9))
                    (sb-ext:process-wait orphan))))
@@ -1103,7 +1197,7 @@ FAKE-LAUNCHD made from OPTIONS."
                (nlk:wait-until (lambda () (not (sb-ext:process-alive-p stuck)))
                                (nlk:deadline-after 3) 0.05)
                (is (not (sb-ext:process-alive-p stuck)) "stuck orphan killed on systemd gateway off")
-               (is (search (format nil "pid ~d did not stop in 1s, so it was killed" pid) said) "kill reported"))))
+               (is (search (format nil "pid ~d did not stop after 1s (killed)" pid) said) "kill reported"))))
       (when (sb-ext:process-alive-p stuck)
         (sb-ext:process-kill stuck 9))
       (sb-ext:process-wait stuck))))

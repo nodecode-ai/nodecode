@@ -18,6 +18,11 @@
   "The most output lines a `!' command keeps, its last ones: the view and
 what Enter attaches. The lines before them are counted, not kept.")
 
+(defparameter *local-command-line-characters* 2000
+  "The most characters a `!' command's output line keeps, its first ones:
+the rest of the line is counted, not kept, so one endless line costs the
+shell no more than a long line does.")
+
 (defstruct (local-command (:constructor %make-local-command (line directory)))
   (line "" :type string)
   (directory nil)
@@ -40,25 +45,55 @@ with one."
   (and (plusp (length text)) (char= #\! (char text 0))
        (string-trim '(#\Space #\Tab #\Newline #\Return) (subseq text 1))))
 
-(defun note-local-command-output (bang sanitizer text)
-  "Keep TEXT, a line BANG's command wrote, through SANITIZER."
-  (let ((clean (octets-to-text
-                (sanitize-octets sanitizer (sb-ext:string-to-octets
-                                            (uiop:strcat text (string #\Newline))
-                                            :external-format '(:utf-8 :replacement #\?))))))
+(defun note-local-command-line (bang line cut)
+  "Keep LINE, a line BANG's command wrote with its controls removed, and a
+note of the CUT characters left out of it."
+  (let ((line (if cut (format nil "~a… [+~d character~:p left out]" line cut) line)))
     (bt2:with-lock-held (bang.lock)
-      (dolist (line (split-lines (string-right-trim '(#\Newline) clean)))
-        (incf bang.written)
-        (push line bang.lines)
-        ;; Trimmed in steps, so a chatty command costs one copy per
-        ;; *LOCAL-COMMAND-KEPT-LINES* lines rather than one per line.
-        (when (> (length bang.lines) (* 2 *local-command-kept-lines*))
-          (setf bang.lines (subseq bang.lines 0 *local-command-kept-lines*)))))))
+      (incf bang.written)
+      (push line bang.lines)
+      ;; Trimmed in steps, so a chatty command costs one copy per
+      ;; *LOCAL-COMMAND-KEPT-LINES* lines rather than one per line.
+      (when (> (length bang.lines) (* 2 *local-command-kept-lines*))
+        (setf bang.lines (subseq bang.lines 0 *local-command-kept-lines*))))))
+
+(defun read-local-command-output (stream sanitizer limit note)
+  "Read STREAM to its end through SANITIZER, calling NOTE with each line it
+wrote: its first LIMIT characters, and how many more it had or NIL."
+  ;; READ-LINE would hold a line of any length whole -- `!head -c 1G
+  ;; /dev/zero' is one line -- so this reads what has come, a chunk at a
+  ;; time. Every chunk goes through the sanitizer, the part of a line past
+  ;; LIMIT too: a colour code or a title string that ends there must still
+  ;; end, or the lines after it would read as part of it. Only what the
+  ;; sanitizer leaves is cut.
+  (let ((chunk (make-string 4096)) (line (make-string-output-stream)) (kept 0) (left 0))
+    (flet ((take (text)
+             (loop for char across text
+                   do (cond ((char= char #\Newline)
+                             (funcall note (get-output-stream-string line) (and (plusp left) left))
+                             (setf kept 0 left 0))
+                            ((< kept limit) (write-char char line) (incf kept))
+                            (t (incf left))))))
+      (loop for char = (read-char stream nil)
+            while char
+            do (let ((end 1))
+                 (setf (char chunk 0) char)
+                 ;; What else has come, without waiting for more.
+                 (loop for next = (and (< end (length chunk)) (read-char-no-hang stream nil))
+                       while next do (setf (char chunk end) next) (incf end))
+                 (take (octets-to-text
+                        (sanitize-octets sanitizer (sb-ext:string-to-octets
+                                                    chunk :end end
+                                                    :external-format '(:utf-8 :replacement #\?)))))))
+      ;; The last line, when no newline ended it.
+      (when (or (plusp kept) (plusp left))
+        (funcall note (get-output-stream-string line) (and (plusp left) left))))))
 
 (defun start-local-command (line &key (directory (uiop:getcwd)))
   "Start LINE through sh -c in DIRECTORY, its output read on a thread of its
 own into the LOCAL-COMMAND this answers."
-  (let ((bang (%make-local-command line directory)))
+  (let ((bang (%make-local-command line directory))
+        (limit *local-command-line-characters*))
     (handler-case
         (multiple-value-bind (pid output errors process)
             (spawn-program (shell-argv line) :directory directory
@@ -69,8 +104,9 @@ own into the LOCAL-COMMAND this answers."
             (let ((sanitizer (make-text-sanitizer)))
               (unwind-protect
                    (ignore-errors
-                    (loop for text = (read-line output nil)
-                          while text do (note-local-command-output bang sanitizer text)))
+                    (read-local-command-output output sanitizer limit
+                                               (lambda (line cut)
+                                                 (note-local-command-line bang line cut))))
                 (ignore-errors (close output))
                 (let ((status (or (ignore-errors (wait-for-child pid process)) 1)))
                   (bt2:with-lock-held (bang.lock) (setf bang.exit status)))))))

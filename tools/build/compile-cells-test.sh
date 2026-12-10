@@ -4,7 +4,8 @@
 # Every shipped folder loads: exit 0. A folder fails: exit 1, the folder
 # named. The trial itself dies before it scores (an SBCL fatal error, as a
 # runtime crash prints it): exit 3, said as the build's failure and never as
-# a cell that does not load. The binaries are fakes standing in for
+# a cell that does not load. Under OS X 10.10's mktemp, which takes no bare
+# `mktemp -d', it still runs. The binaries are fakes standing in for
 # `nodecode trial', so nothing is built.
 #
 # SPDX-License-Identifier: MIT
@@ -53,4 +54,13 @@ case "$err" in *"died before it judged any cell"*) ;; *) fail "a dead trial is n
 case "$err" in *"a shipped cell does not load"*) fail "a dead trial is blamed on a cell: $err" ;; esac
 case "$err" in *"misuse of mprotect()"*) ;; *) fail "the trial's own error is not passed on: $err" ;; esac
 
-echo "compile-cells-test: ok (a load, a failed folder, a dead trial)"
+# OS X 10.10's mktemp (Apple's shell_cmds-179) refuses a call with no
+# template and no -t: its usage, exit 1. A call with one goes to this box's.
+mkdir -p "$root/osx10.10"
+printf '#!/bin/sh\nfor a in "$@"; do case "$a" in -*) ;; *) exec %s "$@" ;; esac; done\necho "usage: mktemp [-d] [-q] [-t prefix] [-u] template ..." >&2\nexit 1\n' \
+  "$(command -v mktemp)" > "$root/osx10.10/mktemp"
+chmod +x "$root/osx10.10/mktemp"
+PATH="$root/osx10.10:$PATH" run loads
+[ "$status" -eq 0 ] || fail "under OS X 10.10's mktemp, exit $status: $err"
+
+echo "compile-cells-test: ok (a load, a failed folder, a dead trial, OS X 10.10's mktemp)"

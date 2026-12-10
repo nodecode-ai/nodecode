@@ -953,7 +953,9 @@ VERB, one word, names that on the row's hint. => TEXT."
   ;; it rides the board's organism.notices frame, so a shell attaching later
   ;; draws it too. A cell sets it from its :start or a worker there and
   ;; clears it from ON-STOP, so a cell turned off or restarted takes its row
-  ;; out of every shell. Never durable: a restart starts with none.
+  ;; out of every shell; a row its start or stop set goes then even when
+  ;; ON-STOP forgets it (END-CELL-ROWS), one a worker set only with ON-STOP.
+  ;; Never durable: a restart starts with none.
   (check-type text (or null string))
   (bt2:with-lock-held (*standing-notice-publication-lock*)
     (let ((before (nlk:status-rows)))
@@ -962,6 +964,15 @@ VERB, one word, names that on the row's hint. => TEXT."
       (unless (equal before (nlk:status-rows))
         (broadcast-organism "organism.notices" (standing-notices-payload)))))
   text)
+
+(defun end-cell-rows (name)
+  "Take the status rows folder NAME's start or stop set out of every shell,
+and refuse any set under that start from now on (NLK:END-CELL-AT-WORK)."
+  ;; Under the board's publication lock, as STATUS-ROW-1, so the board a
+  ;; shell is sent never falls between the two.
+  (bt2:with-lock-held (*standing-notice-publication-lock*)
+    (when (nlk:end-cell-at-work name)
+      (broadcast-organism "organism.notices" (standing-notices-payload)))))
 
 (defun one-line-row-text (text)
   "TEXT as the one line a status row draws: its line breaks and tabs spaces."
@@ -1471,10 +1482,22 @@ worker ran or not, then promote SESSION-ID's next queued prompt."
 of its own, :INLINE inside the SUBMIT that admits it (a gate that covers
 naming), NIL never (the test posture).")
 
+(defun sigils-from-wire (object)
+  "A start_turn's sigils -- the sending shell's table of lane name to the one
+character that opened it -- as an alist ((NAME . CHAR) ...); NIL when it sent
+none, and an entry that is no one-character string is dropped."
+  (when (hash-table-p object)
+    (loop for name being the hash-keys of object using (hash-value sigil)
+          when (and (stringp sigil) (= 1 (length sigil)))
+            collect (cons name (char sigil 0)))))
+
 (defun submit (session-id prompt &key steer images command-id invocation source source-id
-                                 (tools nil tools-p))
+                                 (tools nil tools-p) sigils)
   "Put PROMPT into SESSION-ID: the one in-process ingress, which the
-WebSocket start_turn/steer_turn commands are shells over."
+WebSocket start_turn/steer_turn commands are shells over. SIGILS, the shell's
+sigil table as SIGILS-FROM-WIRE reads it, is for a cell's hook around this:
+which character opened which lane in the composer the prompt was written in."
+  (declare (ignore sigils))
   ;; Returns the
   ;; NLK:ACTIVE-INPUT-ADMISSION the kernel recorded — its disposition is
   ;; :STARTED (a worker thread now owns the turn), :QUEUED (parked behind the
@@ -2259,19 +2282,23 @@ the session's selection back."
                                   ;; on, all optional (PIN-START-TURN-TARGET).
                                   (provider :text "provider")
                                   (model :text "model")
-                                  (effort :text "effort"))
+                                  (effort :text "effort")
+                                  ;; The shell's sigil table, for a cell's
+                                  ;; SUBMIT hook (SIGILS-FROM-WIRE).
+                                  (sigils :any "sigils"))
   (:require (and sid prompt) "session_id and non-empty prompt are required")
   (:subscribed "subscribe to the session before starting a turn")
   (:target provider model effort)
-  (:admit "turn.start"))
+  (:admit "turn.start" :sigils (sigils-from-wire sigils)))
 
 (define-sync-command :steer-turn ((prompt :text "prompt")
                                   (images :any "images")
-                                  (expected :string "expected_turn_id"))
+                                  (expected :string "expected_turn_id")
+                                  (sigils :any "sigils"))
   (:require (and sid expected prompt)
             "session_id, expected_turn_id, and non-empty prompt are required")
   (:followed "subscribe to the session, or one it hangs under, before steering a turn")
-  (:admit "turn.steer" :steer expected))
+  (:admit "turn.steer" :steer expected :sigils (sigils-from-wire sigils)))
 
 (define-sync-command :withdraw-prompt ((prompt-id :string "prompt_id"))
   ;; Up on a queued prompt, a steer or a follow-up, from the shell that
@@ -3579,10 +3606,11 @@ a surface that draws one wears (a room's card its edge), NIL for none."
 
 (defvar *slash-effects* nil
   "The effects the caller of the slash line being run performs, as keywords:
-(:CLIPBOARD :DRAFT), and :OPEN where it can open a tab, from a shell; NIL from a caller that names none -- eval,
-a room, the web page -- so a RUN words its text by what will happen.")
+(:CLIPBOARD :DRAFT :DISMISS), and :OPEN where it can open a tab, from a shell;
+NIL from a caller that names none -- eval, a room, the web page -- so a RUN
+words its text by what will happen.")
 
-(defparameter +effect-names+ '("clipboard" "draft" "open")
+(defparameter +effect-names+ '("clipboard" "draft" "dismiss" "open")
   "The effects there are, as a caller names them in POST /api/gateway/slash.")
 
 (defun performed-effects (names)
@@ -4968,15 +4996,21 @@ One thread per folder; none outside a serving gateway."
       (when (and (cell-selected-p cell names)
                  ;; a start declared since the load is taken up here
                  (progn (nlk:note-cell-start cell) (cell-startable-p cell)))
-        (let ((name cell.name))
+        (let ((name cell.name)
+              (started nil))
           (handler-case
-              (let ((stop (funcall cell.start config)))
-                (setf cell.started-p t cell.stop (and (functionp stop) stop))
-                (when cell.refusal
-                  ;; The refusal is over: off the board, and said once.
-                  (setf cell.refusal nil)
-                  (notice nil :key name)
-                  (notice (format nil "cell ~a: started" name))))
+              ;; A start that does not finish -- a signal, a throw -- takes
+              ;; the rows it set with it.
+              (with-cleanup ((unless started (end-cell-rows name)))
+                (let ((stop (let ((nlk:*cell-at-work* (nlk:begin-cell-at-work name)))
+                              (funcall cell.start config))))
+                  (setf started t
+                        cell.started-p t cell.stop (and (functionp stop) stop))
+                  (when cell.refusal
+                    ;; The refusal is over: off the board, and said once.
+                    (setf cell.refusal nil)
+                    (notice nil :key name)
+                    (notice (format nil "cell ~a: started" name)))))
             (error (condition)
               ;; The record keeps the refusal in the words it was made in; the
               ;; board's line names the condition for whoever reads the log.
@@ -4996,12 +5030,21 @@ One thread per folder; none outside a serving gateway."
     (when (cell-selected-p cell names)
       (when cell.started-p
         (nlk:note-phase "stop cell ~a" cell.name)
-        (handler-case (when cell.stop
-                        (funcall cell.stop))
-          (error (condition)
-            (notice (format nil "cell ~a stop signalled: ~a" cell.name condition) :level :warning)))
-        (setf cell.started-p nil
-              cell.stop nil))
+        ;; The stop runs under the start's token, or one of its own for a
+        ;; cell started before tokens, so a row it sets is the cell's too and
+        ;; a clear it makes leaves another cell's. However it ends -- a throw
+        ;; included -- what its ON-STOP left goes and the cell is stopped, so
+        ;; no second stop runs outside a token. The cell is stopped first: the
+        ;; rows' going is a broadcast a :FRAME hook may leave by a throw.
+        (with-cleanup ((setf cell.started-p nil
+                             cell.stop nil)
+                       (end-cell-rows cell.name))
+          (handler-case (when cell.stop
+                          (let ((nlk:*cell-at-work* (or (nlk:cell-at-work cell.name)
+                                                        (nlk:begin-cell-at-work cell.name))))
+                            (funcall cell.stop)))
+            (error (condition)
+              (notice (format nil "cell ~a stop signalled: ~a" cell.name condition) :level :warning)))))
       (when cell.refusal (setf cell.refusal nil) (notice nil :key cell.name)))))
 
 (defun start-cells (&optional names)

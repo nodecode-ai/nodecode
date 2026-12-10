@@ -32,6 +32,42 @@ nodecode 0.1.17+121590a33
 The version comes first and the build label, the commit the release was built from, follows the `+`. An installed build moves to a new release by itself, between turns. `nodecode update` moves it now. See [Updates](updates.mdx).
 
 {/* source: tools/release/publish.sh */}
+## 0.1.23
+
+Linux, macOS (Apple Silicon and Intel) and Windows. Changes since 0.1.22 (`e25449a46`).
+
+- Composer completion lanes and configurable sigils: profiles can remap file completion off `@` via `sigils.json`, cells can register inline composer completion lanes (`/api/gateway/lanes`), and recognised/unresolved lane tokens paint live in the composer without blocking input (#502).
+- Provider and loop-guard accuracy: an endpoint's own listed context window now outranks `models.dev` in both turn budgeting and `/models` while keeping operator overrides on top (#651), and `loop-guard` now reads a model's `models.dev` family before falling back to model-id substrings so renamed models keep their family's guard level (#650).
+- TUI, terminal, and shell reliability: quitting or `SIGHUP` now bypasses a busy worker with bounded teardown joins and blocks on `/dev/tty` instead of 1 ms polling (#664), `sh` replaces UTF-8 lead bytes past `U+10FFFF` with `?` instead of failing with a `TYPE-ERROR` (#641), `!` shell output streams in 4 KB chunks capped at 2,000 characters per line (#582), and the folder walk joins ASCII paths without wide-string copies (#564).
+- Gateway, channels, and cells: timer callbacks reuse a bounded worker pool (#644), supervised-store shells stay attach-only on live/restarting units with jittered reconnects (#645), WebSocket handshake timeouts check deadline identity instead of wall-clock drift (#660), channel setup automatically switches off-by-import `"enabled": false` sections on before starting (#600), completed cell commands can dismiss pickers (#500), cell draft effects enter as pastes (#583), cell status rows clean up with their cell (#580), Google Gemini unsigned first `functionCall` sends `skip_thought_signature_validator` (#528), and `eval` unknown-keyword errors name the callee and accepted keywords (#584).
+- Bundled cells (`bbe46ac69`, plus `619ba15be`): `nodecode-channel-discord` uses pointer-sized words and `size_t` in `dave.lisp` so 32-bit builds compile cleanly (#659, cells#206), `nodecode-goal` ends multi-attempt goals as `failed` instead of `met` when the kept patch fails to apply (cells#202), `nodecode-channel-kit` supervised laps retry on deadline timeouts (#661, cells#207), and `nodecode-chrome` fixes profile refusal and listbox snapshots (cells#204).
+- Older macOS and docs: source builds now work on OS X 10.10 and earlier (`clock_gettime` fallback and `mktemp` templates, #656, #658), and `/docs/cyber` adds Claude Code, Cline, OpenCode, and LiteLLM/UI guides (#642, #653).
+
+{/* source: tools/release/publish.sh */}
+## 0.1.22
+
+Linux, macOS (Apple Silicon and Intel) and Windows. Changes since 0.1.21 (`7f31fef2b`).
+
+- Updated hub cells (such as `nc://claude-code`) now converge live into a running gateway between turns and restart started cells so hooks rebind immediately, schedule a restart when idle if boot state or prior disk drift needs one, refresh behind hub clones during offline `nodecode update`, and follow migrated hub repositories (`nodecode-ai/addons` to `nodecode-ai/cells`) and subfolder moves. Fixes `0.1.18+` users whose gateway kept running older `claude-code` code in memory and hit Anthropic's `Found 5` `cache_control` limit (#636).
+- First-launch setup now surfaces an unresponsive gateway right on the setup sheet instead of hanging on `setting up...`, the footer switches from `setting up...` to `disconnected` once gateway sync fails, and unresponsive-gateway wording in the TUI banner, `nodecode gateway status`, and `/gateway` is tightened and profile-aware (#634, #635).
+- Channel kit and Discord cells (`01ba679`): bot mentions (`@BotName`, `<@id>`) and wake words quoted inside inline code spans or fenced code blocks no longer wake bots or rewrite into live mentions, a bot only joins a Discord thread after opening it, answering in it, or running a command there (and stops when removed), and parallel table renders no longer collide on temp filenames (#629, #630, #631).
+- Docs updates: `/docs/cyber` adds `CLAUDE_CODE_MAX_CONTEXT_TOKENS=1048576` and `CLAUDE_CODE_AUTO_MODE_SERVER=0` to the Claude Code block so Cyber v1 starts without a model warning or held auto-mode tool call (#637), and `/docs/pricing` reflects Saturday-Sunday weekend pricing (#632) and the 6-declines-per-hour checkout limit (#633).
+
+{/* source: tools/release/publish.sh */}
+## 0.1.21
+
+Linux, macOS (Apple Silicon and Intel) and Windows. Changes since 0.1.20 (`cd3f6f56f`).
+
+- Sign-in to `nodecode.ai` now retries temporary DNS failures (`EAI_AGAIN` / WinHTTP `12007`) inside one monotonic timeout budget, waits out brief outages while you approve in the browser, answers HTTP `502` with plain-English wording instead of a raw Lisp condition under `400`, gives the shell read-timeout headroom over the claim budget, and fits the setup error whole on 80-column terminals (#622, #624, #627).
+- Windows WinHTTP failures below HTTP (name resolution, connection refused/reset, timeouts, and refused TLS handshakes) now map into the transport failure vocabulary so retries and error messages match Linux and macOS (#624).
+- Frozen or unresponsive gateways are now detected and recoverable: `nodecode gateway` reports `on, but not answering` instead of `serving`, WebSocket handshakes in the shell, RPC, ACP, and provider streams are bounded to 10 s instead of stalling on `setting up...`, and `gateway restart`/`off` escalate past a wedged process (#619).
+- Workspace snapshot stores no longer stage a nodecode home or profile directory, sweep orphaned temporary pack files left by interrupted repacks, and `gateway restart` preserves the service unit's working folder (#625).
+- Windows stdio severance now keeps SBCL's standard stream handles intact across descriptor moves, fixing intermittent handle errors during headless restarts and profile switches (#626).
+- Held command exit wakes now stamp their deadline before arming their timer, fixing a race under load where a held wake could miss firing (#618).
+- Source builds on SBCL 2.6.10 and 2.6.11 now compile cleanly across Linux, macOS, and Windows: terminal size reads via `sb-posix:ioctl` (#616), cell name conflicts read via `sb-impl` (#617), and Windows cell layer compile cleanup is guarded (#621).
+- Release archives now publish to Bunny Storage without restarting the web container, and `/docs/install` and `/docs/cyber` add official package manager, SDK, and editor plugin links (#609, #610, #611, #612).
+
+{/* source: tools/release/publish.sh */}
 ## 0.1.20
 
 Linux, macOS (Apple Silicon and Intel) and Windows. Changes since 0.1.19 (`c4e35b465`).
