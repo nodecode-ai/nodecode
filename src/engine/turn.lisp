@@ -92,9 +92,9 @@ a verb the organism grows for itself is pushed here to be found.")
 (defparameter *help-topics*
   '((:eval "evals, sh, strings, files" . "The snippet. A snippet is one or more forms, evaluated in order; several print one => line each, and a failing form names itself (ERROR in form i of n) while the forms before it stand - do not run them again. Only the last value prints in full: an earlier one gets one line, a multi-line value its first, and the cut names (nth K /). A multi-line string prints raw under a [text: N lines, M characters] header, no quotes and no escapes, the way a file reads. In your next snippet * is this snippet's last value, ** and *** the two snippets' before, / the list of this snippet's values one per form, // and /// the two snippets' before: a value a result cut is whole there, and each cut names the form that reads it. Parens a multi-line snippet leaves open are closed by its indentation, and the result's first line says what was closed; a one-line snippet left open is refused, since a closer at its end would move what follows inside - close it yourself, or write the snippet across lines with ordinary indentation. What SBCL's compiler sees before a form runs - a wrong argument count, an undefined name, a misused literal - leads the result as a [warning: ...] line; the form still ran.
 
-Background evaluations. A form still running when yield_time_ms closes (default 10000, at most 600000) keeps evaluating in the background, never killed: the call answers {\"status\":\"running\",\"eval_id\":N} with the output so far, and as shell_output what its (sh ...) child has written: a command's capture is otherwise its value, read at its exit. Do not wait for it: go on with anything else, or end your turn - when it exits, the harness reads it for you with an (eval-status N) call carrying the rest of its output and its value: in this turn, after the calls running then, or, once the turn has ended, in a turn that wakes this session. (eval-status N) is one non-blocking look at the output since the last look, :shell-output in it what its (sh ...) child wrote since then. (list-evals) lists this image's evaluations, those other sessions started included. (eval-interrupt N) aborts one, (eval-interrupt N :force t) if it traps the abort. (eval-await N) parks until new output or the exit ((eval-await N :until-exit t) the exit alone), at most the calling snippet's yield_time_ms (10000 when unset), and only when a short wait beats ending the turn - never park a long window, and never poll with a shell sleep.
+Background evaluations. A form still running when yield_time_ms closes (default 30000, at most 600000) keeps evaluating in the background, never killed: the call answers {\"status\":\"running\",\"eval_id\":N} with the output so far, and as shell_output what its (sh ...) child has written: a command's capture is otherwise its value, read at its exit. Do not wait for it: go on with anything else, or end your turn - when it exits, the harness reads it for you with an (eval-status N) call carrying the rest of its output and its value: in this turn, after the calls running then, or, once the turn has ended, in a turn that wakes this session. (eval-status N) is one non-blocking look at the output since the last look, :shell-output in it what its (sh ...) child wrote since then. (list-evals) lists this image's evaluations, those other sessions started included. (eval-interrupt N) aborts one, (eval-interrupt N :force t) if it traps the abort. (eval-await N) parks until new output or the exit ((eval-await N :until-exit t) the exit alone), at most the calling snippet's yield_time_ms (30000 when unset), and only when a short wait beats ending the turn - never park a long window, and never poll with a shell sleep.
 
-sh. (sh \"cmd\") runs a string through bash -c where the machine has bash - /bin/sh otherwise, Git's sh.exe on Windows - in the session's folder ((sh \"cmd\" :directory \"dir\") elsewhere); a list is argv with no shell: (sh (list \"git\" \"commit\" \"-m\" ($ \"msg\"))). Stdin is empty, so a program that reads it sees end of file; a heredoc in the command feeds it. stdout and stderr arrive merged, with a final [exit N] line when the status is not 0; output past the capture limit is cut and says so. Any other child process reaches you only through Lisp streams - (sh ...), or :output :string or *standard-output* to run-program; this process's own file descriptors 0-2 go to a log neither you nor the operator sees, so never write to one, as (make-fd-stream 1) would.
+sh. (sh \"cmd\") runs a string through bash -c where the machine has bash - /bin/sh otherwise, Git's sh.exe on Windows - in the session's folder ((sh \"cmd\" :directory \"dir\") elsewhere); a list is argv with no shell: (sh (list \"git\" \"commit\" \"-m\" ($ \"msg\"))). Stdin is empty, so a program that reads it sees end of file; a heredoc in the command feeds it. stdout and stderr arrive merged, with a final [exit N] line when the status is not 0; output past the capture limit is cut and says so. Its only keywords are :directory and :timeout (seconds): there is no :limit, since the capture limit and the result cut already bound what you see - slice a long output with head, tail or sed -n. Any other child process reaches you only through Lisp streams - (sh ...), or :output :string or *standard-output* to run-program; this process's own file descriptors 0-2 go to a log neither you nor the operator sees, so never write to one, as (make-fd-stream 1) would.
 
 Literal text. strings {\"name\": \"...\"} beside the form, read inside it as ($ \"name\"), arrives exact, JSON escaping only; ($ \"name\") takes an entry's name, never the text itself. In a Lisp string a backslash only escapes the next character - \"\\n\" would read as n, \"\\|\" as | - so a snippet holding an escape the reader does not have is refused before anything runs. So text dense with backslashes, double quotes or newlines never tunnels through a Lisp string, nor through a shell heredoc written into the form: edit's old and new, file bodies, source, a note's or a prompt's body, and a whole shell command carrying a heredoc, (sh ($ \"script\")), all go in strings - or into the form itself as raw text: #>END ends its line, the text is every line after it up to one that starts with END, read exactly with nothing escaped, and what follows END on that line reads on: (write-file \"a.py\" #>PY, the file's lines, then PY).
 
@@ -2081,13 +2081,64 @@ error, as \"name key\" strings, bound per snippet by EVAL-FORM-PRINTED and
 named on the error text.")
 
 (defvar *arity-callee* nil
-  "(CONDITION . NAME): the innermost frame when CONDITION, an argument-count
-error, was signalled — the function that refused the call — captured
-before the stack unwinds, bound per snippet by EVAL-FORM-PRINTED. SBCL's
-report says \"invalid number of arguments: 4\" and nothing else; without
-this, the function that refused the call would be unnamed.")
+  "(CONDITION . TEXT): the innermost frame when CONDITION, an argument-count
+error or an unknown keyword, was signalled — the function that refused the
+call, and for an unknown keyword the keywords it takes — captured before the
+stack unwinds, bound per snippet by EVAL-FORM-PRINTED. SBCL's report says
+\"invalid number of arguments: 4\" or \"Unknown &KEY argument: :LIMIT\" and
+nothing else; without this, the function that refused the call would be
+unnamed.")
 
 (defun arity-error-p (condition)
+  "CONDITION refuses a call's arguments: a wrong count, or a keyword the
+callee does not take."
+  (or (typep condition 'sb-ext:unknown-keyword-argument)
+      (arg-count-error-p condition)))
+
+(defun accepted-keywords (name refused)
+  "The keywords function NAME takes, as \":a, :b\" (a key that is not a keyword
+as 'key), \"none\", or NIL when that is not known: NAME's lambda list
+unreadable, without &KEY, or open to any key (&ALLOW-OTHER-KEYS), or naming
+REFUSED itself — then the frame read is not the function that refused it,
+as when a local function is compiled into its caller. SBCL's report names
+only the refused keyword, so a caller that guessed one has nothing to go on
+unless the keys it may use are named."
+  (let ((lambda-list (and (symbolp name) (fboundp name)
+                          (ignore-errors
+                           (uiop:symbol-call :sb-introspect :function-lambda-list name)))))
+    (when (and (consp lambda-list)
+               (member '&key lambda-list)
+               (not (member '&allow-other-keys lambda-list)))
+      ;; Each key as (NAME . KEYWORDP): a plain or (VAR INIT) parameter is
+      ;; the keyword of its name; ((KEY VAR) INIT) is KEY, any symbol.
+      (let ((keys (loop for item in (rest (member '&key lambda-list))
+                        until (member item lambda-list-keywords)
+                        collect (let ((spec (if (consp item) (first item) item)))
+                                  (if (consp spec)
+                                      (cons (symbol-name (first spec)) (keywordp (first spec)))
+                                      (cons (symbol-name spec) t))))))
+        (unless (and (symbolp refused)
+                     (find-if (lambda (key)
+                                (and (string= (car key) (symbol-name refused))
+                                     (eq (cdr key) (keywordp refused))))
+                              keys))
+          (if keys
+              (format nil "~{~a~^, ~}"
+                      (mapcar (lambda (key)
+                                (format nil "~a~(~a~)" (if (cdr key) ":" "'") (car key)))
+                              keys))
+              "none"))))))
+
+(defun signalling-frame-name-p (name)
+  "Whether NAME, a frame's function, is NOTE-ARITY-CALLEE itself or one of the
+frames that signal a condition from Lisp -- ERROR, CERROR, SIGNAL and SBCL's
+%SIGNAL -- rather than the function that refused a call."
+  (and name (symbolp name)
+       (member name (list 'note-arity-callee 'error 'cerror 'signal
+                          (find-symbol "%SIGNAL" '#:sb-kernel)))
+       t))
+
+(defun arg-count-error-p (condition)
   (and (typep condition 'sb-int:simple-program-error)
        (let ((control (simple-condition-format-control condition)))
          (and (stringp control)
@@ -2105,9 +2156,19 @@ is still on the stack. Declines, so the snippet's own arm still answers."
                    (sb-debug:map-backtrace
                     (lambda (frame)
                       (when-let (name (ignore-errors (sb-debug::frame-call frame)))
-                        (return-from found
-                          (nlk:clip (let ((*print-pretty* nil)) (princ-to-string name)) 90))))
-                    :count 3)
+                        ;; A condition signalled from Lisp, (error 'x ...), has
+                        ;; this handler and the signalling frames above the
+                        ;; function that signalled it.
+                        (unless (signalling-frame-name-p name)
+                          (return-from found
+                            (nlk:clip (let ((*print-pretty* nil))
+                                        (format nil "~a~@[, whose keywords are ~a~]"
+                                                (princ-to-string name)
+                                                (and (typep condition 'sb-ext:unknown-keyword-argument)
+                                                     (accepted-keywords
+                                                      name (sb-ext:unknown-keyword-argument-name condition)))))
+                                      160)))))
+                    :count 8)
                    nil))))))
 
 (defun unwind-snippet-hooks (before)
@@ -2169,7 +2230,7 @@ value — the caller prints it, briefly or in full by its place in the snippet."
                                      (pushnew (princ-to-string w) warnings :test #'string=)))
                                  (when (find-restart 'muffle-warning w)
                                    (muffle-warning w))))
-                             (sb-int:simple-program-error #'note-arity-callee))
+                             (program-error #'note-arity-callee))
                           ;; What the form did beyond the image, read off
                           ;; its own thread: the watch rule (WATCHED-TEXT).
                           (let ((io (thread-io-calls)))
@@ -2739,6 +2800,14 @@ separate turn.usage fact owns here. The round index rides *PROVIDER-ROUND*."
          ;; Whether this round's images were already withheld: the
          ;; withholding runs once, and a second failure is the lane's.
          (images-withheld-p nil)
+         ;; Whether this round already forgot the estimate's measured ratio
+         ;; to get past our own refusal: once, and a second is the window's.
+         (calibration-forgotten-p nil)
+         ;; The internal real time this round's current streak of failures to
+         ;; reach its host began, and whether the round is past its request
+         ;; budget waiting that lost path out (WAITS-OUT-LOST-PATH-P).
+         (lost-path-since nil)
+         (waiting-out-path-p nil)
          ;; How many times a refusal taught the lane how to ask this round
          ;; (RESEND-RELEARNED).
          (relearnings 0)
@@ -3301,21 +3370,28 @@ did not say."
                 ;; context-window floor, and the prompt as the server's own
                 ;; tokenizer counted it is what the next request's estimate is
                 ;; anchored on (OBSERVE-CONTEXT-ESTIMATE).
-                ;; Every lane normalizes INPUT to cache-exclusive with CACHED
-                ;; disjoint, so input+cached is the full prompt when input is
-                ;; reported; total-output is the fallback (a lane-derived
-                ;; total may be cache-exclusive, which only under-measures —
-                ;; safe for a floor, corrected here for the ratio).
+                ;; Every lane normalizes INPUT to cache-exclusive, with CACHED
+                ;; (read from the cache) and CACHE-WRITE (written to it)
+                ;; disjoint beside it, so their sum is the full prompt when
+                ;; input is reported: an Anthropic round that writes the
+                ;; cache reports input 2, read 2012, written 150000, and
+                ;; input+read alone measured a 150k prompt at 2k.
+                ;; Total-output is the fallback. A lane-derived total may be
+                ;; cache-exclusive (Anthropic's is input+output), so the
+                ;; floor is the larger of it and the full prompt plus the
+                ;; output: what the server processed in this one request.
                 (when (and (integerp total) (plusp total)
                            (nlk:store-open-p))
-                  (nlk:observe-context-window-floor provider-id model-id total)
-                  (let ((input usage.input-tokens) (cached usage.cached-input-tokens))
-                    (observe-context-estimate
-                     provider-id model-id
-                     (compiled-context-estimated-tokens context)
-                     (cond ((integerp input) (max 1 (+ input (or cached 0))))
-                           ((integerp output) (max 1 (- total output)))
-                           (t total)))))
+                  (let* ((input usage.input-tokens) (cached usage.cached-input-tokens)
+                         (written usage.cache-write-tokens)
+                         (prompt (cond ((integerp input) (max 1 (+ input (or cached 0) (or written 0))))
+                                       ((integerp output) (max 1 (- total output)))
+                                       (t total))))
+                    (nlk:observe-context-window-floor provider-id model-id
+                                                      (max total (+ prompt (or output 0))))
+                    (observe-context-estimate provider-id model-id
+                                              (compiled-context-estimated-tokens context)
+                                              prompt)))
                 ;; A context-edge length cut is a failed attempt, not durable
                 ;; history: the truncated message (and any half-written tool
                 ;; call in it) is discarded, its real spend bills as a voided
@@ -3419,11 +3495,13 @@ did not say."
                        (setf *previous-request-json* request-json)
                        ;; The cache entry this request wrote or read lives
                        ;; minutes: keep it alive until the next round comes.
+                       ;; Its lifetime runs from when the request went out.
                        (arm-cache-warming :session-id (nlk:durable-turn-session-id *current-durable-turn*)
                                           :turn *current-durable-turn*
                                           :lane lane.stream-symbol :context request-context
                                           :request-json request-json :usage usage
-                                          :provider provider-id :model model-id)))
+                                          :provider provider-id :model model-id
+                                          :sent-ms cadence.sent-ms)))
                     ;; The context rides out as a fifth value: a failover
                     ;; this call performed must hold for the turn's later
                     ;; rounds — the next turn re-snapshots the selection.
@@ -3439,12 +3517,31 @@ did not say."
             ;; A refusal that says how the request should have asked goes
             ;; first: the images arm would read it as theirs.
             ((resend-relearned e) nil)
+            ;; Our own refusal, when only the measured ratio fills the window
+            ;; (FORGET-CALIBRATION-FILLING-WINDOW): the request fits at its
+            ;; chars/4 estimate, and the ratio is measured again only after a
+            ;; round the server answered, which a refusal never sends. If it
+            ;; stood, every later request of this model would meet the same
+            ;; ratio, in every session, until the image restarts (one lane's
+            ;; whole-turn usage read as one request's set it at 168x). The
+            ;; ratio is forgotten once and the round goes: the answer measures
+            ;; it anew, and a request truly over the window meets the
+            ;; server's rejection and the overflow arm below. Before the
+            ;; images arm: an image is not what fills a window the request
+            ;; fits at its own estimate, images included.
+            ((and (typep e 'provider-no-output-room)
+                  (not calibration-forgotten-p)
+                  (setf calibration-forgotten-p (forget-calibration-filling-window context)))
+             (note-phase "output-room status=recalibrated forgot-ratio=~,2f estimate=~d"
+                         calibration-forgotten-p (compiled-context-estimated-tokens context))
+             (rerun-at-once e (format nil "dropped a ~,1fx correction to the prompt estimate after: ~a"
+                                      calibration-forgotten-p (provider-error-detail e))))
             ;; A request that carried images is re-sent without them first:
             ;; a configuration that names no wire is not the images' fault,
-            ;; nor an address nothing listens on, nor a second failure of the
-            ;; same round.
+            ;; nor an address nothing listens on, nor a host the request never
+            ;; reached, nor a second failure of the same round.
             ((and (not images-withheld-p)
-                  (not (typep e '(or provider-config-error provider-connection-refused)))
+                  (not (typep e '(or provider-config-error provider-connection-refused provider-path-down)))
                   (withhold-images-and-retarget e))
              (setf images-withheld-p t))
             ;; Before the overflow arm, which it would otherwise match on
@@ -3460,8 +3557,7 @@ did not say."
              ;; over its window, and our calibrated estimate of it bounds
              ;; the window from above (estimate-grade — a later proven
              ;; floor beats it).
-             (when (nlk:store-open-p)
-               (nlk:observe-context-window-ceiling config.provider config.model (max 1 (scaled-estimate))))
+             (observe-context-window-rejection config (max 1 (scaled-estimate)))
              ;; One shared recovery step (terminal turn, else live-turn
              ;; rounds); nothing evictable means the rejection stands.
              ;; Step until it fits, not once: with an unknown window the
@@ -3498,6 +3594,15 @@ did not say."
                (seal-streamed-attempt (provider-error-detail e) "stood")
                (amend-terminal-failover-note e)
                (error e))
+             ;; A lost path's clock starts at its first failure and stops at
+             ;; any other: a host that resolves again and then fails is no
+             ;; longer the outage, and the budget the wait spent is its own
+             ;; again.
+             (setf lost-path-since (and (typep e 'provider-path-down)
+                                        (or lost-path-since (get-internal-real-time))))
+             (when (and waiting-out-path-p (null lost-path-since))
+               (setf waiting-out-path-p nil
+                     request-retries-used 0))
              ;; Route the failure to its budget by capture scope: :request
              ;; failures spend the per-stream-attempt request budget, every
              ;; other scope spends the stream budget and refills the request
@@ -3524,15 +3629,26 @@ did not say."
                                      (past-rerun-ceiling-p)))
                     ;; A refused connection spends the request budget at once:
                     ;; nothing listens there, and the next attempt hears the same.
-                    (exhausted (or (typep e 'provider-connection-refused) (>= used limit))))
+                    (exhausted (or (typep e 'provider-connection-refused) (>= used limit)))
+                    ;; Past the budget, a host that answered before and now
+                    ;; cannot be reached is the machine's network gone, not
+                    ;; the request: the round waits for it to come back, up
+                    ;; to *LOST-PATH-PATIENCE*, rather than losing the turn.
+                    (waiting (and exhausted (waits-out-lost-path-p e lost-path-since))))
                (cond
-                 ((and exhausted (try-fallback e))
+                 ;; The chain is asked once, when the budget is first spent:
+                 ;; a candidate on another host may still be reached.
+                 ((and exhausted (not waiting-out-path-p) (try-fallback e))
                   ;; The chain took the round: the failed attempt is sealed
                   ;; by the fallback itself (disposition rerun), the loop
                   ;; re-runs against the candidate, and the ladder below is
                   ;; NOT walked — no retry fact, no counters, no sleep.
                   nil)
-                 (exhausted
+                 ((and exhausted (not waiting))
+                  (when waiting-out-path-p
+                    (setf (provider-error-note e)
+                          (format nil "(the network path stayed down through a ~d-minute wait)"
+                                  (round *lost-path-patience* 60))))
                   ;; An exhausted budget keeps its last attempt too — and
                   ;; the failure says what survived.
                   (seal-streamed-attempt (provider-error-detail e) "stood")
@@ -3550,13 +3666,18 @@ did not say."
                       (seal-streamed-attempt (provider-error-detail e)
                                              (if continue-p "continued" "rerun"))
                     (when continue-p (extend-seal text thinking)))
-                  (let ((delay (provider-retry-delay
-                                (1+ used)
-                                config.retry-base-delay
-                                :retry-after (provider-error-retry-after e)
-                                :status (provider-error-status e))))
+                  ;; A wait past the budget has no limit to count down to:
+                  ;; its retries read `retry 6 in 15s', never `6 of 4'.
+                  (when waiting (setf waiting-out-path-p t))
+                  (let ((delay (if waiting
+                                   (lost-path-retry-delay lost-path-since)
+                                   (provider-retry-delay
+                                    (1+ used)
+                                    config.retry-base-delay
+                                    :retry-after (provider-error-retry-after e)
+                                    :status (provider-error-status e)))))
                     (announce-retry e scope delay (provider-error-detail e)
-                                    (1+ used) limit (and continue-p t))
+                                    (1+ used) (unless waiting limit) (and continue-p t))
                     (if request-p
                         (incf request-retries-used)
                         (setf stream-attempt (1+ stream-attempt)
@@ -3722,18 +3843,25 @@ it there."
   (receipt "calls" (json-object "verb" verb :opt "source" (receipt-source source))))
 
 ;;; --- the round's calls ---------------------------------------------------
-;;; A round's calls run one after another in model order, each body on the
-;;; turn thread: a call's fact, then its result fact, then the next call's —
-;;; the one shape the wire fold pairs and every provider accepts. One
-;;; workspace bracket per call: the diff document rides its result, the
-;;; checkpoint anchors that post-tree.
+;;; A round's calls answer in model order. Most rounds run them one after
+;;; another, each body on the turn thread: a call's fact, then its result
+;;; fact, then the next call's. One workspace bracket per call: the diff
+;;; document rides its result, the checkpoint anchors that post-tree.
+;;;
+;;; A round of two or more calls that may all overlap (CONCURRENT-ROUND-P)
+;;; runs them at once instead, each body on a worker thread of its own
+;;; (RUN-CONCURRENT-TOOL-CALLS): every call's fact first, one workspace
+;;; bracket around them all, then every result in model order. Both shapes
+;;; fold on the wire, which pairs a result with its call by id.
 
 (defstruct (tool-run (:conc-name run-))
   "One call of a round through its dispatch: what preflight decoded, what
-the body answered and whether it failed, and whether its result fact is
-durable yet. Live-only."
+the body answered and whether it failed, and whether its call and result
+facts are durable yet. A call that runs on a worker thread keeps the
+thread and how its body ended (OUTCOME). Live-only."
   call-id name raw-arguments entry arguments refusal
-  text settle metadata failed duration-ms closed started)
+  text settle metadata failed duration-ms opened closed started
+  worker outcome)
 
 (nlk:access (run tool-run))
 
@@ -3762,7 +3890,8 @@ call may run."
                                     (*tool-result-metadata* nil)
                                     (*tool-call-failed* nil)
                                     (*executing-tool-call-id* run.call-id))
-  "Run RUN's tool body on the current thread, the turn thread, and keep what
+  "Run RUN's tool body on the current thread - the turn thread, or the call's
+worker when its round runs at once (RUN-CONCURRENT-TOOL-CALLS) - and keep what
 it answered: the TEXT, the
 SETTLE thunk a body may return as its second value, the metadata the body
 attached, whether it failed, and the measured wall time. The body is a
@@ -3828,6 +3957,21 @@ aside; a cancel raised in it is the turn's unwind."
       (setf run.metadata (and (hash-table-p *tool-result-metadata*)
                                     *tool-result-metadata*)
             run.failed *tool-call-failed*))))
+
+(defun record-cut-call (run turn)
+  "Close RUN, a call of TURN whose fact is durable, as a call the turn's
+unwind cut before its reply recorded: `interrupted by user' as its result."
+  ;; The model reads the words; the card, who stopped the call and what it
+  ;; had written by then (CALL-STOP-DOCUMENT).
+  (nlk:record-tool-result turn run.call-id run.name
+                          ;; under what its shell had written by then, as a
+                          ;; terminal shows it above the stop
+                          (format nil "~@[~a~&~]interrupted by user"
+                                  (call-stop-shell-tail run.call-id))
+                          :metadata (when-let (stop (call-stop-document
+                                                     turn run.call-id run.started))
+                                      (json-object "stopped" stop)))
+  (setf run.closed t))
 
 (defun run-tool-call (run turn)
   "Run one call of the round and answer its tool message: its call fact, its
@@ -3934,17 +4078,303 @@ recovery closes those (RECOVER-INTERRUPTED-TURNS)."
     ;; an unanswered call. The turn is still open here; RUN's handler ends it
     ;; after this unwind.
     (when (and turn (not run.closed))
-      ;; The model reads the words; the card, who stopped the call and what
-      ;; it had written by then (CALL-STOP-DOCUMENT).
-      (ignore-errors
-       (nlk:record-tool-result turn run.call-id run.name
-                               ;; under what its shell had written by then,
-                               ;; as a terminal shows it above the stop
-                               (format nil "~@[~a~&~]interrupted by user"
-                                       (call-stop-shell-tail run.call-id))
-                               :metadata (when-let (stop (call-stop-document
-                                                          turn run.call-id run.started))
-                                           (json-object "stopped" stop))))
+      (ignore-errors (record-cut-call run turn))
+      (ignore-errors (notify-turn-facts-committed)))))
+
+;;; --- a round's calls at once -------------------------------------------
+;;; Providers are asked for parallel calls on every request, and a round
+;;; that carries two long calls would otherwise hold the second behind the
+;;; first. A round runs at once when it has two or more calls preflight let
+;;; through and every one of them is a call that may overlap its siblings:
+;;; a tool listed in *CONCURRENT-TOOLS* whose gate passes the call's
+;;; arguments. Anything else keeps the sequential shape, whole: a round is
+;;; never split, so a call that must run alone also runs after everything
+;;; the model put ahead of it and before everything it put behind.
+;;;
+;;; Facts stay on the turn thread. The workers run bodies only (RUN-TOOL-BODY)
+;;; and record nothing: every call fact lands in model order before the
+;;; first worker starts, every result fact in model order after the last
+;;; one ended. A cancel reaches every worker by itself, since each body is a
+;;; cancellable-wait region of its own thread, and whatever unwinds the
+;;; round closes every call whose fact landed.
+
+(defparameter *concurrent-tools*
+  (list (cons "eval" 'eval-call-may-overlap-p))
+  "(NAME . GATE) for each tool whose calls may run at once with the other
+calls of their round, each body on a worker thread of its own: GATE T for a
+tool every call of which may, else a function of a call's decoded arguments
+answering true when that call may. A tool runs only on the turn thread until
+it is listed here, so a tool a cell registers is never run beside its
+siblings unless it says it can be.")
+
+(defparameter *serial-eval-operators*
+  '("CONTEXT" "HOOK" "UNHOOK" "REVERT" "CONFIG-SET" "SELECT-MODEL" "SELECT-EFFORT"
+    "RESTART-CELLS" "NEW-CELL" "MOVE-TO-CELL" "FOLD-CELL"
+    "LOAD" "REQUIRE" "COMPILE-FILE" "LOAD-SYSTEM" "QUICKLOAD")
+  "Names of the operators an eval snippet runs alone for, beside every
+operator named DEF...: each rewrites state the snippets after it read -
+the session's context, the hook chains, the image's defaults, its cells,
+its code - so a snippet calling one keeps its round sequential.")
+
+(defparameter *snippet-history-names* '("*" "**" "***" "/" "//" "///")
+  "The REPL history variables a snippet reads its predecessors' values by.
+In a round that runs at once every snippet reads the history the round
+started with, so one that names any of them keeps its round sequential.")
+
+(defun serial-snippet-p (text &aux (pending (snippet-forms text))
+                                   (seen (make-hash-table :test #'eq)))
+  "True when the eval snippet TEXT must not overlap the other calls of its
+round: one of its forms calls a definer or an operator of
+*SERIAL-EVAL-OPERATORS*, or reads the snippet history in value position
+(*SNIPPET-HISTORY-NAMES*). TEXT is read as the eval tool reads it
+(SNIPPET-FORMS), so a text that does not read runs nothing and is not
+serial."
+  ;; A walk of the read forms, not of their expansion: an operator a macro
+  ;; hides is not seen. The walk is iterative and keeps every cons it
+  ;; visited, since the reader builds circular and arbitrarily deep
+  ;; structure as readily as forms. Quoted data is skipped, a #'NAME too; a
+  ;; backquote's unquoted forms are walked.
+  (flet ((serial-operator-p (symbol &aux (name (symbol-name symbol)))
+           (or (and (> (length name) 3) (string= "DEF" name :end2 3))
+               (member name *serial-eval-operators* :test #'string=))))
+    (loop
+      (when (null pending) (return nil))
+      (let ((form (pop pending)))
+        (typecase form
+          (symbol
+           (when (member (symbol-name form) *snippet-history-names* :test #'string=)
+             (return t)))
+          (sb-impl::comma (push (sb-impl::comma-expr form) pending))
+          (cons
+           (unless (gethash form seen)
+             (setf (gethash form seen) t)
+             (let ((head (car form)))
+               (if (symbolp head)
+                   (when (serial-operator-p head) (return t))
+                   (push head pending))
+               (unless (eq head 'quote)
+                 (loop for tail = (cdr form) then (cdr tail)
+                       while (consp tail)
+                       until (gethash tail seen)
+                       do (setf (gethash tail seen) t)
+                          (unless (and (eq head 'function) (symbolp (car tail)))
+                            (push (car tail) pending))
+                       finally (when (and tail (atom tail)) (push tail pending))))))))))))
+
+(defun eval-call-may-overlap-p (arguments &aux (form (and (hash-table-p arguments)
+                                                         (gethash "form" arguments))))
+  "The eval tool's gate in *CONCURRENT-TOOLS*: true when the call's form is
+text and not a snippet that must run alone (SERIAL-SNIPPET-P)."
+  ;; Every eval form already evaluates on a thread of its own (exec.lisp
+  ;; BACKGROUND-CAPABLE-EVAL), against a private copy of the snippet
+  ;; history, so two of them at once share what a backgrounded one shares
+  ;; with the calls after it today.
+  (and (stringp form) (not (serial-snippet-p form))))
+
+(defun concurrent-call-p (run &aux (gate (cdr (assoc run.name *concurrent-tools*
+                                                     :test #'string=))))
+  "True when RUN, a call preflight let through, may run at once with the
+other calls of its round (*CONCURRENT-TOOLS*). A gate that signals says no."
+  (and gate (or (eq gate t) (ignore-errors (funcall gate run.arguments))) t))
+
+(defun concurrent-round-p (runs &aux (runnable (remove-if #'run-refusal runs)))
+  "True when RUNS, a round's calls after preflight and metering, run at
+once: two or more of them may run, and every one that may run may overlap
+the others (CONCURRENT-CALL-P). A round of one runnable call, refused calls
+aside, keeps the turn thread and spawns nothing."
+  (and (rest runnable) (every #'concurrent-call-p runnable)))
+
+(defparameter *tool-worker-specials*
+  '(*current-durable-turn* *live-turn* *provider-round* nlk:*caller-frames*
+    *provider* *model* *reasoning-effort* *default-target-shadowed*
+    *previous-request-json* *request-bodies-cap* *turn-tools* *tool-choice*
+    *refusal-hold* *retry-base-delay*
+    *package* *readtable* *standard-output* *error-output* *trace-output*)
+  "The turn thread's bindings a round's worker thread runs its body under:
+the turn and its live meter, the round, the stack the round was dispatched
+from, the session's target and tool offer, and the reader, package and
+streams. A new thread starts with none of them (BT2:MAKE-THREAD). The
+bindings a body makes for itself (*EXECUTING-TOOL-CALL-ID*, the result
+metadata, the failure flag) it makes on the worker, as RUN-TOOL-BODY does
+on the turn thread.")
+
+(defvar *tool-worker-stop* nil
+  "On a round's worker thread, while its body runs, the catch tag the
+round's unwind throws it to (STOP-TOOL-WORKER); NIL everywhere else.")
+
+(defun stop-tool-worker ()
+  "Unwind the round's worker thread this runs on to the end of its body,
+when it is still inside one: the interruption a round's unwind sends the
+workers it did not wait for."
+  (when *tool-worker-stop* (throw *tool-worker-stop* :stopped)))
+
+(defun spawn-tool-worker (run turn symbols bound)
+  "Start RUN's body (RUN-TOOL-BODY) on a worker thread of its own, SYMBOLS
+bound to BOUND, their values, there, and keep the thread on RUN. How the body ended lands
+on RUN's OUTCOME: :DONE when it answered, an error it signalled answered
+as its failed text the way the turn thread would have; the cancel condition
+it unwound on; or :STOPPED when its round's unwind stopped it."
+  ;; The worker records no fact and flushes none: the turn's fact hook and
+  ;; part projector are the turn thread's (the gateway binds them there).
+  (setf run.worker
+        (spawn (format nil "tool ~a" (if (string= run.call-id "") run.name run.call-id))
+          (progv symbols bound
+            (let ((*turn-fact-committed-fn* nil)
+                  (*turn-part-fn* nil)
+                  (tag (list :stop)))
+              (setf run.outcome
+                    (catch tag
+                      (let ((*tool-worker-stop* tag))
+                        (handler-case (progn (run-tool-body run turn) :done)
+                          (nlk:turn-cancelled-condition (c) c)
+                          ;; RUN-TOOL-BODY answers an ERROR itself; what
+                          ;; is left would end the thread, and with it the
+                          ;; call's reply.
+                          (serious-condition (c)
+                            (setf run.text (format nil "ERROR: ~a: ~a" (type-of c) c)
+                                  run.settle nil
+                                  run.failed t)
+                            :done))))))))))
+
+(defun join-tool-worker (run &optional timeout
+                         &aux (thread (bt2:thread-native-thread run.worker)))
+  "Wait for RUN's worker thread to end, at most TIMEOUT seconds when given.
+=> true when it has ended."
+  (sb-thread:join-thread thread :default nil :timeout timeout)
+  (not (sb-thread:thread-alive-p thread)))
+
+(defun close-unanswered-call (run turn)
+  "Close RUN, a call of TURN's round run at once whose fact is durable and
+whose reply never recorded: a refused call by its refusal, a call whose
+body finished by its own answer, any other by RECORD-CUT-CALL."
+  (cond (run.refusal
+         (nlk:record-tool-result turn run.call-id run.name run.refusal :failed t)
+         (setf run.closed t))
+        ((eq run.outcome :done)
+         (ignore-errors (settle-tool-run run))
+         (nlk:record-tool-result turn run.call-id run.name run.text
+                                 :duration-ms run.duration-ms
+                                 :failed run.failed
+                                 :metadata (spend-metadata run.metadata))
+         (setf run.closed t))
+        (t (record-cut-call run turn))))
+
+(defun run-concurrent-tool-calls (runs turn &aux (runnable (remove-if #'run-refusal runs)))
+  "Run the round's RUNS at once and answer their tool messages in model
+order (CONCURRENT-ROUND-P says when): every call's fact in model order, one
+workspace bracket around the round, each runnable body on a worker thread of
+its own (SPAWN-TOOL-WORKER) and all of them waited for, then on the turn
+thread each settle thunk and each result fact in model order, the round's
+workspace diff riding its last runnable call's result and a checkpoint
+under every runnable call.
+
+Every exit closes every call whose fact landed, as RUN-TOOL-CALL's does: a
+cancel reaches each worker as its own body's unwind and becomes the turn's
+unwind here once every worker ended; any other unwind stops the workers it
+did not wait for. Then each call still open records its refusal, its own
+answer when its body finished, or `interrupted by user'."
+  ;; The checkpoints share the round's bracket: a call that ran beside
+  ;; others has no tree of its own to anchor, and each call keeps one
+  ;; capture so a call that went on in the background still finds it
+  ;; (the gateway's detached window looks a capture up by its call).
+  (unwind-protect
+       (progn
+         (when turn
+           (nlk:ensure-turn-not-cancelled turn)
+           (with-phase-note ("fact-call")
+             (dolist (run runs)
+               (nlk:record-tool-call turn run.call-id run.name run.raw-arguments)
+               (setf run.opened t))
+             (notify-turn-facts-committed))
+           ;; A cancel already flagged closes the calls here, before the
+           ;; baseline walk spends anything on them.
+           (nlk:ensure-turn-not-cancelled turn))
+         (multiple-value-bind (store baseline)
+             (if turn
+                 (with-phase-note ("baseline")
+                   (nlk:open-workspace-bracket
+                    turn :label (format nil "~{~a~^ ~}" (mapcar #'run-call-id runnable))))
+                 (values nil nil))
+           (when turn (nlk:ensure-turn-not-cancelled turn))
+           ;; The stack the round was dispatched from, read once here for
+           ;; every worker: what a body evaluates asks it, as it asks a
+           ;; sequential call's (RUN-TOOL-CALL).
+           (let* ((nlk:*caller-frames* (nlk:backtrace-names))
+                  (symbols (remove-if-not #'boundp *tool-worker-specials*))
+                  (bound (mapcar #'symbol-value symbols)))
+             (dolist (run runnable)
+               (spawn-tool-worker run turn symbols bound))
+             (dolist (run runnable)
+               (join-tool-worker run)))
+           ;; A body that unwound on a cancel left its text NIL; the cancel
+           ;; is the turn's unwind now that no worker runs.
+           (when-let (cancel (some (lambda (run)
+                                     (and (typep run.outcome 'nlk:turn-cancelled-condition)
+                                          run.outcome))
+                                   runnable))
+             (error cancel))
+           (when turn (nlk:ensure-turn-not-cancelled turn))
+           (dolist (run runnable) (settle-tool-run run))
+           (let ((post-tree nil))
+             (when (and store baseline)
+               (multiple-value-bind (tree document)
+                   (with-phase-note ("post-tree")
+                     (nlk:close-workspace-bracket store baseline))
+                 (setf post-tree tree)
+                 (when document
+                   (let ((final (car (last runnable))))
+                     (unless (hash-table-p (run-metadata final))
+                       (setf (run-metadata final) (make-json-object)))
+                     (setf (gethash "workspace_diff" (run-metadata final)) document)))))
+             (loop for run in runs
+                   collect
+                   (if run.refusal
+                       (progn
+                         (when turn
+                           (with-phase-note ("fact-result")
+                             (nlk:record-tool-result turn run.call-id run.name
+                                                     run.refusal :failed t)
+                             (setf run.closed t)
+                             (notify-turn-facts-committed)))
+                         (message "tool" run.refusal :name run.name :tool-call-id run.call-id))
+                       (let ((text run.text)
+                             (metadata (spend-metadata run.metadata))
+                             (anchor nil))
+                         (when turn
+                           (setf anchor
+                                 (with-phase-note ("fact-result")
+                                   (prog1 (nlk:record-tool-result
+                                           turn run.call-id run.name text
+                                           :duration-ms run.duration-ms
+                                           :failed run.failed
+                                           :metadata metadata)
+                                     (setf run.closed t)
+                                     (notify-turn-facts-committed)))))
+                         (when (and turn (not (string= run.call-id "")))
+                           (with-phase-note ("checkpoint")
+                             (nlk:checkpoint-capture-boundary
+                              turn
+                              :boundary-kind "tool_result"
+                              :tool-call-id run.call-id
+                              :pre-tree-sha baseline
+                              :tree-sha post-tree
+                              :store store
+                              :anchor-position anchor)))
+                         (message "tool" (tool-result-text text metadata :seq anchor)
+                                  :name run.name
+                                  :tool-call-id run.call-id)))))))
+    ;; The unwind arm. A worker still running is one this unwind did not
+    ;; wait for: it is stopped, and waited for a bounded while, so the
+    ;; round never returns with a body still writing to its call.
+    (dolist (run runnable)
+      (when (and run.worker (not (join-tool-worker run 0)))
+        (ignore-errors (interrupt-thread-safely run.worker #'stop-tool-worker))))
+    (dolist (run runnable)
+      (when run.worker (join-tool-worker run 10)))
+    (when turn
+      (dolist (run runs)
+        (when (and run.opened (not run.closed))
+          (ignore-errors (close-unanswered-call run turn))))
       (ignore-errors (notify-turn-facts-committed)))))
 
 (defun execute-tool-calls (calls context &aux (turn *current-durable-turn*)
@@ -3954,8 +4384,9 @@ recovery closes those (RECOVER-INTERRUPTED-TURNS)."
 messages in that order: preflight decodes every call (pure, no fact), the
 running turn's budget meters what preflight let through (METER-CALL: a call
 past the budget answers its refusal and runs nothing), and each call runs in
-turn (RUN-TOOL-CALL). A cancel already flagged refuses the round before
-anything spends on it.
+turn (RUN-TOOL-CALL), or every call at once when the round may
+(CONCURRENT-ROUND-P, RUN-CONCURRENT-TOOL-CALLS). A cancel already flagged
+refuses the round before anything spends on it.
 
 The budget's refusal gives the model one round to answer with what it has.
 A round that calls a tool anyway, after an earlier round's calls were
@@ -3964,8 +4395,10 @@ refused, records its own refusals and then ends the turn."
   (let ((runs (map 'list (lambda (call) (prepare-tool-call call context)) calls)))
     (dolist (run runs)
       (unless run.refusal (when-let (refusal (meter-call)) (setf run.refusal refusal refused t))))
-    (prog1 (loop for run in runs
-                 collect (run-tool-call run turn))
+    (prog1 (if (concurrent-round-p runs)
+               (run-concurrent-tool-calls runs turn)
+               (loop for run in runs
+                     collect (run-tool-call run turn)))
       ;; The turn's own unwind, as a flagged cancel would raise it at this
       ;; boundary: every call of the round has closed, and RUN records
       ;; the reason on the cancelled fact.

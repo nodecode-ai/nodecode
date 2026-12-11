@@ -48,6 +48,19 @@
   (is (equal "elsewhere" (nlk:profile-name #p"/tmp/elsewhere/")))
   (is (equal "elsewhere" (nlk:profile-name "/tmp/elsewhere"))))
 
+(deftest expand-home-reads-a-bare-tilde-as-the-home ()
+  ;; The shell reads `~' as the home, and HOME-ABBREVIATED writes the home
+  ;; that way. Read as a native namestring it named a file `~' in the working
+  ;; folder: `/export ~' wrote one there, and a config folder set to `~' was
+  ;; `./~/'.
+  (let ((home (uiop:native-namestring (user-homedir-pathname))))
+    (dolist (text '("~" " ~ " "~/"))
+      (let ((path (nlk:expand-home text)))
+        (is (uiop:absolute-pathname-p path) (format nil "~s is an absolute path" text))
+        (is (equal home (uiop:native-namestring path)) (format nil "~s is the home" text))))
+    (let ((written (nlk:home-abbreviated home)))
+      (is (equal home (uiop:native-namestring (nlk:expand-home written))) "HOME-ABBREVIATED's home reads back"))))
+
 (deftest home-abbreviated-names-the-home-however-a-path-spells-it ()
   ;; A hint names a file as the operator writes it: under their home, `~/'.
   ;; On Windows a path arrives with `\' (a native namestring) as often as
@@ -66,6 +79,18 @@
     ;; Windows reads a path in any case as the same file
     #+win32 (is (equal "~/.NODECODE/CONFIG.JSONC" (nlk:home-abbreviated (string-upcase native)))))
   (is (equal "/elsewhere/file" (nlk:home-abbreviated "/elsewhere/file")) "a path elsewhere is itself"))
+
+(deftest expand-home-reads-brackets-and-stars-as-the-path-s-own-characters ()
+  ;; `~/x/[slug]/' is a folder named `[slug]' under the home, as the shell
+  ;; reads it and as the same path without its `~/' already is. Read as a Lisp
+  ;; namestring the brackets are a wildcard, and the pathname names no file:
+  ;; /export's target, a config folder and an import source all broke on it.
+  (let ((home (uiop:native-namestring (user-homedir-pathname))))
+    (dolist (rest '("x/[slug]/" "x/[slug]/notes.md" "a*b/c?d.txt" "[draft]"))
+      (let ((path (nlk:expand-home (concatenate 'string "~/" rest)))
+            (spelled #+win32 (substitute #\\ #\/ rest) #-win32 rest))
+        (is (not (wild-pathname-p path)) (format nil "~~/~a is no wildcard" rest))
+        (is (equal (concatenate 'string home spelled) (ignore-errors (sb-ext:native-namestring path))) (format nil "~~/~a is ~a under the home" rest rest))))))
 
 (deftest paths-profile-label-says-a-name-for-every-home ()
   ;; The display name is total where the layout question is not: the

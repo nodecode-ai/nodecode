@@ -101,6 +101,104 @@
       (let ((next (compile-round "y")))
         (is (search "<harness key=\"update\">" (head-text next)))))))
 
+;;; --- writes kept without history, and history pruned ---------------------
+;;; An operational key rewritten on a clock keeps no event per write: its
+;;; fold row alone moves, VER on from where it stood, and a rewind leaves it
+;;; as it is. A key's superseded history goes on request, a batch a call.
+
+(defun state-event-count (session-id &optional key)
+  "How many KV event rows SESSION-ID has, of KEY alone when given."
+  (nlk::with-store-handle (handle)
+    (if key
+        (sqlite:execute-single handle "select count(*) from session_state_events
+                                       where session_id = ? and key = ?"
+                               session-id key)
+        (sqlite:execute-single handle "select count(*) from session_state_events
+                                       where session_id = ?"
+                               session-id))))
+
+(deftest state-written-without-history-keeps-no-event (with-session-store ("beat"))
+  (let ((events (state-event-count "beat")))
+    (let* ((v1 (nlk:session-state-put "beat" "jobs" "[1]" :history nil))
+           (v2 (nlk:session-state-put "beat" "jobs" "[1,2]" :history nil)))
+      (is (= 1 v1) "a new key starts at 1")
+      (is (= 2 v2) "and each write moves it one on")
+      (is (= events (state-event-count "beat")) "not one event row written")
+      (is-values (value ver) (nlk:session-state-get "beat" "jobs") (value "[1,2]")
+        (ver = v2 "the fold row carries the latest write")))
+    (nlk:session-state-delete "beat" "jobs" :history nil)
+    (is (null (nlk:session-state-get "beat" "jobs")) "a delete reads as absent")
+    (is (= events (state-event-count "beat")) "and writes no event either")
+    (is (= 4 (nlk:session-state-put "beat" "jobs" "[3]" :history nil)) "the tombstone kept VER: a put goes on past it"))
+  ;; A key with history, then without it, then with it again: VER only climbs.
+  (let* ((v1 (nlk:session-state-put "beat" "cursor" "1"))
+         (v2 (nlk:session-state-put "beat" "cursor" "2" :history nil))
+         (v3 (nlk:session-state-put "beat" "cursor" "3" :history nil))
+         (v4 (nlk:session-state-put "beat" "cursor" "4")))
+    (is (< v1 v2 v3 v4) "VER never moves back across the two kinds of write")
+    (is (= 2 (state-event-count "beat" "cursor")) "only the writes with history left a row")
+    (is-values (value ver) (nlk:session-state-get "beat" "cursor") (value "4") (ver = v4)))
+  ;; A key whose row a rewind dropped starts past every event it had.
+  (let ((watermark (nlk::session-log-watermark "beat")))
+    (nlk:record-event "beat" "test.marker" '(:note "advance the log"))
+    (let ((old (nlk:session-state-put "beat" "fresh" "1")))
+      (fold-state-to-watermark "beat" watermark)
+      (is (null (nlk:session-state-get "beat" "fresh")) "the rewind took the key")
+      (is (< old (nlk:session-state-put "beat" "fresh" "2" :history nil)) "and no VER handed out before comes back"))))
+
+(deftest a-rewind-leaves-a-key-written-without-history (with-session-store ("wind"))
+  (nlk:session-state-put "wind" "early" "\"kept\"")
+  (nlk:session-state-put "wind" "mixed" "\"first\"")
+  (let ((watermark (nlk::session-log-watermark "wind")))
+    (nlk:record-event "wind" "test.marker" '(:note "advance the log"))
+    (nlk:session-state-put "wind" "late" "\"doomed\"")
+    (let ((beat (nlk:session-state-put "wind" "heard-until" "42" :history nil))
+          (mixed (nlk:session-state-put "wind" "mixed" "\"operational\"" :history nil)))
+      (fold-state-to-watermark "wind" watermark)
+      (is (equal "\"kept\"" (nlk:session-state-get "wind" "early")) "a key with history rewinds as it did")
+      (is (null (nlk:session-state-get "wind" "late")))
+      (is-values (value ver) (nlk:session-state-get "wind" "heard-until") (value "42" "the historyless key stands")
+        (ver = beat "at the VER it had"))
+      (is-values (value ver) (nlk:session-state-get "wind" "mixed") (value "\"operational\"" "and so does a key whose last write kept none")
+        (ver = mixed)))))
+
+(deftest a-write-without-history-meets-the-same-quota (with-temp-store ())
+  (let ((nlk::+max-state-keys-per-ws+ 2))
+    (nlk:session-state-put "q" "a" "1")
+    (nlk:session-state-put "q" "b" "2" :history nil)
+    (is (signals-error nlk:session-state-quota-exceeded
+          (nlk:session-state-put "q" "c" "3" :history nil)) "a new key past the quota is refused")
+    (is (integerp (nlk:session-state-put "q" "b" "9" :history nil)) "an overwrite passes")
+    (nlk:session-state-delete "q" "a" :history nil)
+    (is (integerp (nlk:session-state-put "q" "c" "3" :history nil)) "and a tombstone frees its place"))
+  (let ((nlk::+max-state-value-bytes+ 4))
+    (is (signals-error nlk:state-value-too-large
+          (nlk:session-state-put "q" "big" "\"toolong\"" :history nil)))))
+
+(deftest pruning-a-keys-history-keeps-its-newest-row (with-session-store ("prune"))
+  (let ((vers (loop for i below 5 collect (nlk:session-state-put "prune" "jobs" (princ-to-string i)))))
+    (nlk:session-state-put "prune" "other" "1")
+    (nlk:session-state-put "prune" "other" "2")
+    (is-values (deleted more) (nlk:prune-session-state-events "prune" "jobs" :limit 3)
+      (deleted = 3 "a batch at most") (more is "and a full one says there may be more"))
+    (is-values (deleted more) (nlk:prune-session-state-events "prune" '("jobs") :limit 3)
+      (deleted = 1 "the rest") (more null))
+    (is (zerop (nlk:prune-session-state-events "prune" "jobs")) "then nothing is left to take")
+    (is (= 1 (state-event-count "prune" "jobs")) "the newest row stays")
+    (is (= 2 (state-event-count "prune" "other")) "a key not named keeps its history")
+    (is-values (value ver) (nlk:session-state-get "prune" "jobs") (value "4")
+      (ver = (car (last vers)) "the fold reads as it did")))
+  ;; A rewind left the fold on an older row: that row stays too.
+  (nlk:session-state-put "prune" "wound" "\"a\"")
+  (let ((watermark (nlk::session-log-watermark "prune")))
+    (nlk:record-event "prune" "test.marker" '(:note "advance the log"))
+    (nlk:session-state-put "prune" "wound" "\"b\"")
+    (nlk:session-state-put "prune" "wound" "\"c\"")
+    (fold-state-to-watermark "prune" watermark)
+    (is (= 1 (nlk:prune-session-state-events "prune" "wound")) "only the row between them goes")
+    (is (= 2 (state-event-count "prune" "wound")))
+    (is (equal "\"a\"" (nlk:session-state-get "prune" "wound")) "the fold still stands on its row")))
+
 ;;; --- learned context-window observations -----------------------------------
 
 (deftest context-window-observations-bracket-the-window (with-temp-store ())

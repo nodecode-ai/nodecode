@@ -1,17 +1,27 @@
 #!/usr/bin/env bash
-# pack-macos.sh --- the macOS arm of the release: built, smoked and packed on
+# pack-macos.sh --- the macOS arms of the release: built, smoked and packed on
 # a Mac over ssh.
 #
 # SPDX-License-Identifier: MIT
 #
-# Run through `just macos'. SBCL cannot cross-compile and the release waits on
-# no CI lane, so the Apple Silicon tarball is packed the way pack.sh packs the
-# Linux one -- `just tarball' of the committed revision, the shipped cells
-# pulled in from cells/bundle.json, named nodecode-<label>-arm64-darwin --
-# on a Mac this box reaches over ssh (NODECODE_MACOS_HOST, a publish setting:
+#   pack-macos.sh [--arch arm64|x86_64] [REV] [OUT]
+#
+# Run through `just macos' (Apple Silicon) and `just macos-intel' (--arch
+# x86_64). The arm is --arch, else NODECODE_MACOS_ARCH, else arm64, so a call
+# with just REV and OUT is the Apple Silicon arm it always was:
+#
+#   arm64   NODECODE_MACOS_HOST, an Apple Silicon Mac (macOS 11 and later):
+#           nodecode-<label>-arm64-darwin, its log macos-<label>.log
+#   x86_64  NODECODE_MACOS_INTEL_HOST, an Intel Mac (macOS 10.15 and later):
+#           nodecode-<label>-x86_64-darwin, its log macos-intel-<label>.log
+#
+# SBCL cannot cross-compile and the release waits on no CI lane, so each Mac
+# tarball is packed the way pack.sh packs the Linux one -- `just tarball' of
+# the committed revision, the shipped cells pulled in from cells/bundle.json --
+# on a Mac of that CPU this box reaches over ssh (a publish setting:
 # publish-config.sh). The Mac half is tools/release/mac-build.sh, sent with the
-# revision -- the Mac CI job runs the same script (ci-macos.sh); it is what
-# the retired macOS lane ran
+# revision -- the Mac CI jobs run the same script (ci-macos.sh,
+# ci-macos-intel.sh); it is what the retired macOS lane ran
 # (533bb5ad6^:.github/workflows/macos.yml): the patched SBCL and its tests, the
 # stack scrub, quicklisp on the pinned dist, the tarball, the trial seams, a
 # headless serve and the release feed proof. Not the lane's launchd step:
@@ -20,12 +30,14 @@
 # Everything it writes on the Mac is under one directory that names no account
 # (NODECODE_MACOS_BUILD_DIR, /Users/Shared/nodecode-build by default: SBCL
 # writes every build path into the release), with HOME pointed into it for
-# every step: the toolchain (just, the bootstrap SBCL taken from
-# Homebrew's bottle without installing it, the patched SBCL), quicklisp and
-# the compile caches stay there between releases, and the build tree of each
-# run is removed once the tarball is home. It installs nothing: Homebrew's zstd
-# and openssl@3 must already be there (the runtime links one, the image and the
-# feed proof read the other), and a Mac without them is refused by name.
+# every step: the toolchain (just, the bootstrap SBCL taken from Homebrew's
+# bottle without installing it -- or on an Intel Mac whose macOS Homebrew no
+# longer supports, SBCL's own binary release -- and the patched SBCL),
+# quicklisp and the compile caches stay there between releases, and the build
+# tree of each run is removed once the tarball is home. It installs nothing:
+# zstd and openssl@3 must already be under Homebrew's prefix (/opt/homebrew,
+# /usr/local on Intel; the runtime links one, the image and the feed proof
+# read the other), and a Mac without them is refused by name.
 #
 # This driver then proves what came back is the revision it sent: every file of
 # src/src and of the shipped cells, the system definition and the installer
@@ -34,8 +46,27 @@
 # own proofs still run, and holds it to the hash the Mac ends on.
 set -euo pipefail
 
+arch="${NODECODE_MACOS_ARCH:-arm64}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --arch)
+      [ $# -ge 2 ] || { echo 'pack-macos: --arch names arm64 or x86_64' >&2; exit 2; }
+      arch="$2"; shift 2 ;;
+    --arch=*) arch="${1#--arch=}"; shift ;;
+    --) shift; break ;;
+    -*) echo "pack-macos: unknown option $1 (pack-macos.sh [--arch arm64|x86_64] [REV] [OUT])" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
 REV="${1:-HEAD}"
 OUT="${2:-dist}"
+
+# Which Mac builds the arm, what it must say it is, and the names it leaves.
+case "$arch" in
+  arm64) mac_setting=NODECODE_MACOS_HOST; mac_kind='an Apple Silicon Mac'; log_stem=macos ;;
+  x86_64) mac_setting=NODECODE_MACOS_INTEL_HOST; mac_kind='an Intel Mac'; log_stem=macos-intel ;;
+  *) echo "pack-macos: the arch is arm64 or x86_64, not '$arch'" >&2; exit 2 ;;
+esac
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 tools="$(dirname "$here")"
@@ -44,7 +75,7 @@ repo="$(cd "$here/../.." && pwd)"
 cd "$repo"
 
 . "$here/publish-config.sh"
-mac="$(publish_setting NODECODE_MACOS_HOST)" || exit 1
+mac="$(publish_setting "$mac_setting")" || exit 1
 # The Mac builds under a root that names nobody, never under the account's
 # home: SBCL writes every path it compiles or loads into the image and the
 # fasls, and pack.sh's gate refuses a tree that carries the account's home.
@@ -58,11 +89,11 @@ command -v python3 >/dev/null 2>&1 || { echo 'pack-macos: python3 is needed to r
 commit="$(git rev-parse "$REV^{commit}")"
 # NINE hex digits, explicitly (pack.sh's note): a label is what a pointer names.
 label="$(git rev-parse --short=9 "$commit")"
-name="nodecode-$label-arm64-darwin"
+name="nodecode-$label-$arch-darwin"
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 archive="$OUT/$name.tar.gz"
-log="$OUT/macos-$label.log"
+log="$OUT/$log_stem-$label.log"
 
 ssh_mac() {
   ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=10 "$mac" "$@"
@@ -74,8 +105,8 @@ facts="$(ssh_mac 'uname -sm' 2>&1)" || {
   printf 'pack-macos: %s does not answer ssh: %s\n' "$mac" "$facts" >&2
   exit 1
 }
-[ "$facts" = 'Darwin arm64' ] || {
-  printf 'pack-macos: %s is %s, not an Apple Silicon Mac\n' "$mac" "$facts" >&2
+[ "$facts" = "Darwin $arch" ] || {
+  printf 'pack-macos: %s is %s, not %s\n' "$mac" "$facts" "$mac_kind" >&2
   exit 1
 }
 
@@ -275,6 +306,11 @@ with tarfile.open(archive) as t:
         m = members.get('%s/%s' % (name, required))
         if m is None or not m.isfile() or m.size == 0 or not (m.mode & 0o111):
             sys.exit('pack-macos: the tarball carries no executable %s' % required)
+    # the OpenSSL and the roots the image opens (pack.sh): no Mac has them
+    for required in ('lib/libssl.3.dylib', 'lib/libcrypto.3.dylib', 'lib/cert.pem', 'lib/OPENSSL-LICENSE.txt'):
+        m = members.get('%s/%s' % (name, required))
+        if m is None or not m.isfile() or m.size == 0:
+            sys.exit('pack-macos: the tarball carries no %s' % required)
     if not any(n.startswith('%s/src/fasl/' % name) and members[n].isfile() for n in members):
         sys.exit('pack-macos: the tarball carries no compiled cells (src/fasl/)')
     tests = [n for n in members if '/test/' in n]

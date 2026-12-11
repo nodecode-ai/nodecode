@@ -829,6 +829,44 @@ completed once BODY is done."
         (t (is (null (nlk:ensure-snapshot-store (namestring (user-homedir-pathname))
                                                 "home-session"))))))
 
+(deftest a-nodecode-home-is-never-a-workspace-to-stage ()
+  ;; A gateway run from another profile's home staged that home at every
+  ;; checkpoint: its event store again at each change, its tokens and
+  ;; secrets, and its own snapshot storage nested inside -- 86 GB in one store.
+  (with-temp-directory (dir "other-home")
+    (cond ((not (nlk:git-available-p))
+           (is (null (nlk:ensure-snapshot-store (namestring dir) "other"))))
+          (t
+           (is (nlk:ensure-snapshot-store (namestring dir) "plain") "a folder with no event store in it is a workspace")
+           (%write-file dir "history.db" "" "operator-token" "secret")
+           (multiple-value-bind (store reason) (nlk:ensure-snapshot-store (namestring dir) "other")
+             (is (null store) "a folder holding a nodecode event store is a home: no store opens over it")
+             (is (eq :workspace-too-large reason) "and the reason names it"))
+           (ensure-directories-exist nlk::*profiles-directory*)
+           (is (null (nlk:ensure-snapshot-store (namestring nlk::*profiles-directory*) "profiles")) "nor does one over the folder the profiles' homes sit in")))))
+
+(deftest a-repack-sweeps-the-packs-a-killed-git-left (with-git-workspace (store dir))
+  ;; The walltime bound kills a repack's whole tree, and the pack it was
+  ;; writing stays under its temporary name. gc.auto=0 never prunes it, and a
+  ;; store too large to repack in time left one more at every try: 39 GB.
+  (%write-file dir "a.txt" "one")
+  (%anchored-capture store "one")
+  (let ((young (%store-file store "objects/pack/tmp_pack_young"))
+        (stale (list (%store-file store "objects/pack/tmp_pack_stale")
+                     (%store-file store "objects/pack/tmp_idx_stale")
+                     (%store-file store "objects/pack/.tmp-4242-pack-stale.pack"))))
+    (dolist (path (cons young stale))
+      (write-temp-file path "a pack cut short"))
+    #-win32
+    (dolist (path stale)
+      (set-file-times path (- (nlk:unix-now) nlk::+snapshot-git-timeout-seconds+ 120)))
+    (is (nlk:repack-store store) "the repack runs")
+    (is (probe-file young) "a young one may be a live git's: left alone")
+    #-win32
+    (is (notany #'probe-file stale) "one older than the git bound is a dead git's: swept")
+    (%write-file dir "a.txt" "two")
+    (is (= 40 (length (nlk:capture-workspace-tree store))) "and the store still captures")))
+
 (deftest stale-index-lock-is-swept-on-open (with-git-workspace (store dir :session-id "locked"))
   ;; An index lock left behind would make every capture of its session fail.
   ;; No git of ours holds the lock past its walltime bound, so an older lock
@@ -1031,3 +1069,100 @@ completed once BODY is done."
                                                  :as :rows :columns '("payload")))))
       (is (= 1 (length payloads)) "the deferred capture landed its fact")
       (is (search "workspace-too-large" (or (first payloads) "")) "with the reason the walk met, not capture-failed"))))
+
+;;; --- the facts a boundary does not repeat ---------------------------------
+;;; A tool call that changed nothing records no capture: its fact would name
+;;; the tree it opened on twice. A call that went on in the background keeps
+;;; its fact, which its completion closes the window from. A workspace no walk
+;;; may stage is recorded once per session and folder, and again once the
+;;; session moves or a capture lands.
+
+(deftest a-tool-call-that-changed-nothing-records-no-capture (with-temp-store ())
+  (with-captured-turn (store dir turn "noop")
+    (let ((tree (nlk:capture-workspace-tree store)))
+      (is-shape (nlk:checkpoint-capture-boundary turn :boundary-kind "tool_result" :tool-call-id "c1"
+                                                 :pre-tree-sha tree :tree-sha tree :store store
+                                                 :anchor-position 3)
+        (:checkpoint-id null "a call that changed nothing records no capture")
+        (:tree-sha tree "and answers the tree it found") (:unavailable null))
+      (is (null (nlk:session-workspace-captures "noop")))
+      (%write-file dir "a.txt" "two")
+      (let ((after (nlk:capture-workspace-tree store)))
+        (is-shape (nlk:checkpoint-capture-boundary turn :boundary-kind "tool_result" :tool-call-id "c2"
+                                                   :pre-tree-sha tree :tree-sha after :store store)
+          (:checkpoint-id is "a call that changed a file records its capture"))
+        (is-shape (nlk:checkpoint-capture-boundary turn :boundary-kind "assistant_message"
+                                                   :pre-tree-sha after :tree-sha after :store store)
+          (:checkpoint-id is "a turn's own boundary records whatever it found"))
+        (let ((position (nlk:record-tool-result
+                         turn "c3" "eval" "running in the background"
+                         :metadata (nlk:json-object "background_shell"
+                                                    (nlk:json-object "shell_session_id" 7
+                                                                     "status" "running")))))
+          (is-shape (nlk:checkpoint-capture-boundary turn :boundary-kind "tool_result" :tool-call-id "c3"
+                                                     :pre-tree-sha after :tree-sha after :store store
+                                                     :anchor-position position)
+            (:checkpoint-id is "a call that went on in the background keeps its capture, unchanged or not")))
+        (is (equal '("c2" nil "c3")
+                   (mapcar (lambda (capture) (getf capture :tool-call-id))
+                           (nlk:session-workspace-captures "noop"))))))))
+
+(deftest a-workspace-too-large-is-recorded-once-per-folder (with-temp-store ())
+  (with-captured-turn (store dir turn "huge")
+    (clrhash nlk::*capture-refusals*)
+    (let ((paths nlk::+snapshot-walk-max-paths+)
+          (elsewhere (temp-directory "huge-moved"))
+          (*error-output* (make-broadcast-stream)))
+      (nlk:with-cleanup ((setf nlk::+snapshot-walk-max-paths+ paths)
+                         (clrhash nlk::*capture-refusals*)
+                         (ignore-errors (uiop:delete-directory-tree elsewhere :validate t)))
+        (flet ((boundary (kind)
+                 (nlk:checkpoint-capture-boundary
+                  turn :boundary-kind kind :tool-call-id (and (equal kind "tool_result") "c")
+                  :anchor-position 1))
+               (recorded ()
+                 (count "workspace-too-large"
+                        (nlk::events :session-id "huge" :kind nlk::+kind-workspace-captured+ :as :payloads)
+                        :key (lambda (payload) (gethash "unavailable-reason" payload))
+                        :test #'equal)))
+          (setf nlk::+snapshot-walk-max-paths+ 0)
+          (is (getf (boundary "user_message") :checkpoint-id) "the first boundary records why")
+          (is-shape (boundary "tool_result")
+            (:checkpoint-id null "the next records nothing")
+            (:unavailable eq :workspace-too-large "and still says why"))
+          (boundary "assistant_message")
+          (is (= 1 (recorded)) "one fact for the folder")
+          ;; Another folder is another workspace: once more there.
+          (%write-file elsewhere "b.txt" "one")
+          (nlk:move-sessions (namestring dir) (namestring elsewhere) :sessions '("huge"))
+          (boundary "user_message")
+          (boundary "assistant_message")
+          (is (= 2 (recorded)) "a move records it once for the new folder")
+          ;; A capture that lands forgets it.
+          (setf nlk::+snapshot-walk-max-paths+ paths)
+          (clrhash nlk::*capture-refusals*)
+          (is (getf (boundary "assistant_message") :tree-sha) "the folder fits again")
+          ;; A warm index counts only what moved since it was written.
+          (%write-file elsewhere "c.txt" "two")
+          (setf nlk::+snapshot-walk-max-paths+ 0)
+          (clrhash nlk::*capture-refusals*)
+          (boundary "assistant_message")
+          (boundary "assistant_message")
+          (is (= 3 (recorded)) "and the next refusal is recorded again, once"))))))
+
+(deftest home-folder-refusals-are-recorded-once-per-store ()
+  ;; The home folder is refused before any git runs, at every boundary: one
+  ;; fact for the session, and one again in a store opened anew.
+  (if (not (nlk:git-available-p))
+      (is t "git unavailable: no store opens anywhere")
+      (flet ((run ()
+               (with-temp-store ()
+                 (nlk:create-session :id "home" :cwd (namestring (user-homedir-pathname)))
+                 (with-workspace-captures (t)
+                   (with-durable-turn (turn "home" :input "go" :complete t)
+                     (dotimes (i 3)
+                       (nlk:checkpoint-capture-boundary turn :boundary-kind "assistant_message"
+                                                        :anchor-position 1))))
+                 (nlk::events :session-id "home" :kind nlk::+kind-workspace-captured+ :as :count))))
+        (is (= 1 (run)) "three boundaries over the home folder, one fact")
+        (is (= 1 (run)) "and one in the next store"))))

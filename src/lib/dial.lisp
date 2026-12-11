@@ -214,6 +214,29 @@ store => how many it took."
             ;; a certificate the store held already left an error queued
             (cffi:foreign-funcall "ERR_clear_error" :void)))))))
 
+;;; A Mac release carries Mozilla's roots as lib/cert.pem beside its OpenSSL
+;;; (tools/build/openssl/build.sh): an OpenSSL of the release's own has no
+;;; Homebrew cert.pem to find, and the system's /etc/ssl/cert.pem, the default
+;;; location it reads, is as old as the Mac's last update. Each shared context
+;;; takes both. SSL_CERT_FILE, when it is set, still names the default.
+
+(defun carried-roots (&optional (folder (ignore-errors (runtime-directory))))
+  "The CA bundle the release carries in the lib/ folder of FOLDER (the
+executable's), or NIL when it carries none."
+  (and folder (probe-file (merge-pathnames "lib/cert.pem" folder))))
+
+(defun add-carried-roots (context &optional (roots (carried-roots)))
+  "Add the certificates of ROOTS, a PEM bundle, to CONTEXT's store => T when
+they loaded, NIL when there is no bundle or OpenSSL refused it."
+  (when roots
+    (prog1 (= 1 (cffi:foreign-funcall "SSL_CTX_load_verify_locations"
+                                      :pointer context
+                                      :string (uiop:native-namestring roots)
+                                      :pointer (cffi:null-pointer)
+                                      :int))
+      ;; a certificate the default location held already left an error queued
+      (cffi:foreign-funcall "ERR_clear_error" :void))))
+
 (defun shared-client-context (next &rest args &key (verify-location :default) &allow-other-keys)
   "CL+SSL:MAKE-CONTEXT's advice: a context asked for by verify mode and the
 system's default location alone is that mode's shared one, with a reference
@@ -229,6 +252,7 @@ of its own for the caller to free; any other ask is NEXT's, a fresh context."
                (context (or (cdr (assoc mode *client-contexts*))
                             (let ((fresh (apply next args)))
                               #+win32 (ignore-errors (add-windows-system-certificates fresh))
+                              (ignore-errors (add-carried-roots fresh))
                               (cdar (push (cons mode fresh) *client-contexts*))))))
           (cffi:foreign-funcall "SSL_CTX_up_ref" :pointer context :int)
           context))))
@@ -304,6 +328,70 @@ OCTETS TRUNCATED-P); past DEADLINE, an internal-real-time, it signals."
                      (http-timeout-host condition) (http-timeout-limit condition))))
   (:documentation "An HTTP exchange past its TIMEOUT: a deadline's timeout
 that is an error too, so a caller's handler for either takes it."))
+
+;;; --- WinHTTP's failures, in the transport vocabulary -------------------------
+;;; On Windows dexador speaks WinHTTP, which resolves, connects and handshakes
+;;; on its own: a request that fails below HTTP there is one WINHTTP::WIN-ERROR
+;;; carrying an ERROR_WINHTTP_* code, never the usocket or cl+ssl condition
+;;; the transport vocabulary (NLE::+TRANSPORT-FAILURES+) and every handler that
+;;; tells a refusal from a host not found are written against. A request
+;;; WITH-WINHTTP-FAILURES-NAMED is told each code's own class instead.
+
+(define-condition name-not-resolved (usocket:ns-error) ()
+  (:report (lambda (condition stream)
+             (format stream "~a: name not resolved" (usocket:host-or-ip condition))))
+  (:documentation "A name WinHTTP did not resolve (ERROR_WINHTTP_NAME_NOT_RESOLVED,
+12007): not found, or the resolver failed for now. WinHTTP says one code for
+both, so the next lookup may succeed."))
+
+(define-condition tls-refused (error)
+  ((host :initarg :host :initform nil :reader tls-refused-host))
+  (:report (lambda (condition stream)
+             (format stream "~@[~a: ~]TLS handshake refused" (tls-refused-host condition))))
+  (:documentation "A TLS handshake WinHTTP refused (ERROR_WINHTTP_SECURE_FAILURE,
+12175): a certificate it does not trust -- expired, self-signed, another
+host's -- or a protocol it does not speak. WinHTTP says one code for all."))
+
+(defparameter +winhttp-failures+
+  '((12002 . :timeout) (12007 . name-not-resolved) (12029 . usocket:connection-refused-error)
+    (12030 . usocket:connection-reset-error) (12175 . tls-refused))
+  "(CODE . CLASS) for each WinHTTP failure below HTTP that the transport
+vocabulary has a class for: ERROR_WINHTTP_TIMEOUT, _NAME_NOT_RESOLVED,
+_CANNOT_CONNECT (a refusal: a port nothing listens on), _CONNECTION_ERROR
+(the connection reset) and _SECURE_FAILURE. :TIMEOUT is a timeout's class
+for its caller (WINHTTP-FAILURE).")
+
+(defun winhttp-failure (code url &optional timeout
+                        &aux (class (cdr (assoc code +winhttp-failures+)))
+                        (host (or (ignore-errors (quri:uri-host (quri:uri url))) url)))
+  "The condition the WinHTTP error CODE is in the transport vocabulary, for a
+request to URL, or NIL when +WINHTTP-FAILURES+ names no class for it. A
+timeout is HTTP-TIMEOUT when TIMEOUT, the seconds the request was given,
+is known, else USOCKET:TIMEOUT-ERROR."
+  (case class
+    ((nil) nil)
+    (:timeout (if timeout
+                  (make-condition 'http-timeout :host host :limit timeout)
+                  (make-condition 'usocket:timeout-error :socket nil)))
+    (name-not-resolved (make-condition class :host-or-ip host))
+    (tls-refused (make-condition class :host host))
+    (t (make-condition class :socket nil))))
+
+(defmacro with-winhttp-failures-named ((url &key timeout) &body body)
+  "Run BODY, a dexador request to URL. On Windows a WinHTTP failure it
+signals is signalled as its class in the transport vocabulary
+(WINHTTP-FAILURE, TIMEOUT the seconds it was given), so a caller reads it
+as it reads the same failure on every other platform; a code with no class
+stays WinHTTP's own. Elsewhere BODY runs as it is."
+  (declare (ignorable url timeout))
+  #-win32 `(progn ,@body)
+  #+win32 (alexandria:with-gensyms (to seconds)
+            `(let ((,to ,url) (,seconds ,timeout))
+               (handler-bind ((winhttp::win-error
+                                (lambda (condition)
+                                  (let ((named (winhttp-failure (winhttp::win-error-code condition) ,to ,seconds)))
+                                    (when named (error named))))))
+                 ,@body))))
 
 ;;; --- the proxy a dial goes through ------------------------------------------
 ;;; dexador reads HTTPS_PROXY once, when it loads, into DEX:*DEFAULT-PROXY*:
@@ -414,7 +502,9 @@ dial in this image asks PROXY-FOR instead."
   "One HTTP exchange that answers every status as a value. => (values BODY
 STATUS HEADERS TRUNCATED-P). TIMEOUT seconds bound the whole exchange on a
 wall clock -- the connect, the TLS handshake, the headers and, unless
-STREAM, the body; past them it signals HTTP-TIMEOUT."
+STREAM, the body; past them it signals HTTP-TIMEOUT. A failure below HTTP is
+its class in the transport vocabulary on every platform, WinHTTP's included
+(WITH-WINHTTP-FAILURES-NAMED)."
   ;; METHOD a keyword, HEADERS an alist, CONTENT what dexador sends (a string,
   ;; octets, a multipart alist). BODY is dexador's -- text, or octets with
   ;; BINARY -- or with STREAM the open response stream the caller reads and
@@ -445,12 +535,13 @@ STREAM, the body; past them it signals HTTP-TIMEOUT."
     (sb-sys:with-deadline (:seconds timeout)
       (handler-case
           (bind (((body status response-headers _ socket)
-                  (dex:request url :method method :headers headers :content content
-                                   :connect-timeout connect-timeout :read-timeout timeout
-                                   :max-redirects max-redirects :use-connection-pool pool :keep-alive (and pool t)
-                                   :proxy (proxy-for url proxy)
-                                   :want-stream (or stream (and max-bytes t))
-                                   :force-binary (or binary (and max-bytes t)))))
+                  (with-winhttp-failures-named (url :timeout timeout)
+                    (dex:request url :method method :headers headers :content content
+                                     :connect-timeout connect-timeout :read-timeout timeout
+                                     :max-redirects max-redirects :use-connection-pool pool :keep-alive (and pool t)
+                                     :proxy (proxy-for url proxy)
+                                     :want-stream (or stream (and max-bytes t))
+                                     :force-binary (or binary (and max-bytes t))))))
             (if max-bytes
                 (with-cleanup ((when (streamp body) (ignore-errors (close body :abort t)))
                                (when (streamp socket) (ignore-errors (close socket :abort t))))
@@ -563,3 +654,97 @@ keeps the stream alive."
            (warn "ws sever: reader did not close within ~as; abandoning"
                  grace-seconds))))))
   t)
+
+;;; --- a wss handshake keeps cl+ssl's check flag to itself -----------------------
+;;; websocket-driver's client sets cl+ssl's process-wide check flag,
+;;; (SETF CL+SSL:SSL-CHECK-VERIFY-P), before every wss handshake, though its
+;;; own stream names its :VERIFY. The flag outlived the connection and is
+;;; every later TLS stream's default: one that names no :VERIFY then checked
+;;; its peer against cl+ssl's global context, which on Windows trusts no
+;;; root. After one nodecode.ai round on its WebSocket (provider-websocket.lisp),
+;;; or a channel's or the link line's socket, the release feed's own socket
+;;; was refused `tls certificate rejected' at every reconnect until a restart.
+
+;;; --- a handshake nobody answers ends ----------------------------------------------
+;;; websocket-driver reads the upgrade's answer with no bound of its own. A
+;;; process that holds its listening socket and answers nothing -- frozen,
+;;; stopped, wedged in its runtime -- still has the kernel complete every TCP
+;;; connect into its backlog, so the dial succeeded and the read waited for
+;;; ever: a shell sat on `setting up...' with no word of why, and the
+;;; reconnect ladder that would have said it never ran (2026-12-02, a gateway
+;;; frozen on macOS). Every client handshake -- a shell's, `nodecode rpc',
+;;; ACP, a provider's line -- now ends in an error its caller already
+;;; handles.
+
+(defparameter *websocket-handshake-seconds* 10
+  "How long a WebSocket client's handshake -- the dial, TLS, the upgrade's
+answer -- may take before it is given up as unanswered.")
+
+(define-condition websocket-handshake-timeout (error)
+  ((seconds :initarg :seconds :reader websocket-handshake-timeout-seconds))
+  (:report (lambda (condition stream)
+             (format stream "the WebSocket handshake had no answer in ~as"
+                     (websocket-handshake-timeout-seconds condition)))))
+
+#+win32
+(defun call-interrupted-past (seconds thunk on-time)
+  "THUNK, with this thread interrupted to call ON-TIME when THUNK still runs
+SECONDS on."
+  ;; On Windows neither a deadline nor shutdown(2) nor SO_RCVTIMEO wakes a
+  ;; read parked on a socket; an interruption does (probed 2026-12-02 on the
+  ;; winbox guest). An interruption that lands after THUNK returned finds
+  ;; DONE and does nothing.
+  (let* ((thread sb-thread:*current-thread*)
+         (finished (bt2:make-semaphore :name "websocket handshake finished"))
+         (done nil)
+         (watcher (bt2:make-thread
+                   (lambda ()
+                     (unless (or (bt2:wait-on-semaphore finished :timeout seconds) done)
+                       (ignore-errors
+                        (sb-thread:interrupt-thread
+                         thread (lambda () (unless done (funcall on-time)))))))
+                   :name "websocket handshake bound")))
+    (unwind-protect (funcall thunk)
+      (setf done t)
+      (bt2:signal-semaphore finished)
+      (bt2:join-thread watcher))))
+
+(defun call-with-handshake-bound (client thunk)
+  "THUNK, CLIENT's handshake, bounded by *WEBSOCKET-HANDSHAKE-SECONDS*: past it
+the socket the handshake opened is closed and WEBSOCKET-HANDSHAKE-TIMEOUT, an
+ERROR, is signaled. A deadline of an enclosing form that falls first is that
+form's, and passes through."
+  ;; A deadline ends the dial, TLS and a parked read where SBCL's fd waits
+  ;; feel it; on Windows a parked read does not, and an interruption ends it.
+  ;; The read thread the handshake starts runs under neither: it begins after.
+  (let* ((seconds *websocket-handshake-seconds*)
+         (outer sb-impl::*deadline*)
+         (ends (+ (get-internal-real-time)
+                  (round (* seconds internal-time-units-per-second)))))
+    (flet ((give-up ()
+             (ignore-errors (close (wsd:socket client) :abort t))
+             (error 'websocket-handshake-timeout :seconds seconds)))
+      (sb-sys:with-deadline (:seconds seconds)
+        ;; When our deadline won over any enclosing one, SBCL bound a fresh
+        ;; *DEADLINE* struct. Trust that identity rather than the clock: a
+        ;; futex wait (%CONDITION-WAIT in DIAL) can wake and signal
+        ;; DEADLINE-TIMEOUT a microsecond before GET-INTERNAL-REAL-TIME reaches
+        ;; ENDS. When an enclosing deadline fell first (*DEADLINE* is still
+        ;; OUTER), let it pass through until ENDS (covering a caller that
+        ;; defers a shorter outer deadline, like CALL-WITH-WATCHED-DEADLINE).
+        (let ((ours (not (eq sb-impl::*deadline* outer))))
+          (handler-bind ((sb-sys:deadline-timeout
+                           (lambda (condition)
+                             (declare (ignore condition))
+                             (when (or ours (>= (get-internal-real-time) ends))
+                               (give-up)))))
+            #-win32 (funcall thunk)
+            #+win32 (call-interrupted-past seconds thunk #'give-up)))))))
+
+(defmethod wsd:start-connection :around ((client websocket-driver.ws.client:client)
+                                         &key &allow-other-keys)
+  "The handshake with cl+ssl's check flag bound for it alone -- what
+websocket-driver sets there ends with the handshake -- and bounded in
+time (CALL-WITH-HANDSHAKE-BOUND)."
+  (let ((cl+ssl::*ssl-check-verify-p* cl+ssl::*ssl-check-verify-p*))
+    (call-with-handshake-bound client #'call-next-method)))

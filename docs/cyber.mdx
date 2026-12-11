@@ -1,10 +1,20 @@
 ---
-title: Abliterated LLM API quickstart
+title: "Cyber v1: Abliterated DeepSeek V4.1 Flash 1017 API"
 rail: API quickstart
-summary: "Calling Cyber v1, Nodecode's abliterated model: a key, a base URL, the three wire shapes it answers, Claude Code and Codex on it, and the one thing that goes wrong with a reasoning model."
+summary: "Quickstart for Cyber v1 (nodecode-cyber-v1), Nodecode's abliterated, uncensored DeepSeek V4.1 Flash 1017 API operated by Foresight Labs (EU, GDPR) with memory-only ZDR, 1M context, and OpenAI/Anthropic endpoints."
 ---
 
-Cyber v1 is `nodecode-cyber-v1`: DeepSeek V4.1 Flash 1017 with its refusal direction abliterated, 1,048,576 tokens of context, served on machines Foresight Labs runs in Europe with zero data retention. [Its own page](https://nodecode.ai/cyber) says what it is and who it is for; this one is how to call it.
+Cyber v1 (`nodecode-cyber-v1`) is Nodecode's abliterated, uncensored DeepSeek V4.1 Flash 1017 API (native FP8) operated by Foresight Labs in the Netherlands (EU, GDPR) with [memory-only zero data retention (ZDR)](https://nodecode.ai/zero-data-retention). It runs [DeepSeek V4.1 Flash 1017 with its refusal direction abliterated](https://nodecode.ai/abliterated) (`1/100` held-out harmful refusals vs `92/100` base; `0.136` KL divergence), a `1,048,576`-token context window, and OpenAI + Anthropic wire compatibility. See the [Cyber v1 model card](https://nodecode.ai/cyber), [DeepSeek in Europe](https://nodecode.ai/deepseek-europe), and [OpenRouter ZDR alternative](https://nodecode.ai/openrouter-zdr-alternative) for benchmarks and privacy details.
+
+| Spec | Value |
+| --- | --- |
+| Model ID | `nodecode-cyber-v1` |
+| Base model | DeepSeek V4.1 Flash 1017, abliterated / uncensored, native FP8 |
+| Operator & law | Foresight Labs (Netherlands, EU), GDPR compliant |
+| Retention | Memory-only zero data retention (ZDR) - prompts and answers are never logged, stored, trained on, or sold |
+| Base URL & wires | `https://api.nodecode.ai/v1` (OpenAI Chat Completions, OpenAI Responses, Anthropic Messages; tool calls, reasoning, vision) |
+| Context / output | `1,048,576` tokens input / `131,072` tokens output (`64` concurrent out of the box, up to `256` on request) |
+| Pricing (per 1M) | `$0.33` input, `$0.009` cached input, `$1.32` output (50% off Sat-Sun Amsterdam time; from `$5` pay as you go, card or crypto, no KYC) |
 
 ## A key
 
@@ -29,7 +39,7 @@ One model, three shapes of request. A client that speaks any of them points here
 
 | Wire | Path | Clients that speak it |
 | --- | --- | --- |
-| OpenAI chat completions | `/v1/chat/completions` | OpenAI SDK, LiteLLM, LangChain, Strix |
+| OpenAI chat completions | `/v1/chat/completions` | OpenAI SDK, Vercel AI SDK, Go SDK, Java / Kotlin SDK, LiteLLM, LangChain, Strix |
 | OpenAI Responses | `/v1/responses` | Codex CLI |
 | Anthropic Messages | `/v1/messages` | Anthropic SDK, Claude Code |
 
@@ -41,10 +51,14 @@ All three answered on 2026-11-10 against this endpoint. Beside them the key answ
 export ANTHROPIC_BASE_URL=https://api.nodecode.ai
 export ANTHROPIC_AUTH_TOKEN=sk-nc-...
 export ANTHROPIC_MODEL=nodecode-cyber-v1
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS=1048576
+export CLAUDE_CODE_AUTO_MODE_SERVER=0
 claude
 ```
 
-No `/v1` on this base URL: the client adds it. [API keys](https://nodecode.ai/account/keys) shows the same lines.
+No `/v1` on this base URL: the client adds it. [API keys](https://nodecode.ai/account/keys) shows the same lines. For a 45-request prompt-cache cost breakdown across Opus 5.5, Sonnet 5.5, DeepSeek direct and Cyber v1, see [Claude Code + DeepSeek](https://nodecode.ai/research/claude-code-deepseek).
+
+The last two lines keep Claude Code 2.1.323 from stopping to warn. It does not know `nodecode-cyber-v1`, so without the first it opens with "Model isn't recognized · context assumed to be 1m tokens". Auto mode's server-side checks run only on Anthropic's own API, so without the second the first tool call waits on a notice about [classifier billing](https://code.claude.com/docs/en/auto-mode-classifier-billing) until you press Enter. Auto mode works the same either way: Claude Code makes its own checks.
 
 ### Codex CLI
 
@@ -62,6 +76,99 @@ wire_api = "responses"
 ```
 
 Codex 0.162.1 refuses `wire_api = "chat"`, so `"responses"` is the shape that works. It opens with "Model metadata for `nodecode-cyber-v1` not found": that is harmless.
+
+### Vercel AI SDK
+
+Install `@ai-sdk/openai-compatible` and `ai`, set `NODECODE_API_KEY`, and point `createOpenAICompatible` at `https://api.nodecode.ai/v1`:
+
+```ts
+import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
+import { generateText } from 'ai';
+
+const nodecode = createOpenAICompatible({
+  name: 'nodecode',
+  apiKey: process.env.NODECODE_API_KEY,
+  baseURL: 'https://api.nodecode.ai/v1',
+  includeUsage: true,
+});
+
+const { text } = await generateText({
+  model: nodecode('nodecode-cyber-v1'),
+  prompt: '22/tcp and 8080/tcp are open. What next, in order?',
+});
+```
+
+### Go SDK
+
+The zero-dependency Go client is published on [pkg.go.dev](https://pkg.go.dev/github.com/nodecode-ai/nodecode-go) (source at [nodecode-ai/nodecode-go](https://github.com/nodecode-ai/nodecode-go), requires Go 1.22+). Install it and set `NODECODE_API_KEY`:
+
+```sh
+go get github.com/nodecode-ai/nodecode-go
+```
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/nodecode-ai/nodecode-go"
+)
+
+func main() {
+	client := nodecode.NewClient() // reads NODECODE_API_KEY
+
+	resp, err := client.ChatCompletion(context.Background(), nodecode.ChatCompletionRequest{
+		Model: nodecode.ModelCyberV1,
+		Messages: []nodecode.Message{
+			{Role: nodecode.RoleUser, Content: "22/tcp and 8080/tcp are open. What next, in order?"},
+		},
+		MaxTokens: 600,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	msg := resp.Choices[0].Message
+	fmt.Println("Reasoning:", msg.ReasoningText())
+	fmt.Println("Answer:", msg.Content)
+}
+```
+
+### Java / Kotlin SDK
+
+The zero-dependency Java 17+ / Kotlin client is published on [Maven Central](https://central.sonatype.com/artifact/ai.nodecode/nodecode-java) (source at [nodecode-ai/nodecode-java](https://github.com/nodecode-ai/nodecode-java)). Add `ai.nodecode:nodecode-java:0.1.0` in Maven or Gradle and set `NODECODE_API_KEY`:
+
+```xml
+<dependency>
+  <groupId>ai.nodecode</groupId>
+  <artifactId>nodecode-java</artifactId>
+  <version>0.1.0</version>
+</dependency>
+```
+
+```java
+import ai.nodecode.*;
+
+public class Quickstart {
+    public static void main(String[] args) {
+        NodecodeClient client = NodecodeClient.create(); // reads NODECODE_API_KEY
+
+        ChatCompletionResponse resp = client.chatCompletion(
+            ChatCompletionRequest.builder()
+                .model(NodecodeModels.CYBER_V1)
+                .addUserMessage("22/tcp and 8080/tcp are open. What next, in order?")
+                .maxTokens(600)
+                .build()
+        );
+
+        System.out.println("Reasoning: " + resp.firstReasoning());
+        System.out.println("Answer: " + resp.firstContent());
+    }
+}
+```
 
 ## A reasoning model
 
@@ -82,3 +189,7 @@ Per token, from a balance you top up, the same number in euros or dollars: one p
 - [Strix](cyber-strix.mdx): three environment variables.
 - [PentAGI](cyber-pentagi.mdx): four lines of `.env`.
 - [PentestGPT](cyber-pentestgpt.mdx): a provider block for the Codex it drives.
+- [Claude Code](cyber-claude-code.mdx): native Anthropic `/v1/messages` with five environment variables.
+- [Cline, Roo Code, and Kilo Code](cyber-cline.mdx): OpenAI-compatible settings with 1M context and cache rates.
+- [OpenCode](cyber-opencode.mdx): native `models.dev` listing or explicit `opencode.json`.
+- [LiteLLM, Open WebUI, LibreChat, and Continue](cyber-litellm.mdx): proxy, self-hosted UI, and IDE configs.

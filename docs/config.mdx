@@ -139,6 +139,25 @@ See [Gateway](gateway.mdx) and [Sessions and undo](sessions.mdx).
 
 See [Updates](updates.mdx).
 
+{/* source: src/engine/context.lisp */}
+## context
+
+A tool result stays in every later request of its turn. Nodecode drops whole turns only once the context reaches 85% of the model's window, which on a 1M-token window is 850,000 tokens. The soft ceiling acts sooner and drops nothing. Past `soft_ceiling_tokens`, each long tool result of the turn's older rounds is cut to its first 300 characters and a line that reads it back whole, `(getf (recall-entry SEQ) :text)`. The oldest go first, until the context is down to `soft_floor_ratio` of the ceiling.
+
+| Key | Type | Default |
+| --- | --- | --- |
+| `context.soft_ceiling_tokens` | Integer, 0 or more. `0` turns it off. | 160000 |
+| `context.soft_floor_ratio` | Number above 0.1 and below 0.9 | 0.6: down toward 96,000 tokens at the default ceiling |
+
+| Rule | Detail |
+| --- | --- |
+| Kept whole | The turn's newest 8 rounds, its first message and every earlier turn. No round and no turn leaves. |
+| Reasoning | The rounds before a thinning stop replaying their reasoning. |
+| Prompt cache | A thinning rewrites the provider's cache from its first thinned round on. It happens only when it gives back at least the gap between the ceiling and the floor, 64,000 tokens at the defaults, so the cache is rewritten at most once per that much growth. |
+| Small windows | Where 85% of the window is at or under the ceiling, as on a 128k model, only the 85% line acts. |
+| Unknown window | A model with no known window has no 85% line, and nothing is thinned. |
+| Read | At each model call. A value of the wrong type or out of range is refused, and the defaults apply. |
+
 {/* source: src/engine/turn.lisp */}
 ## request_bodies
 
@@ -166,6 +185,17 @@ A request with cache breakpoints, as every Anthropic call has, writes its prompt
 | `off` | Never. |
 
 A refresh goes out only when it is expected to save at least $0.05: the write the next call avoids, counted in full while the turn is open and at 15% once it ended, less the refresh's own price. It stops when the session moves to another model, when a refresh fails, and for a request that thinks on a token budget. What a refresh cost is counted in the session's usage as a side call, `cache_warming`.
+
+{/* source: src/engine/providers/anthropic.lisp */}
+## anthropic_cache
+
+Every Anthropic request marks its prompt for the provider's cache. An entry lives 5 minutes, which every Anthropic-compatible route accepts, or 1 hour, which writes at 2x the input price instead of 1.25x and survives a longer pause.
+
+| Key | Type | Default |
+| --- | --- | --- |
+| `anthropic_cache.static_ttl` | `5m` or `1h` | `5m` |
+| `anthropic_cache.conversation_ttl` | `5m` or `1h` (1h needs `static_ttl` 1h) | `5m` |
+| `anthropic_cache.room_ttl` | `5m` or `1h`: both, in a channel's sessions | unset |
 
 {/* source: src/gateway/notify.lisp */}
 ## notify

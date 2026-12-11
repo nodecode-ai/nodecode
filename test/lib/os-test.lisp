@@ -500,10 +500,11 @@ the child on unwind."
       (is (not (nlk:file-locked-p path)) "and the release frees it"))))
 
 (deftest a-lock-taken-waiting-is-had-once-its-holder-lets-go (with-temp-workspace (dir))
-  ;; WAIT is the kernel's wait for the holder, not a refusal: the cell
-  ;; loader waits so for another process compiling into its cache (ip-02).
-  ;; And no lock outlives an exec: its descriptor closes there.
-  #-win32
+  ;; WAIT is a wait for the holder, not a refusal: the cell loader waits so
+  ;; for another process compiling into its cache (ip-02). On Windows it
+  ;; answered NIL at once, so two serves booting together loaded one layer
+  ;; from one cache side by side and refused each other its fasls. And no
+  ;; lock outlives an exec: its descriptor closes there.
   (let* ((path (merge-pathnames "wait.lock" dir))
          (asking (bt2:make-semaphore :name "test-lock-asking"))
          (lock :waiting)
@@ -520,7 +521,9 @@ the child on unwind."
     ;; and has it once that process is gone
     (is (integerp lock))
     (is (nlk:file-locked-p path))
-    (is (logtest 1 (sb-posix:fcntl lock sb-posix:f-getfd)))
+    #-win32 (is (logtest 1 (sb-posix:fcntl lock sb-posix:f-getfd)))
+    ;; Windows: a wait for the lock this process holds is refused, never waited on for ever
+    #+win32 (is (null (nlk:lock-file path :wait t)))
     (nlk:unlock-file lock)
     (is (not (nlk:file-locked-p path)))))
 
@@ -982,12 +985,13 @@ process's own, or NIL."
                                                                                           sb-alien:unsigned-long))
                                                   size)))
 
-(defun spin-in-malloc ()
-  "Call malloc and free forever, at sizes past glibc's thread cache, so that
-every call takes its arena's lock; on Darwin at large sizes, which take xzone
-malloc's segment group lock."
-  (loop (c-malloc-and-free #-darwin (+ 2048 (random 60000))
-                           #+darwin (+ 65536 (random 1000000)))))
+(defun spin-in-malloc (leave)
+  "Call malloc and free until the cons LEAVE holds true, at sizes past
+glibc's thread cache, so that every call takes its arena's lock; on Darwin at
+large sizes, which take xzone malloc's segment group lock."
+  (loop until (car leave)
+        do (c-malloc-and-free #-darwin (+ 2048 (random 60000))
+                              #+darwin (+ 65536 (random 1000000)))))
 
 (defun every-arena-answers-p ()
   "Whether malloc_trim, which takes every arena's lock in turn, returns within
@@ -1009,6 +1013,12 @@ corrupt, or owner thread exited without unlocking')."
                             :name "arena probe")
            5)))
 
+(defun thread-stop-ways ()
+  "The ways this suite sends a stop to a thread, each a function of it."
+  (list (lambda (thread) (nlk:interrupt-thread-safely thread (lambda () (throw 'stopped :stopped))))
+        (lambda (thread) (nlk:terminate-thread-safely thread))
+        (lambda (thread) (bt2:destroy-thread thread))))
+
 (deftest an-unwinding-interruption-never-strands-a-malloc-lock ()
   ;; The frozen suite: a stop unwound a thread out of malloc, its arena's lock
   ;; stayed held, and the next free elsewhere waited on it for six hours. A
@@ -1016,24 +1026,125 @@ corrupt, or owner thread exited without unlocking')."
   ;; times, each way a stop is sent; every arena still answers after. With
   ;; BT2:INTERRUPT-THREAD in place of the safe delivery this froze in its
   ;; first few dozen stops.
-  (dolist (stop (list (lambda (thread) (nlk:interrupt-thread-safely thread (lambda () (throw 'stopped :stopped))))
-                      (lambda (thread) (nlk:terminate-thread-safely thread))
-                      (lambda (thread) (bt2:destroy-thread thread))))
+  (dolist (stop (thread-stop-ways))
     (let ((ended 0))
       (dotimes (i 200)
         (let* ((ready (bt2:make-semaphore))
+               (leave (list nil))
                (thread (bt2:make-thread (lambda () (catch 'stopped
                                                      (bt2:signal-semaphore ready)
-                                                     (spin-in-malloc)))
-                                        :name "spins in malloc")))
+                                                     (spin-in-malloc leave)))
+                                        :name "spins in malloc"))
+               (stopped nil))
           (bt2:wait-on-semaphore ready :timeout 5)
           (sleep (/ (random 2000) 1000000))
-          (funcall stop thread)
-          (nlk::%join-bounded thread 5)
-          (unless (bt2:thread-alive-p thread)
+          ;; A stop that stayed inside malloc until its window closed leaves
+          ;; the thread spinning; however this iteration leaves, LEAVE ends it
+          ;; at its next Lisp step so it cannot outlive the test and keep
+          ;; consing through the ones after.
+          (unwind-protect
+               (progn
+                 (funcall stop thread)
+                 (nlk::%join-bounded thread 5)
+                 (setf stopped (not (bt2:thread-alive-p thread))))
+            (setf (car leave) t)
+            (nlk::%join-bounded thread 5))
+          (when stopped
             (incf ended))))
       (is (= 200 ended) "every stop ended its thread")
       (is (every-arena-answers-p) "no arena's lock was left held"))))
+
+#+(or (and linux x86-64) (and darwin arm64))
+(defun c-function-address (name)
+  "NAME's address in this process's global C scope, or NIL."
+  (let ((symbol (sb-alien:alien-funcall
+                 (sb-alien:extern-alien "dlsym"
+                                        (function sb-sys:system-area-pointer
+                                                  sb-sys:system-area-pointer
+                                                  sb-alien:c-string))
+                 (sb-sys:int-sap #-darwin 0 #+darwin (ldb (byte 64 0) -2))
+                 name)))
+    (unless (zerop (sb-sys:sap-int symbol)) symbol)))
+
+#+(or (and linux x86-64) (and darwin arm64))
+(defun c-pthread-create-join (body)
+  "Create and join one minimal pthread, which runs the C function BODY.
+=> true when both calls answered 0."
+  (sb-alien:with-alien ((thread sb-alien:unsigned-long 0))
+    (and (zerop (sb-alien:alien-funcall
+                 (sb-alien:extern-alien "pthread_create"
+                                        (function sb-alien:int
+                                                  (* sb-alien:unsigned-long)
+                                                  sb-sys:system-area-pointer
+                                                  sb-sys:system-area-pointer
+                                                  sb-sys:system-area-pointer))
+                 (sb-alien:addr thread)
+                 (sb-sys:int-sap 0)
+                 body
+                 (sb-sys:int-sap 0)))
+         (zerop (sb-alien:alien-funcall
+                 (sb-alien:extern-alien "pthread_join"
+                                        (function sb-alien:int
+                                                  sb-alien:unsigned-long
+                                                  sb-sys:system-area-pointer))
+                 thread (sb-sys:int-sap 0))))))
+
+#+(or (and linux x86-64) (and darwin arm64))
+(defun spin-in-pthreads (body leave)
+  "Create and join pthreads, each running the C function BODY, until the cons
+LEAVE holds true, with a pause in Lisp between them so a safe stop has a
+window to land in."
+  (loop until (car leave)
+        do (c-pthread-create-join body)
+           (sleep 0.0001)))
+
+#+(or (and linux x86-64) (and darwin arm64))
+(defun pthreads-answer-p (body)
+  "Whether a new pthread can be created and joined within five seconds."
+  (eq :ok (nlk::%join-bounded
+           (bt2:make-thread (lambda () (if (c-pthread-create-join body) :ok :failed))
+                            :name "pthread probe")
+           5)))
+
+#+(or (and linux x86-64) (and darwin arm64))
+(deftest an-unwinding-interruption-never-strands-a-pthread-lock ()
+  ;; pthread_create and pthread_join take the C library's thread-list lock;
+  ;; a stop that unwound a thread out of either left it held, and every
+  ;; later create or join -- the gateway's own threads among them -- waited
+  ;; on it for good. A thread that spends its time inside those calls is
+  ;; stopped two hundred times, each way a stop is sent; a fresh create and
+  ;; join still answers after.
+  (let ((body (c-function-address "sched_yield")))
+    (is body "the C function a test pthread runs was found")
+    (when body
+      (dolist (stop (thread-stop-ways))
+        (let ((ended 0))
+          (dotimes (i 200)
+            (let* ((ready (bt2:make-semaphore))
+                   (leave (list nil))
+                   (thread (bt2:make-thread (lambda () (catch 'stopped
+                                                         (bt2:signal-semaphore ready)
+                                                         (spin-in-pthreads body leave)))
+                                            :name "spins in pthreads"))
+                   (stopped nil))
+              (bt2:wait-on-semaphore ready :timeout 5)
+              (sleep (/ (random 2000) 1000000))
+              ;; A stop that stayed inside pthread_create or pthread_join
+              ;; until its window closed leaves the thread spinning; however
+              ;; this iteration leaves, LEAVE ends it at its next Lisp step so
+              ;; it cannot outlive the test and leak pthreads into the ones
+              ;; after.
+              (unwind-protect
+                   (progn
+                     (funcall stop thread)
+                     (nlk::%join-bounded thread 5)
+                     (setf stopped (not (bt2:thread-alive-p thread))))
+                (setf (car leave) t)
+                (nlk::%join-bounded thread 5))
+              (when stopped
+                (incf ended))))
+          (is (= 200 ended) "every stop ended its thread")
+          (is (pthreads-answer-p body) "pthread_create and pthread_join still answer"))))))
 
 (deftest an-unwinding-interruption-runs-only-outside-other-c-code ()
   ;; Every run of the function happened where the classifier allows an
@@ -1095,6 +1206,185 @@ corrupt, or owner thread exited without unlocking')."
       (is (eq :ran (nlk:interrupt-thread-safely thread (lambda () (throw 'stopped :stopped)))))
       (is (eq :stopped (nlk::%join-bounded thread 5)) "and unwound it out of its wait"))))
 
+#+(or (and linux x86-64) (and darwin arm64))
+(defun thread-allocation-pointer ()
+  "The sum of this thread's allocation buffers' free pointers, read without
+consing. Only this thread's own allocation moves it: another thread consing
+cannot, where the process-wide byte counter GET-BYTES-CONSED reads can."
+  (+ (sb-sys:sap-int (sb-vm::current-thread-offset-sap sb-vm::thread-boxed-tlab-slot))
+     (sb-sys:sap-int (sb-vm::current-thread-offset-sap sb-vm::thread-cons-tlab-slot))
+     (sb-sys:sap-int (sb-vm::current-thread-offset-sap sb-vm::thread-mixed-tlab-slot))
+     (sb-sys:sap-int (sb-vm::current-thread-offset-sap sb-vm::thread-symbol-tlab-slot))
+     (sb-sys:sap-int (sb-vm::current-thread-offset-sap sb-vm::thread-sys-mixed-tlab-slot))
+     (sb-sys:sap-int (sb-vm::current-thread-offset-sap sb-vm::thread-sys-cons-tlab-slot))))
+
+#+(or (and linux x86-64) (and darwin arm64))
+(deftest the-interruption-classifier-consa-nothing-and-forgets-its-range-on-a-save ()
+  ;; The classifier runs on top of a thread that may hold malloc's lock, so
+  ;; it may neither call dladdr nor cons. A thread parked on a semaphore is
+  ;; its futex case: the answer is true and its own allocation buffers do not
+  ;; move. The process-wide counter would also move when another thread
+  ;; consed during the window; the thread's TLAB pointers only move for the
+  ;; classifier's own allocation.
+  (is (member 'nlk::forget-futex-wait-code sb-ext:*save-hooks*) "a save forgets the range")
+  (is (member 'nlk::resolve-futex-wait-code sb-ext:*init-hooks*) "a start resolves it again")
+  (nlk::forget-futex-wait-code)
+  (is (null nlk::*futex-wait-code*) "forgotten")
+  (nlk::resolve-futex-wait-code)
+  (is nlk::*futex-wait-code* "resolved again")
+  (let* ((parked (bt2:make-semaphore))
+         (landed (bt2:make-semaphore))
+         (thread (bt2:make-thread (lambda () (bt2:wait-on-semaphore parked))
+                                  :name "parks in the runtime's futex"))
+         (result nil) (before 0) (after 0))
+    (sleep 0.2)
+    (bt2:interrupt-thread thread
+                          (lambda ()
+                            (setf before (thread-allocation-pointer)
+                                  result (nlk:interruption-may-unwind-p)
+                                  after (thread-allocation-pointer))
+                            (bt2:signal-semaphore landed)))
+    (is (bt2:wait-on-semaphore landed :timeout 5) "the interruption ran")
+    (is result "a thread parked in the runtime's futex is a safe unwind")
+    (is (= before after) "the classifier consed nothing")
+    (bt2:signal-semaphore parked)
+    (nlk::%join-bounded thread 5)))
+
+#+(and darwin arm64)
+(defun macho-header-buffer (size)
+  "A zeroed byte vector SIZE bytes long, to hold a synthetic Mach-O header."
+  (make-array size :element-type '(unsigned-byte 8) :initial-element 0))
+
+#+(and darwin arm64)
+(defun macho-write-header (sap ncmds sizeofcmds)
+  "SAP's first 32 bytes as a Mach-O 64-bit header counting NCMDS commands of
+SIZEOFCMDS bytes."
+  (setf (sb-sys:sap-ref-32 sap 0) #xfeedfacf
+        (sb-sys:sap-ref-32 sap 16) ncmds
+        (sb-sys:sap-ref-32 sap 20) sizeofcmds))
+
+#+(and darwin arm64)
+(defun macho-write-segment (sap offset name vmaddr fileoff filesize)
+  "A 72-byte LC_SEGMENT_64 at OFFSET named NAME, mapping FILEOFF/FILESIZE at
+VMADDR."
+  (setf (sb-sys:sap-ref-32 sap offset) #x19
+        (sb-sys:sap-ref-32 sap (+ offset 4)) 72)
+  (loop for i from 0 below (length name)
+        do (setf (sb-sys:sap-ref-8 sap (+ offset 8 i)) (char-code (char name i))))
+  (setf (sb-sys:sap-ref-64 sap (+ offset 24)) vmaddr
+        (sb-sys:sap-ref-64 sap (+ offset 40)) fileoff
+        (sb-sys:sap-ref-64 sap (+ offset 48)) filesize))
+
+#+(and darwin arm64)
+(defun macho-write-function-starts (sap offset dataoff datasize)
+  "A 16-byte LC_FUNCTION_STARTS at OFFSET naming DATAOFF and DATASIZE."
+  (setf (sb-sys:sap-ref-32 sap offset) #x26
+        (sb-sys:sap-ref-32 sap (+ offset 4)) 16
+        (sb-sys:sap-ref-32 sap (+ offset 8)) dataoff
+        (sb-sys:sap-ref-32 sap (+ offset 12)) datasize))
+
+#+(and darwin arm64)
+(deftest a-macho-parser-refuses-missing-or-truncated-headers ()
+  ;; %MACHO-FUNCTION-STARTS reads the header dyld hands it, and a header that
+  ;; does not hold together answers NIL instead of reading past what its own
+  ;; sizeofcmds declared. The function starts are where the runtime's futex
+  ;; wait is resolved; a header this reader cannot trust only makes a park
+  ;; read as unsafe, never a boot fail.
+  (flet ((starts (buffer &optional limit)
+           (sb-sys:with-pinned-objects (buffer)
+             (nlk::%macho-function-starts (sb-sys:vector-sap buffer) limit))))
+    ;; Not a Mach-O 64-bit image: the 32-bit magic.
+    (let ((buffer (macho-header-buffer 32)))
+      (sb-sys:with-pinned-objects (buffer)
+        (setf (sb-sys:sap-ref-32 (sb-sys:vector-sap buffer) 0) #xfeedface))
+      (is (null (starts buffer)) "a 32-bit magic is refused"))
+    ;; A header whose sizeofcmds leaves no room for the command it counts.
+    (let ((buffer (macho-header-buffer 32)))
+      (sb-sys:with-pinned-objects (buffer)
+        (macho-write-header (sb-sys:vector-sap buffer) 1 0))
+      (is (null (starts buffer)) "a command past sizeofcmds is refused"))
+    ;; A caller-given limit inside the 32-byte header itself.
+    (let ((buffer (macho-header-buffer 32)))
+      (sb-sys:with-pinned-objects (buffer)
+        (macho-write-header (sb-sys:vector-sap buffer) 1 8))
+      (is (null (starts buffer 16)) "a header shorter than 32 bytes is refused"))
+    ;; A segment command too short to hold segname and the file range.
+    (let ((buffer (macho-header-buffer 96)))
+      (sb-sys:with-pinned-objects (buffer)
+        (let ((sap (sb-sys:vector-sap buffer)))
+          (macho-write-header sap 1 64)
+          (setf (sb-sys:sap-ref-32 sap 32) #x19
+                (sb-sys:sap-ref-32 sap 36) 64)))
+      (is (null (starts buffer)) "a segment command under 72 bytes is not read"))
+    ;; LC_FUNCTION_STARTS too short to hold dataoff and datasize.
+    (let ((buffer (macho-header-buffer 40)))
+      (sb-sys:with-pinned-objects (buffer)
+        (let ((sap (sb-sys:vector-sap buffer)))
+          (macho-write-header sap 1 8)
+          (setf (sb-sys:sap-ref-32 sap 32) #x26
+                (sb-sys:sap-ref-32 sap 36) 8)))
+      (is (null (starts buffer)) "a function-starts command under 16 bytes is not read"))
+    ;; A header that holds together but carries no LC_FUNCTION_STARTS.
+    (let ((buffer (macho-header-buffer 176)))
+      (sb-sys:with-pinned-objects (buffer)
+        (let ((sap (sb-sys:vector-sap buffer)))
+          (macho-write-header sap 2 144)
+          (macho-write-segment sap 32 "__TEXT" 0 0 4096)
+          (macho-write-segment sap 104 "__LINKEDIT" 0 4096 4096)))
+      (is (null (starts buffer)) "a header with no function starts answers NIL"))
+    ;; A header with LC_FUNCTION_STARTS but no __LINKEDIT to map it.
+    (let ((buffer (macho-header-buffer 120)))
+      (sb-sys:with-pinned-objects (buffer)
+        (let ((sap (sb-sys:vector-sap buffer)))
+          (macho-write-header sap 2 88)
+          (macho-write-segment sap 32 "__TEXT" 0 0 4096)
+          (macho-write-function-starts sap 104 4096 8)))
+      (is (null (starts buffer)) "a header with no __LINKEDIT answers NIL"))
+    ;; A whole synthetic header: the ULEB128 deltas become the offsets.
+    (let ((buffer (macho-header-buffer 512)))
+      (sb-sys:with-pinned-objects (buffer)
+        (let ((sap (sb-sys:vector-sap buffer)))
+          (macho-write-header sap 3 160)
+          (macho-write-segment sap 32 "__TEXT" 0 0 4096)
+          (macho-write-segment sap 104 "__LINKEDIT" 0 256 4096)
+          (macho-write-function-starts sap 176 512 8)
+          (setf (sb-sys:sap-ref-8 sap 256) 4
+                (sb-sys:sap-ref-8 sap 257) 8
+                (sb-sys:sap-ref-8 sap 258) 12
+                (sb-sys:sap-ref-8 sap 259) 0)))
+      (is (equal '(4 12 24) (starts buffer)) "the deltas become function offsets"))))
+
+(deftest gc-and-thread-churn-keep-making-progress ()
+  ;; The gateway's threads come and go while the collector stops the world.
+  ;; For a short, bounded spell three threads make and join threads, one
+  ;; forces full collections and one conses; the churn must keep finishing
+  ;; and every thread must end when the spell does.
+  (let* ((stop nil)
+         (made 0)
+         (lock (bt2:make-lock :name "churn count"))
+         (churn (loop repeat 3
+                      collect (bt2:make-thread
+                               (lambda ()
+                                 (loop until stop
+                                       do (let ((thread (bt2:make-thread
+                                                         (lambda () (c-malloc-and-free 4096))
+                                                         :name "churn's thread")))
+                                            (bt2:with-lock-held (lock) (incf made))
+                                            (nlk::%join-bounded thread 5))))
+                               :name "churns threads")))
+         (gcer (bt2:make-thread (lambda ()
+                                  (loop until stop
+                                        do (sb-ext:gc :full t)
+                                           (sleep 0.01)))
+                                :name "forces gc"))
+         (conser (bt2:make-thread (lambda () (loop until stop do (make-list 1000)))
+                                  :name "conses")))
+    (unwind-protect (sleep 2)
+      (setf stop t)
+      (dolist (thread (append churn (list gcer conser)))
+        (is (not (eq :timeout (nlk::%join-bounded thread 10))) "a churn thread ended"))
+      (is (plusp made) "threads were made and joined while the world was stopped"))))
+
 ;;; --- the shared objects a saved image opens again --------------------------
 
 (deftest a-library-the-machine-lacks-is-one-line-and-exit-status-1 ()
@@ -1129,6 +1419,27 @@ corrupt, or owner thread exited without unlocking')."
     (is (not (find #\Newline line)) "one line")
     (when (eq (nlk:platform) :linux)
       (is (search "Install it: apt install libsqlite3-0 (Debian, Ubuntu) or dnf install sqlite-libs (Fedora, RHEL)." line) "the package, per distribution"))))
+
+(deftest a-mac-release-opens-the-libraries-it-carries ()
+  ;; A Mac release carries the OpenSSL 3 it opens in lib/ beside the
+  ;; executable. A start opens the file of each recorded library's name
+  ;; there, never the path the box that built it had (Homebrew's, through
+  ;; 0.1.18), and a library the release does not carry opens as recorded.
+  (with-temp-trees ((release "release"))
+    (let ((built #p"/Users/Shared/nodecode-build/openssl/lib/libssl.3.dylib")
+          (system #p"/usr/lib/libsqlite3.dylib"))
+      (is (equal built (nlk::carried-library built release)) "no lib/ folder: the recorded path")
+      (is (equal built (nlk::carried-library built nil)) "no executable folder: the recorded path")
+      (let ((carried (merge-pathnames "lib/libssl.3.dylib" release)))
+        (ensure-directories-exist carried)
+        (with-open-file (out carried :direction :output :if-exists :supersede)
+          (write-string "dylib" out))
+        (is (equal (truename carried) (nlk::carried-library built release)) "the one lib/ carries")
+        (is (equal system (nlk::carried-library system release)) "one it does not carry: as recorded"))))
+  (when (eq (nlk:platform) :darwin)
+    (let ((hint (nlk::library-install-hint "libssl.3.dylib")))
+      (is (and hint (not (search "brew" hint))) "a Mac is never sent to Homebrew")
+      (is (null (nlk::library-install-hint "libzstd.1.dylib")) "nor told to install zstd, which nothing links"))))
 
 (deftest a-save-hands-the-image-libraries-to-the-first-init-hook ()
   ;; SBCL would open them again before any init hook, and a missing one would
@@ -1179,3 +1490,89 @@ corrupt, or owner thread exited without unlocking')."
       (churn)
       (let ((grown (- (process-handle-count) before)))
         (is (< grown 50) (format nil "200 threads made and joined left ~d more handles open" grown))))))
+
+;; SBCL's *STDOUT* wrote through the very handle behind descriptor 1, so a move
+;; onto 1 closed it under the stream, and the stream wrote on only when the
+;; move's new handle took the closed one's value. When another thread opened a
+;; handle in between, that thread's handle took it: the stream wrote into
+;; another file, or said `Couldn't write to standard output: The handle is
+;; invalid' once that closed (a Windows CI shard, for the rest of its tests).
+;; The moment sits inside the C runtime's dup2, so the test leaves the stream
+;; where that thread did: after a real move, descriptor 1's handle closed and
+;; its value taken by a decoy file, descriptor 1 then put back on the log.
+#+win32
+(deftest a-std-stream-writes-on-when-another-thread-takes-its-old-handle ()
+  (with-temp-file (log :type "log")
+    (with-temp-file (decoy :type "log")
+      (let* ((log-fd (sb-posix:open (uiop:native-namestring log)
+                                    (logior sb-posix:o-wronly sb-posix:o-creat) #o600))
+             (decoy-fd (sb-posix:open (uiop:native-namestring decoy)
+                                      (logior sb-posix:o-wronly sb-posix:o-creat) #o600))
+             (saved (list (sb-posix:dup 0) (sb-posix:dup 1)))
+             (before (sb-sys:fd-stream-fd sb-impl::*stdout*))
+             (me (sb-win32::get-current-process))
+             (marker (format nil "std-stream-marker-~d" (random 1000000)))
+             (taken '()) (stolen nil) (refused nil))
+        (nlk:with-cleanup ((mapc #'sb-win32::close-handle taken)
+                           (nlk::%stdio-onto saved :quietly t)
+                           ;; Unfixed, the stream still names the handle closed
+                           ;; under it: it is put on descriptor 1's again, so
+                           ;; the suite's later output is not lost with it.
+                           (when (eql (sb-sys:fd-stream-fd sb-impl::*stdout*) before)
+                             (setf (sb-sys:fd-stream-fd sb-impl::*stdout*) (sb-win32::get-osfhandle 1)))
+                           (mapc #'sb-posix:close (list* log-fd decoy-fd saved)))
+          (nlk::%stdio-onto (list (first saved) log-fd))
+          (let ((handle (sb-win32::get-osfhandle 1)))
+            (sb-posix:close 1)
+            (loop repeat 50000
+                  for new = (nth-value 1 (sb-win32::duplicate-handle
+                                          me (sb-win32::get-osfhandle decoy-fd) me 0 nil
+                                          sb-win32::+duplicate-same-access+))
+                  while new
+                  do (push new taken)
+                  until (setf stolen (eql new handle))))
+          (sb-posix:dup2 log-fd 1)
+          (setf refused (handler-case (progn (write-line marker sb-impl::*stdout*)
+                                             (finish-output sb-impl::*stdout*)
+                                             nil)
+                          (error (e) (princ-to-string e))))
+          (is stolen "the decoy took the value of descriptor 1's closed handle")
+          (is (null refused) (format nil "*STDOUT* writes on: ~a" refused))
+          (let ((moved (or (ignore-errors (uiop:read-file-string log)) ""))
+                (strayed (or (ignore-errors (uiop:read-file-string decoy)) "")))
+            (is (search marker moved) "what it writes lands where descriptor 1 points")
+            (is (not (search marker strayed)) "and never in the file that took its old handle")))))))
+
+(deftest a-file-stamp-settles-only-past-the-coarsest-mtime-step ()
+  (with-temp-file (path :contents "one")
+    (multiple-value-bind (stamp settled) (nlk::settled-file-stamp path)
+      (is (= 4 (length stamp)) "inode, size, mtime and change time")
+      (is (= 3 (second stamp)) "the size is the file's bytes")
+      (is (not settled) "a file written this second keys no kept read: a write later in it keeps the stamp"))
+    (let ((nlk::+file-stamp-settle-seconds+ -3600))
+      (is (nth-value 1 (nlk::settled-file-stamp path)) "a file that last moved before the step is settled"))
+    (let* ((before (nlk::settled-file-stamp path))
+           (after (progn (overwrite-in-place path "two" (third before))
+                         (nlk::settled-file-stamp path))))
+      (is (equal (subseq before 1 3) (subseq after 1 3)) "an edit in place can leave size and mtime as they were")))
+  (is (null (nlk::settled-file-stamp (temp-path "absent" "txt"))) "no file, no stamp"))
+
+(deftest a-utf-8-stream-reads-a-lead-byte-past-unicode-as-malformed ()
+  ;; SBCL's fd-stream decoder took F5-FF for a four-byte lead: F5 91 A9 AE
+  ;; built a code past U+10FFFF and CODE-CHAR signalled a TYPE-ERROR, which
+  ;; no :REPLACEMENT and no decoding-error handler catches. A file read is
+  ;; the same decoder a child's pipe is.
+  (with-temp-file (path :type "bin")
+    (with-open-file (out path :direction :output :element-type '(unsigned-byte 8))
+      (write-sequence (coerce #(97 #xf5 #x91 #xa9 #xae 98 #xf8 #x88 #x80 #x80 #x80 99 #xff 100 10)
+                              '(vector (unsigned-byte 8)))
+                      out))
+    (is (equal "a????b?????c?d"
+               (with-open-file (in path :external-format '(:utf-8 :replacement #\?)) (read-line in))))
+    (is (equal "a????b?????c?d"
+               (with-open-file (in path :external-format '(:utf-8 :replacement #\?))
+                 (coerce (loop for char = (read-char in nil) until (eql char #\Newline) collect char)
+                         'string))))
+    (is (typep (handler-case (with-open-file (in path :external-format :utf-8) (read-line in))
+                 (error (condition) condition))
+               'sb-int:stream-decoding-error))))

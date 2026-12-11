@@ -704,3 +704,99 @@ echo 'nodecode-trial-score 7'~%"))
       (let ((nlk::*organism-command* nil))
         (with-stubbed-fdefinition (nlk::organism-binary-p () nil)
           (is (equal '(nil "no organism binary to spawn: a developer image runs no trial") (multiple-value-list (nlk:trial "1"))) "no binary, no trial, and why"))))))
+
+(deftest refusal-text-opens-only-the-newest-manifest ()
+  (with-temp-trees ((home "refusal-latest"))
+    (let ((nlk::*home* home)
+          (nlk::*manifest-count* nil)
+          (nlk::*manifest-identity-cache* nil)
+          (opened 0))
+      (ensure-directories-exist (nlk:generations-directory))
+      (dotimes (i 5)
+        (nlk::write-file-atomically
+         (nlk::manifest-path (1+ i))
+         (nlk::pretty-json (nlk:json-object "format" nlk::+manifest-format+
+                                            "number" (1+ i) "rows" #()))))
+      (with-stubbed-fdefinition (nlk::read-generation-manifest (path) (incf opened) (funcall original path))
+        (let ((text (nlk::refusal-text '("bad cell"))))
+          (is (search "Generation 5 is the last sealed" text) "names the newest generation")
+          (is (= 1 opened) "only the newest manifest was read"))))))
+
+(deftest sealed-generation-caches-unsealed-identities-and-invalidates-on-rewrite ()
+  (with-temp-trees ((home "sealed-cache"))
+    (let* ((nlk::*home* home)
+           (nlk::*manifest-count* nil)
+           (nlk::*manifest-identity-cache* nil)
+           ;; every manifest here reads as sealed long ago, its stamp settled
+           (nlk::+file-stamp-settle-seconds+ -3600)
+           (nlk::*manifest-identities-directory* (merge-pathnames "identities/" home))
+           (cache-file (nlk::manifest-identities-cache-path (nlk:generations-directory)))
+           (opened 0))
+      (nlk:with-cleanup ((ignore-errors (delete-file cache-file))
+                         (setf nlk::*manifest-identity-cache* nil))
+        (ensure-directories-exist (nlk:generations-directory))
+        (dotimes (i 4)
+          (nlk::write-file-atomically
+           (nlk::manifest-path (1+ i))
+           (nlk::pretty-json (nlk:json-object "format" nlk::+manifest-format+
+                                              "number" (1+ i)
+                                              "binary" (nlk:json-object "version" "0.1.17")
+                                              "rows" (vector (nlk:json-object "name" (format nil "c-~d" i)
+                                                                              "origin" "hub"
+                                                                              "revision" "aaaa"))))))
+        (let ((unmatched '("0.1.17" ("other" "hub" "bbbb" nil))))
+          ;; First pass populates the disk identity cache.
+          (is (null (nlk:sealed-generation unmatched)) "unsealed on first scan")
+          ;; Clear in-memory cache to simulate a fresh process; zero manifests should open.
+          (setf nlk::*manifest-identity-cache* nil)
+          (with-stubbed-fdefinition (nlk::read-generation-manifest (path) (incf opened) (funcall original path))
+            (is (null (nlk:sealed-generation unmatched)) "still unsealed on disk-cached scan")
+            (is (zerop opened) "zero manifests opened when identities are cached"))
+          ;; Rewrite manifest 4 to match UNMATCHED; inode/size change invalidates its entry.
+          (nlk::write-file-atomically
+           (nlk::manifest-path 4)
+           (nlk::pretty-json (nlk:json-object "format" nlk::+manifest-format+
+                                              "number" 4
+                                              "binary" (nlk:json-object "version" "0.1.17")
+                                              "rows" (vector (nlk:json-object "name" "other"
+                                                                              "origin" "hub"
+                                                                              "revision" "bbbb")))))
+          (let ((matched (nlk:sealed-generation unmatched)))
+            (is-present matched "rewritten manifest invalidated the cache and matched"
+              (is (= 4 (nlk::manifest-number matched))))))))))
+
+(deftest sealed-generation-sees-an-edit-in-place-that-keeps-inode-size-and-mtime ()
+  ;; The edit lands in the second the manifest was written, in the file
+  ;; itself and as long as what it replaces, its mtime put back: the inode,
+  ;; the size and the mtime a whole-second stamp holds are all as they were.
+  (with-temp-trees ((home "sealed-in-place"))
+    (let* ((nlk::*home* home)
+           (nlk::*manifest-count* nil)
+           (nlk::*manifest-identity-cache* nil)
+           (nlk::*manifest-identities-directory* (merge-pathnames "identities/" home))
+           (cache-file (nlk::manifest-identities-cache-path (nlk:generations-directory)))
+           (path (nlk::manifest-path 1))
+           (sought '("0.1.17" ("bbbb" "hub" "bbbb" nil))))
+      (flet ((manifest-text (name)
+               (nlk::pretty-json
+                (nlk:json-object "format" nlk::+manifest-format+ "number" 1
+                                 "binary" (nlk:json-object "version" "0.1.17")
+                                 "rows" (vector (nlk:json-object "name" name "origin" "hub"
+                                                                 "revision" "bbbb"))))))
+        (nlk:with-cleanup ((ignore-errors (delete-file cache-file))
+                           (setf nlk::*manifest-identity-cache* nil))
+          (ensure-directories-exist (nlk:generations-directory))
+          (nlk::write-file-atomically path (manifest-text "aaaa"))
+          (is (null (nlk:sealed-generation sought)) "the manifest as written carries another identity")
+          ;; Put back by hand where a change time records that it was: on
+          ;; Windows, which keeps none, the edit is as quick as the write.
+          (let* ((before (nlk::settled-file-stamp path))
+                 (after (progn (overwrite-in-place path (manifest-text "bbbb") #-win32 (third before))
+                               (nlk::settled-file-stamp path))))
+            #-win32 (is (equal (subseq before 0 3) (subseq after 0 3)) "inode, size and mtime are as they were")
+            #+win32 (is (equal (second before) (second after)) "the size is as it was"))
+          (let ((seen (nlk:sealed-generation sought)))
+            (is-present seen "the walk in this process reads the edit"
+              (is (= 1 (nlk::manifest-number seen)))))
+          (setf nlk::*manifest-identity-cache* nil)
+          (is (nlk:sealed-generation sought) "and so does the next process's, from the cache file"))))))

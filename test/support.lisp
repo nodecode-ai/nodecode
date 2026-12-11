@@ -87,6 +87,8 @@ operator file."
         ;; Keybind overrides are machine state: the suite asserts the
         ;; declarative defaults; override tests bind their own document.
         (nodecode.evolved::*keybinds-path* nil)
+        ;; Sigil overrides are machine state too: the suite asserts the default table.
+        (nodecode.evolved::*composer-sigils-path* nil)
         ;; A shell's copy of the gateway's cell commands is runtime state:
         ;; the suite asserts the builtin catalog; a test that reads the
         ;; gateway's commands sets its own entries inside this binding.
@@ -178,6 +180,11 @@ operator file."
          ;; direct path and every fixture folder out of the operator's
          ;; cache; the warm tests bind their own directory inside this.
          (nodecode.kernel::*warm-cache-directory* nil)
+         ;; The kept manifest identities, one file per generations folder
+         ;; under ~/.cache/nodecode/manifest-identities/: NIL keeps every
+         ;; fixture home's out of the operator's cache; the tests that cover
+         ;; the file bind their own directory inside this.
+         (nodecode.kernel::*manifest-identities-directory* nil)
          ;; What this process learned of each saved key's check: a key a
          ;; test left unanswered must not read `not checked' in the next.
          (nodecode.evolved::*key-checks* (make-hash-table :test #'equalp))
@@ -558,6 +565,16 @@ UNIX-SECONDS, seconds since 1970."
       (sb-win32::close-handle handle)))
   path)
 
+(defun overwrite-in-place (path contents &optional mtime)
+  "CONTENTS over the bytes of the file PATH, written in the file itself -- no
+rename, so its inode stays -- and when MTIME is given, its modification time
+put back to MTIME: with CONTENTS as long as what it replaces, the edit a
+cache keyed on the file's stat must not miss."
+  (with-open-file (out path :direction :output :if-exists :overwrite :external-format :utf-8)
+    (write-string contents out))
+  (when mtime (set-file-times path mtime))
+  path)
+
 (defun write-temp-file (path &optional (contents ""))
   "Create PATH, and any parent directory it needs, holding CONTENTS."
   ;; The contentless call is the `touch' a workspace fixture wants: the walks
@@ -761,10 +778,12 @@ exit woke, which ran a model round of its own."
 TYPE."
   ;; :CREATED NIL drops the session.created fact every fixture starts with —
   ;; what a test asserting on a turn's own events wants, and the reason the
-  ;; whole list is rarely the right answer.
-  (loop for event in (nlk:page-events :session-id session-id)
-        when (and (or (null kind) (equal kind event.kind))
-                  (or (null type) (typep event type))
+  ;; whole list is rarely the right answer. The read is NLK:EVENTS with no
+  ;; limit, the session's whole log: PAGE-EVENTS answers one page of
+  ;; *DEFAULT-PAGE-SIZE*, and a helper reading one page loses every fact past
+  ;; it without a word - a second write past event 100 counted as none.
+  (loop for event in (nlk:events :session-id session-id :kind kind)
+        when (and (or (null type) (typep event type))
                   (or created (not (equal "session.created" event.kind))))
           collect event))
 
@@ -777,7 +796,8 @@ TYPE."
 (defun count-session-events (session-id kind)
   "How many of SESSION-ID's events carry wire KIND — the idempotence read,
 where the count is the claim and the events themselves are not."
-  (length (session-events session-id :kind kind)))
+  ;; Counted in the store, over the whole log, no event hydrated.
+  (nlk:events :session-id session-id :kind kind :as :count))
 
 (defun event-kinds-for (session-id)
   "The wire kinds of SESSION-ID's events, in log order."

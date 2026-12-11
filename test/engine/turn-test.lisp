@@ -105,6 +105,20 @@ them spells the message out."
     (is (null (search "no /v1/messages" text)) "the gateway serves the Messages wire")
     (is (null (search "no /v1/responses" text)) "and the Responses wire")))
 
+(deftest cyber-docs-claude-code-block-names-the-window-and-keeps-the-checks-its-own ()
+  ;; docs/cyber.mdx's Claude Code block, as written, opened Claude Code 2.1.323 with "Model
+  ;; nodecode-cyber-v1 isn't recognized" and held the first tool call on auto mode's
+  ;; classifier-billing notice: Cyber v1 cannot run Anthropic's server-side checks.
+  (let* ((text (uiop:read-file-string (asdf:system-relative-pathname "nodecode" "docs/cyber.mdx")))
+         (start (search "### Claude Code" text))
+         (section (and start (subseq text start (search (format nil "~%### ") text :start2 (1+ start))))))
+    (is section "docs/cyber.mdx has a Claude Code section")
+    (when section
+      (is-carrying section
+        ("export ANTHROPIC_MODEL=nodecode-cyber-v1" "the block names the model")
+        ("export CLAUDE_CODE_MAX_CONTEXT_TOKENS=1048576" "and its real window, so no unrecognized-model warning")
+        ("export CLAUDE_CODE_AUTO_MODE_SERVER=0" "and asks for no server-side checks, so no held tool call")))))
+
 (deftest help-indexes-verbs-and-topics-and-answers-a-miss-with-the-index ()
   (is-carrying (index (nle:help))
     (dolist (verb nle::*help-verbs*)
@@ -1327,7 +1341,9 @@ pushing them onto the RAN box, then answer ANSWER."
 ;;; --- a round's calls ------------------------------------------------------
 ;;; A round's calls run one after another in model order, each body on the
 ;;; turn thread: a call's fact, its result, then the next call's. Facts,
-;;; messages and the wire fold keep that order.
+;;; messages and the wire fold keep that order. The tools these tests
+;;; register are not listed in *CONCURRENT-TOOLS*, so their rounds keep this
+;;; shape; the rounds that run at once are the next section's.
 
 (defun tool-fact-order (session-id)
   "(:CALL . id) and (:RESULT . id) for every tool call and result fact of
@@ -1476,6 +1492,350 @@ SESSION-ID, in log order."
                   (is (equal '("b.txt") (paths "w2")) "and the second's")))
               (nlk:complete-turn turn nil)))))))
 
+;;; --- a round's calls at once ------------------------------------------------
+;;; A round whose every runnable call may overlap its siblings
+;;; (*CONCURRENT-TOOLS*) runs them at once: every call fact first, every
+;;; result after, both in model order whatever order the bodies ended in,
+;;; and every call whose fact landed closed however the round ends.
+
+(defmacro with-overlapping-tools ((&rest names) &body body)
+  "Run BODY with *TOOLS* rebound, so the tools it registers leave with it,
+and every call of each tool NAMES listed in *CONCURRENT-TOOLS* as one that may
+overlap its siblings."
+  `(let ((nle::*tools* nle::*tools*)
+         (nle::*concurrent-tools* (append (mapcar (lambda (name) (cons name t)) ',names)
+                                          nle::*concurrent-tools*)))
+     ,@body))
+
+(defun register-nap-tool (trace &aux (lock (bt2:make-lock :name "nap-trace")))
+  "Register the tool `nap': it sleeps its call's \"ms\" and answers `napped ID',
+pushing (:START ID THREAD) as it starts and (:END ID) as it ends onto the car
+of TRACE, newest first."
+  (nle:register-tool "nap" (probe-schema)
+                     (lambda (args &aux (id (gethash "id" args)))
+                       (bt2:with-lock-held (lock)
+                         (push (list :start id sb-thread:*current-thread*) (car trace)))
+                       (sleep (/ (gethash "ms" args 0) 1000))
+                       (bt2:with-lock-held (lock)
+                         (push (list :end id) (car trace)))
+                       (format nil "napped ~a" id))))
+
+(defun nap-call (id ms)
+  "A provider call of `nap' under ID that sleeps MS milliseconds."
+  (wire-tool-call id "nap" (format nil "{\"id\": \"~a\", \"ms\": ~d}" id ms)))
+
+(defun message-call-ids (messages)
+  "The tool_call_id of each of MESSAGES, in order."
+  (mapcar (lambda (message) (gethash "tool_call_id" message)) messages))
+
+(defun seconds-since (start)
+  "Seconds of wall time since START, an internal real time."
+  (/ (- (get-internal-real-time) start) internal-time-units-per-second))
+
+(deftest a-round-of-overlapping-calls-runs-them-at-once (with-session-store ("overlap"))
+  ;; Two 350 ms calls of one round end in about one call's time, each body on
+  ;; a worker thread of its own, and both call facts land before either
+  ;; result.
+  (with-overlapping-tools ("nap")
+    (let ((trace (list '()))
+          (driver sb-thread:*current-thread*))
+      (register-nap-tool trace)
+      (with-durable-turn (turn "overlap" :command-id "overlap-cmd" :input "go" :current t)
+        (let* ((context (compiled-context '()))
+               (start (get-internal-real-time))
+               (messages (nle::execute-tool-calls (vector (nap-call "n1" 350) (nap-call "n2" 350))
+                                                  context))
+               (elapsed (seconds-since start))
+               (events (reverse (car trace)))
+               (threads (mapcar #'third (remove :end events :key #'first))))
+          (is (<= 0.35 elapsed) "no call was cut short")
+          (is (< elapsed 0.6) "the round took about one call's time, not the 0.7 s of two")
+          (is (equal '(:start :start :end :end) (mapcar #'first events)) "both bodies started before either ended")
+          (is (and (= 2 (length (remove-duplicates threads)))
+                   (not (member driver threads))) "each body on a worker thread of its own")
+          (is (equal '((:call . "n1") (:call . "n2") (:result . "n1") (:result . "n2"))
+                     (tool-fact-order "overlap")))
+          (is (equal '("n1" "n2") (message-call-ids messages)))
+          (is (every (lambda (message id)
+                       (eql 0 (search (format nil "napped ~a~%[seq " id)
+                                      (gethash "content" message))))
+                     messages '("n1" "n2")) "each answer is its own, its seq after it"))))))
+
+(deftest a-call-that-ends-first-still-answers-in-model-order (with-session-store ("overtake"))
+  ;; The round's second body ends long before its first: facts, results,
+  ;; messages and the wire fold still read in the order the model called.
+  (with-overlapping-tools ("nap")
+    (let ((trace (list '()))
+          (rounds 0))
+      (register-nap-tool trace)
+      (with-provider-stub
+          (context
+           (incf rounds)
+           (if (= rounds 1)
+               (wire-message "assistant"
+                             :tool-calls (vector (nap-call "slow" 300) (nap-call "fast" 20)))
+               (wire-message "assistant" :content "done")))
+        (nle:run "go" :session (nle:intern-session "overtake") :command-id "overtake-cmd"))
+      (is (= 2 rounds))
+      (is (equal '((:end "fast") (:end "slow"))
+                 (remove :start (reverse (car trace)) :key #'first)) "the second body ended first")
+      (is (equal '((:call . "slow") (:call . "fast") (:result . "slow") (:result . "fast"))
+                 (tool-fact-order "overtake")))
+      (is (equal '("napped slow" "napped fast")
+                 (mapcar #'nlk:tool-result-event-result
+                         (session-events "overtake" :type 'nlk:tool-result-event))))
+      (multiple-value-bind (messages clean-p)
+          (nle::wire-messages-from-events (session-events "overtake" :created nil))
+        (is clean-p "every call paired on the wire")
+        (is (equal '("slow" "fast")
+                   (message-call-ids (remove "tool" messages
+                                             :key (lambda (message) (gethash "role" message))
+                                             :test-not #'equal))))))))
+
+(define-condition overlap-serious-condition (serious-condition) ()
+  (:report "a serious condition no ERROR handler sees"))
+
+(deftest a-failing-overlapping-call-strands-none-of-its-siblings (with-session-store ("overlap-fail"))
+  ;; One body signals an error, another a serious condition no ERROR handler
+  ;; catches; the third still runs to its end, and each call records its
+  ;; result in model order, the first two failed.
+  (with-overlapping-tools ("nap" "boom")
+    (let ((trace (list '())))
+      (register-nap-tool trace)
+      (nle:register-tool "boom" (probe-schema)
+                         (lambda (args)
+                           (sleep 0.05)
+                           (if (equal "serious" (gethash "how" args))
+                               (error 'overlap-serious-condition)
+                               (error "boom ~a" (gethash "how" args)))))
+      (with-durable-turn (turn "overlap-fail" :command-id "overlap-fail-cmd" :input "go"
+                                              :current t)
+        (let* ((messages (nle::execute-tool-calls
+                          (vector (wire-tool-call "b1" "boom" "{\"how\": \"loud\"}")
+                                  (wire-tool-call "b2" "boom" "{\"how\": \"serious\"}")
+                                  (nap-call "n3" 150))
+                          (compiled-context '())))
+               (results (session-events "overlap-fail" :type 'nlk:tool-result-event)))
+          (is (equal '("b1" "b2" "n3") (message-call-ids messages)))
+          (is (equal '("b1" "b2" "n3") (mapcar #'nlk:tool-result-event-call-id results)))
+          (is (equal '(t t nil) (mapcar (lambda (result)
+                                          (and (nlk:tool-result-event-failed result) t))
+                                        results)))
+          (let ((texts (mapcar #'nlk:tool-result-event-result results)))
+            (is (eql 0 (search "ERROR: SIMPLE-ERROR: boom loud" (first texts))) (first texts))
+            (is (eql 0 (search "ERROR: OVERLAP-SERIOUS-CONDITION" (second texts))) (second texts))
+            (is (equal "napped n3" (third texts))))
+          (is (member '(:end "n3") (car trace) :test #'equal) "the sibling ran to its end")
+          (is (equal '((:call . "b1") (:call . "b2") (:call . "n3")
+                       (:result . "b1") (:result . "b2") (:result . "n3"))
+                     (tool-fact-order "overlap-fail"))))))))
+
+(deftest a-cancel-mid-round-closes-every-overlapping-call (with-session-store ("overlap-cancel"))
+  ;; Esc while one call of the round parks and its sibling has already
+  ;; answered: the turn unwinds promptly, the parked call closes as
+  ;; `interrupted by user', the finished one keeps its own answer, and no
+  ;; call is left open in the log.
+  (with-overlapping-tools ("nap" "hang")
+    (let ((trace (list '()))
+          (entered (sb-thread:make-semaphore :name "hang-entered"))
+          (outcome nil))
+      (register-nap-tool trace)
+      (nle:register-tool "hang" (probe-schema)
+                         (lambda (args)
+                           (declare (ignore args))
+                           (sb-thread:signal-semaphore entered)
+                           (sleep 30)
+                           "woke"))
+      (with-durable-turn (turn "overlap-cancel" :command-id "overlap-cancel-cmd" :input "go")
+        ;; Read here for the driver: a bare MAKE-THREAD inherits no binding.
+        (let* ((context (compiled-context '()))
+               (concurrent nle::*concurrent-tools*)
+               (start (get-internal-real-time))
+               (driver
+                 (sb-thread:make-thread
+                  (lambda ()
+                    (setf outcome
+                          (nlk:with-handlers ((nlk:turn-cancelled-condition () :cancelled))
+                            (let ((nle::*current-durable-turn* turn)
+                                  (nle::*concurrent-tools* concurrent))
+                              (nle::execute-tool-calls
+                               (vector (wire-tool-call "h1" "hang" "{}") (nap-call "n2" 0))
+                               context)))))
+                  :name "overlap-cancel-driver")))
+          (is (sb-thread:wait-on-semaphore entered :timeout 10) "the parked call started")
+          (loop repeat 500
+                until (member '(:end "n2") (car trace) :test #'equal)
+                do (sleep 0.01))
+          (nlk:request-cancel-turn "overlap-cancel" turn.turn-id "esc")
+          (sb-thread:join-thread driver)
+          (is (eq :cancelled outcome))
+          (is (< (seconds-since start) 10) "the parked call was cut, not waited out")
+          (is (equal '((:call . "h1") (:call . "n2") (:result . "h1") (:result . "n2"))
+                     (tool-fact-order "overlap-cancel")) "every call closed, in model order")
+          (let ((texts (mapcar #'nlk:tool-result-event-result
+                               (session-events "overlap-cancel" :type 'nlk:tool-result-event))))
+            (is (search "interrupted by user" (first texts)) (first texts))
+            (is (equal "napped n2" (second texts)) "the call that finished keeps its answer")))))))
+
+(deftest a-round-with-one-runnable-call-keeps-the-turn-thread (with-session-store ("lone"))
+  ;; A listed tool's call beside a call preflight refused: one runnable call,
+  ;; so the round keeps the sequential shape and the body the turn thread.
+  (with-overlapping-tools ("nap")
+    (let ((trace (list '()))
+          (driver sb-thread:*current-thread*))
+      (register-nap-tool trace)
+      (with-durable-turn (turn "lone" :command-id "lone-cmd" :input "go" :current t)
+        (let ((messages (nle::execute-tool-calls
+                         (vector (nap-call "n1" 10) (wire-tool-call "x2" "no-such-tool" "{}"))
+                         (compiled-context '()))))
+          (is (eq driver (third (find :start (car trace) :key #'first))) "on the turn thread")
+          (is (equal '((:call . "n1") (:result . "n1") (:call . "x2") (:result . "x2"))
+                     (tool-fact-order "lone")))
+          (is (equal '(nil t) (mapcar (lambda (result) (and (nlk:tool-result-event-failed result) t))
+                                      (session-events "lone" :type 'nlk:tool-result-event))))
+          (is (equal '("n1" "x2") (message-call-ids messages)))
+          (is (not (search "[seq " (gethash "content" (second messages)))) "a refusal answers without a seq, as before"))))))
+
+(deftest a-metered-refusal-answers-in-its-place-in-an-overlapping-round (with-session-store ("metered"))
+  ;; A budget of two calls: the round's first two run at once, the third is
+  ;; refused before anything runs and answers its refusal in its own place.
+  (with-overlapping-tools ("nap")
+    (let ((trace (list '()))
+          (nle::*live-turn* (nle::%make-live-turn :session-id "metered" :turn-id "t"
+                                                  :budget '(:calls 2))))
+      (register-nap-tool trace)
+      (with-durable-turn (turn "metered" :command-id "metered-cmd" :input "go" :current t)
+        (let* ((start (get-internal-real-time))
+               (messages (nle::execute-tool-calls
+                          (vector (nap-call "n1" 200) (nap-call "n2" 200) (nap-call "n3" 200))
+                          (compiled-context '())))
+               (elapsed (seconds-since start))
+               (results (session-events "metered" :type 'nlk:tool-result-event)))
+          (is (< elapsed 0.38) "the two calls the budget let through ran at once")
+          (is (equal '("n1" "n2")
+                     (sort (mapcar #'second (remove :end (car trace) :key #'first)) #'string<)) "the refused call ran nothing")
+          (is (equal '((:call . "n1") (:call . "n2") (:call . "n3")
+                       (:result . "n1") (:result . "n2") (:result . "n3"))
+                     (tool-fact-order "metered")))
+          (is (equal '(nil nil t) (mapcar (lambda (result)
+                                            (and (nlk:tool-result-event-failed result) t))
+                                          results)))
+          (is (equal '("n1" "n2" "n3") (message-call-ids messages)))
+          (is (eql 0 (search "ERROR: refused: this turn has spent its budget"
+                             (gethash "content" (third messages)))))
+          (is (nle::live-turn-closing nle::*live-turn*) "the refusal marks the turn closing"))))))
+
+(deftest only-snippets-that-touch-shared-state-keep-a-round-sequential ()
+  ;; The eval gate: a definer, a verb that rewrites what later snippets read,
+  ;; or a read of the snippet history keeps the round sequential; quoted data,
+  ;; a #'NAME, a multiplication and a text that reads to nothing do not.
+  (dolist (text '("(defun probe () 1)" "(context :drop t)" "(print *)" "(list ** 1)"
+                  "`(a ,(defvar *probe* 1))" "(let ((f (lambda () (defmacro m () 1)))) f)"
+                  "(sh \"ls\") (load \"x.lisp\")"))
+    (is (nle::serial-snippet-p text) text))
+  (dolist (text '("(sh \"ls\")" "(* 2 3)" "(mapcar #'* '(1 2) '(3 4))" "'(defun quoted)"
+                  "(list '*)" "#1=(progn . #1#)" "" "#<" "(sleep 0.1)"))
+    (is (not (nle::serial-snippet-p text)) text))
+  (flet ((round-of (&rest specs)
+           (mapcar (lambda (spec)
+                     (nle::make-tool-run :name (first spec) :arguments (second spec)
+                                         :refusal (third spec)))
+                   specs)))
+    (let ((plain (nlk:json-object "form" "(sleep 0)"))
+          (defining (nlk:json-object "form" "(defun probe () 1)")))
+      (is (nle::concurrent-round-p (round-of (list "eval" plain) (list "eval" plain))))
+      (is (not (nle::concurrent-round-p (round-of (list "eval" plain)))) "one call")
+      (is (not (nle::concurrent-round-p (round-of (list "eval" plain)
+                                                  (list "eval" plain "ERROR: refused")))) "one runnable call")
+      (is (not (nle::concurrent-round-p (round-of (list "eval" plain) (list "eval" defining)))) "a definer runs alone")
+      (is (not (nle::concurrent-round-p (round-of (list "eval" plain) (list "step" nil)))) "a tool not listed runs alone")
+      (is (not (nle::concurrent-round-p (round-of (list "eval" plain)
+                                                  (list "eval" (nlk:json-object "form" 3))))) "a form that is not text runs alone"))))
+
+(deftest two-eval-calls-of-a-round-evaluate-at-once ()
+  ;; The tool the gate lists, end to end: two 350 ms eval snippets of one
+  ;; round answer in about one snippet's time, each its own value, in model
+  ;; order.
+  (unwind-protect
+       (with-session-store ("eval-overlap")
+         (with-durable-turn (turn "eval-overlap" :command-id "eval-overlap-cmd" :input "go"
+                                                 :current t)
+           (let* ((context (compiled-context '()))
+                  (start (get-internal-real-time))
+                  (messages (nle::execute-tool-calls
+                             (vector (wire-tool-call "e1" "eval"
+                                                     "{\"form\": \"(progn (sleep 0.35) :first)\"}")
+                                     (wire-tool-call "e2" "eval"
+                                                     "{\"form\": \"(progn (sleep 0.35) :second)\"}"))
+                             context))
+                  (elapsed (seconds-since start))
+                  (results (session-events "eval-overlap" :type 'nlk:tool-result-event)))
+             (is (<= 0.35 elapsed))
+             (is (< elapsed 0.6) "the snippets overlapped")
+             (is (equal '("e1" "e2") (message-call-ids messages)))
+             (is (search "FIRST" (gethash "content" (first messages))))
+             (is (search "SECOND" (gethash "content" (second messages))))
+             (is (notany #'nlk:tool-result-event-failed results))
+             (is (equal '((:call . "e1") (:call . "e2") (:result . "e1") (:result . "e2"))
+                        (tool-fact-order "eval-overlap"))))))
+    (nle::destroy-all-execs (nle::exec-registry-instance))))
+
+(deftest an-overlapping-round-shares-one-bracket-and-checkpoints-every-call (with-temp-store ())
+  ;; Calls that ran at once share one workspace bracket: one baseline walk
+  ;; and one closing walk for the round, the round's diff riding its last
+  ;; call's result, and a checkpoint of the round's tree under every call.
+  (let ((workspace (temp-directory "roundwalk")))
+    (if (not (nlk:git-available-p))
+        (is t "git unavailable: no walk to count")
+        (with-workspace-captures (t)
+          (nlk:create-session :id "roundwalk" :cwd (namestring workspace))
+          (with-overlapping-tools ("write")
+            (let ((walks 0))
+              (nle:register-tool "write" (probe-schema)
+                                 (lambda (args)
+                                   (write-temp-file
+                                    (merge-pathnames (gethash "file" args) workspace) "x")
+                                   "wrote"))
+              (let ((turn (nlk:admit-turn "roundwalk" "roundwalk-cmd" "go"))
+                    (context (compiled-context '())))
+                (with-stubbed-fdefinitions
+                    ((nlk:capture-workspace-tree (store)
+                      (incf walks)
+                      (funcall original store)))
+                  (let ((nle::*current-durable-turn* turn))
+                    (nle::execute-tool-calls
+                     (vector (wire-tool-call "w1" "write" "{\"file\": \"a.txt\"}")
+                             (wire-tool-call "w2" "write" "{\"file\": \"b.txt\"}"))
+                     context)))
+                (is (= 2 walks) "one baseline walk and one closing walk for the round")
+                (let ((captures (nlk:session-workspace-captures "roundwalk"))
+                      (results (session-events "roundwalk" :type 'nlk:tool-result-event)))
+                  (is (equal '("w1" "w2")
+                             (sort (mapcar (lambda (capture) (getf capture :tool-call-id)) captures)
+                                   #'string<)) "one checkpoint per call")
+                  (is (= 1 (length (remove-duplicates (mapcar (lambda (capture)
+                                                                (getf capture :tree-sha))
+                                                              captures)
+                                                      :test #'equal))) "both anchor the round's tree")
+                  (dolist (capture captures)
+                    (is (= 40 (length (or (getf capture :tree-sha) ""))))
+                    (is (not (equal (getf capture :pre-tree-sha) (getf capture :tree-sha)))))
+                  (flet ((paths (call-id)
+                           (let* ((result (find call-id results
+                                                :key #'nlk:tool-result-event-call-id
+                                                :test #'equal))
+                                  (metadata (and result
+                                                 (nlk::tool-result-event-metadata result)))
+                                  (document (and (hash-table-p metadata)
+                                                 (gethash "workspace_diff" metadata))))
+                             (and (hash-table-p document)
+                                  (sort (map 'list (lambda (file) (gethash "path" file))
+                                             (gethash "files" document))
+                                        #'string<)))))
+                    (is (null (paths "w1")) "no diff rides the first call")
+                    (is (equal '("a.txt" "b.txt") (paths "w2")) "the round's rides the last")))
+                (nlk:complete-turn turn nil))))))))
+
 ;;; --- the loop, offline --------------------------------------------------
 
 (deftest loop-returns-on-a-plain-answer (let ((session (nle::make-session))))
@@ -1563,7 +1923,6 @@ dex:post's, unused."
   (with-session-store ("bg-silent")
     (let ((posts 0) (nle::*retry-base-delay* 0))
       (with-stubbed-fdefinition (dex:post (url &rest args)
-                                 (declare (ignore url))
                                  ;; Silent every time it is asked after the handoff.
                                  (values (silent-handoff-post (min 2 (incf posts)) args) 200))
         (nlk:with-cleanup ((dolist (entry (nle::list-evals))
@@ -1585,7 +1944,6 @@ dex:post's, unused."
   (with-session-store ("bg-silent-read")
     (let ((posts 0) (third-body nil) (nle::*retry-base-delay* 0))
       (with-stubbed-fdefinition (dex:post (url &rest args)
-                                 (declare (ignore url))
                                  (when (= 3 (incf posts))
                                    (let ((content (getf args :content)))
                                      (setf third-body
@@ -2747,7 +3105,6 @@ lane function, so nothing dials."
            (nle::failover-candidate-config (provider model)
              (stub-effective-provider-config provider model))
            (nle::call-provider-streaming (context &key on-part)
-             (declare (ignorable on-part))
              (incf calls)
              (if (equal "alt-model" (nle::effective-provider-config-model context.provider-config))
                  (wire-message "assistant" :content "answered on the candidate")
@@ -2833,7 +3190,6 @@ lane function, so nothing dials."
          (nle::failover-candidate-config (provider model)
            (stub-effective-provider-config provider model))
          (nle::call-provider-streaming (context &key on-part)
-           (declare (ignorable on-part))
            (incf calls)
            (if (equal "alt-model" (nle::effective-provider-config-model context.provider-config))
                (wire-message "assistant" :content "answered on the candidate")
@@ -2849,7 +3205,6 @@ lane function, so nothing dials."
          (nle::failover-candidate-config (provider model)
            (stub-effective-provider-config provider model))
          (nle::call-provider-streaming (context &key on-part)
-           (declare (ignorable on-part))
            (incf calls)
            (if (equal "alt-model" (nle::effective-provider-config-model context.provider-config))
                (wire-message "assistant" :content "OK")
@@ -2926,7 +3281,6 @@ refusal; NIL, an answer; past the list, an answer)."
              (nle::failover-candidate-config (provider model)
                (stub-effective-provider-config provider model))
              (nle::call-provider-streaming (context &key on-part)
-               (declare (ignore on-part))
                (push (and nle::*attempt-watch* (nle::attempt-watch-next nle::*attempt-watch*)) watched)
                (if (equal "alt-model" (nle::effective-provider-config-model context.provider-config))
                    (wire-message "assistant" :content "answered on the candidate")
@@ -2956,7 +3310,6 @@ refusal; NIL, an answer; past the list, an answer)."
         (with-stubbed-fdefinitions
             ((nle::failover-chain () '())
              (nle::call-provider-streaming (context &key on-part)
-               (declare (ignore context on-part))
                (setf seen nle::*attempt-watch*)
                (wire-message "assistant" :content "ok")))
           (nle::call-provider (user-context)))
@@ -2985,7 +3338,6 @@ refusal; NIL, an answer; past the list, an answer)."
              (nle::failover-candidate-config (provider model)
                (stub-effective-provider-config provider model))
              (nle::call-provider-streaming (context &key on-part)
-               (declare (ignore context on-part))
                (error 'nle::provider-error
                       :status 503 :scope :request
                       :detail "{\"error\":{\"message\":\"every lane is down\"}}")))
@@ -3029,7 +3381,6 @@ refusal; NIL, an answer; past the list, an answer)."
              (nle::failover-candidate-config (provider model)
                (stub-effective-provider-config provider model))
              (nle::call-provider-streaming (context &key on-part)
-               (declare (ignore on-part))
                (let ((model (nle::effective-provider-config-model context.provider-config)))
                  (cond ((equal model "ma")
                         (error 'nle::provider-error :status 400 :scope :request
@@ -3067,7 +3418,6 @@ refusal; NIL, an answer; past the list, an answer)."
              (nle::failover-candidate-config (provider model)
                (stub-effective-provider-config provider model))
              (nle::call-provider-streaming (context &key on-part)
-               (declare (ignore on-part))
                (let ((model (nle::effective-provider-config-model context.provider-config)))
                  (cond ((equal model answer-on)
                         (wire-message "assistant" :content "answered on the second candidate"))
@@ -3118,7 +3468,6 @@ refusal; NIL, an answer; past the list, an answer)."
            (nle::failover-candidate-config (provider model)
              (stub-effective-provider-config provider model))
            (nle::call-provider-streaming (context &key on-part)
-             (declare (ignorable on-part))
              (let ((model (nle::effective-provider-config-model context.provider-config)))
                (push model asked)
                (if (equal "alt-model" model)
@@ -3177,6 +3526,45 @@ refusal; NIL, an answer; past the list, an answer)."
     (is (= 2 calls) "one refusal, one candidate: no retry was spent")
     (is (equal '("connection_refused") (mapcar (lambda (payload) (getf payload :reason)) parts)) "the move names the refusal")))
 
+(deftest a-lost-network-path-to-a-host-that-answered-is-waited-out
+    (let ((nle::*max-request-retries* 2) (nle::*retry-base-delay* 0)
+          (nle::*lost-path-retry-seconds* 0) (nle::*lost-path-patience* 60)
+          (nle::*answered-addresses* (make-hash-table :test 'equal :synchronized t))
+          (lost 0) (calls 0) (parts '())))
+  ;; The machine lost its uplink mid-turn (2026-11-27, five minutes): every
+  ;; running turn spent its request budget, four retries and about 3 s of
+  ;; backoff, inside the first minute, a fork fifty minutes into its work
+  ;; among them, and failed 40 s before the network came back. A host that
+  ;; answered before exists, so its name failing to resolve is the path going
+  ;; down: the round waits it out past the budget. A host that never answered
+  ;; may be a mistyped base_url, and stands at the budget as before.
+  (flet ((post (url)
+           (incf calls)
+           (nle::cancellable-post ("{}" url)
+             (if (plusp lost)
+                 (progn (decf lost) (error 'usocket:ns-host-not-found-error))
+                 (wire-message "assistant" :content "answered")))))
+    (with-streaming-provider-stub (nil nil (post "https://api.example.test/v1/chat/completions"))
+      (is (equal "answered" (gethash "content" (nle::call-provider (user-context)))))
+      (setf lost 5 calls 0)
+      (let ((message (nle::call-provider
+                      (user-context)
+                      :on-part (lambda (part)
+                                 (when (eq :stream-retry part.kind) (push part.payload parts))))))
+        (is (equal "answered" (gethash "content" message)) "five lost attempts on a budget of two, then the answer")))
+    (is (= 6 calls) "every lost attempt was tried again")
+    (is (equal '(nil nil nil 2 2) (mapcar (lambda (payload) (getf payload :limit)) parts)) "past the budget a retry counts to no limit")
+    (setf lost 99 calls 0)
+    (with-streaming-provider-stub (nil nil (post "https://api.typo.test/v1/chat/completions"))
+      (is-carrying (text (princ-to-string (signals-error nle::provider-error (nle::call-provider (user-context)))))
+        "host not found at api.typo.test:443"))
+    (is (= 3 calls) "a host that never answered spends the budget and stands")
+    (setf lost 99 calls 0)
+    (let ((nle::*lost-path-patience* 0))
+      (with-streaming-provider-stub (nil nil (post "https://api.example.test/v1/chat/completions"))
+        (signals-error nle::provider-error (nle::call-provider (user-context)))))
+    (is (= 3 calls) "with the patience spent, a lost path stands at the budget")))
+
 (deftest an-unresolvable-candidate-is-recorded-and-skipped (with-session-store ("failover-bad"))
   (with-durable-turn (turn "failover-bad" :command-id "failover-bad-cmd" :input "go" :current t :retry-delay 0)
     (let* ((nle::*max-stream-retries* 0)
@@ -3191,7 +3579,6 @@ refusal; NIL, an answer; past the list, an answer)."
                         :detail "provider broken names no sdk")
                  (stub-effective-provider-config provider model)))
            (nle::call-provider-streaming (context &key on-part)
-             (declare (ignore on-part))
              (if (equal "alt-model" (nle::effective-provider-config-model context.provider-config))
                  (wire-message "assistant" :content "the second candidate")
                  (error 'nle::provider-error
@@ -3211,7 +3598,6 @@ refusal; NIL, an answer; past the list, an answer)."
       (with-stubbed-fdefinitions
           ((nle::failover-chain () nil)
            (nle::call-provider-streaming (context &key on-part)
-             (declare (ignore context on-part))
              (error 'nle::provider-error
                     :status 503 :scope :request :detail "down")))
         (handler-case
@@ -3878,11 +4264,94 @@ ATTACH-VISIBLE-IMAGES puts in front of the round."
         (calls 0))
     (with-stubbed-fdefinitions
         ((nle::call-provider-streaming (context &key on-part)
-           (declare (ignore context on-part))
            (incf calls)
            (wire-message "assistant" :content "never reached")))
       (signals-error nle::provider-no-output-room (nle::call-provider context)))
     (is (zerop calls) "no round trip is spent on a request that cannot answer")))
+
+(deftest a-ratio-alone-filling-the-window-is-forgotten-and-the-round-goes ()
+  ;; One round's measured prompt over its estimate scales every later
+  ;; estimate, and it is measured again only after a round the server
+  ;; answered. A lane that reported a whole inner loop's usage as one round's
+  ;; set it at 168x: every later request, at its own chars/4 a tenth of the
+  ;; window, scaled past it and was refused before it was sent, so nothing
+  ;; could ever measure the ratio again and the lane failed every turn, in
+  ;; every session, until the image restarted. An observation is clamped at
+  ;; four now, and four times a request a quarter of the window still fills it.
+  (let ((nle::*context-estimate-calibration* (make-hash-table :test #'equal))
+        (context (nle::context-with
+                  (user-context (make-string 40000 :initial-element #\x))
+                  :provider-config (nle::make-effective-provider-config
+                                    :provider "p" :model "m" :api-key "k"
+                                    :lane "openai-completions"
+                                    :endpoint "http://stub.invalid"
+                                    :context-tokens 44000
+                                    :context-tokens-operator-p t
+                                    :output-limit 16000)))
+        (calls 0))
+    (nle::observe-context-estimate "p" "m" 1000 168000)
+    (is (= 4.0d0 (nle::context-estimate-ratio "p" "m")) "the 168x round stands at the bound")
+    (with-stubbed-fdefinitions
+        ((nle::call-provider-streaming (context &key on-part)
+           (incf calls)
+           (wire-message "assistant" :content "answered")))
+      (is (equal "answered" (gethash "content" (nle::call-provider context)))))
+    (is (= 1 calls) "the round is sent, so the server's answer can measure the ratio again")
+    (is (= 1.0d0 (nle::context-estimate-ratio "p" "m")) "the ratio that refused it is forgotten")))
+
+(deftest a-cache-write-round-measures-its-whole-prompt (with-temp-store ())
+  ;; An Anthropic round that writes the cache reports input 2, read 2012 and
+  ;; written 150000, the three disjoint. Input and read alone measured the
+  ;; 150k prompt at 2k, a ratio of 0.015 every later request of the model was
+  ;; scaled by, and the floor it proved was Anthropic's cache-exclusive total.
+  (let* ((nle::*context-estimate-calibration* (make-hash-table :test #'equal))
+         (context (nle::context-with
+                   (user-context (make-string 516000 :initial-element #\x))
+                   :provider-config (nle::make-effective-provider-config
+                                     :provider "cw-p" :model "cw-m" :api-key "k"
+                                     :lane "openai-completions"
+                                     :endpoint "http://stub.invalid"
+                                     :context-tokens 1000000
+                                     :output-limit 16000)))
+         (estimated (nle::compiled-context-estimated-tokens context)))
+    (with-streaming-provider-stub
+        (request-context on-part
+         (values (wire-message "assistant" :content "written")
+                 (nle::make-provider-usage :input-tokens 2 :cached-input-tokens 2012
+                                           :cache-write-tokens 150000 :output-tokens 300
+                                           :total-tokens 302)
+                 "stop"))
+      (is (equal "written" (gethash "content" (nle::call-provider context)))))
+    (is (< 125000 estimated 135000) estimated)
+    ;; the measured prompt is input, read and written: about 1.17, not 0.015
+    (is (= (/ 152014d0 estimated) (nle::context-estimate-ratio "cw-p" "cw-m")))
+    (is (< 1.12d0 (nle::context-estimate-ratio "cw-p" "cw-m") 1.22d0))
+    ;; the floor is the whole prompt and the answer, not the cache-exclusive total
+    (is (= 152314 (nlk:context-window-observation "cw-p" "cw-m")))))
+
+(deftest a-request-over-the-window-at-its-own-estimate-keeps-its-ratio-and-is-refused ()
+  ;; Forgetting the ratio is for a request that fits without it: one whose
+  ;; chars/4 estimate already fills the window is refused as before, and the
+  ;; ratio it was measured under stays.
+  (let ((nle::*context-estimate-calibration* (make-hash-table :test #'equal))
+        (context (nle::context-with
+                  (user-context (make-string 40000 :initial-element #\x))
+                  :provider-config (nle::make-effective-provider-config
+                                    :provider "p" :model "m" :api-key "k"
+                                    :lane "openai-completions"
+                                    :endpoint "http://stub.invalid"
+                                    :context-tokens 8192
+                                    :context-tokens-operator-p t
+                                    :output-limit 4096)))
+        (calls 0))
+    (nle::observe-context-estimate "p" "m" 1000 2000)
+    (with-stubbed-fdefinitions
+        ((nle::call-provider-streaming (context &key on-part)
+           (incf calls)
+           (wire-message "assistant" :content "never reached")))
+      (signals-error nle::provider-no-output-room (nle::call-provider context)))
+    (is (zerop calls))
+    (is (= 2.0d0 (nle::context-estimate-ratio "p" "m")))))
 
 (deftest chat-request-carries-capability-derived-max-tokens (with-catalog-fixture (path))
   (let* ((nle::*model* "acme-large")
@@ -4486,7 +4955,6 @@ every one of them."
   (flet ((headers-sent (endpoint &aux (captured nil))
            (let ((nle::*endpoint* endpoint))
              (with-stubbed-fdefinition (dex:post (url &rest args)
-                                        (declare (ignore url))
                                         (setf captured (getf args :headers))
                                         (values (make-sse-stream (chunk-json "ok")) 200))
                (nle::call-provider-streaming (user-context))))
@@ -5052,6 +5520,39 @@ next boot resume."
     (is (= 1 calls) "nothing evictable means no blind retry")
     (is (zerop (nlk:retained-history-floor "overflow-stuck")))))
 
+(deftest a-floor-over-the-declared-window-yields-to-the-server-s-rejection (with-temp-store ())
+  ;; A floor outranks every ceiling, so one written from a lane's whole-turn
+  ;; usage (agy's summed turn: 2.5M for a model that declares 1M) held the
+  ;; window at a size no request ever reached, through every restart. When
+  ;; the server then refuses a request smaller than that floor, the catalog
+  ;; and the server both stand against it, and the rejection takes its place.
+  (let ((nle::*context-estimate-calibration* (make-hash-table :test #'equal))
+        (context (nle::context-with
+                  (user-context (make-string 80000 :initial-element #\x))
+                  :provider-config (nle::make-effective-provider-config
+                                    :provider "fl-p" :model "fl-m" :api-key "k"
+                                    :lane "openai-completions"
+                                    :endpoint "http://stub.invalid"
+                                    :context-tokens 16000
+                                    :output-limit 4000))))
+    (nlk:observe-context-window-floor "fl-p" "fl-m" 40000)
+    (is (= 40000 (nle::context-window-belief "fl-p" "fl-m" 16000 nil)))
+    (with-stubbed-fdefinitions
+        ((nle::call-provider-streaming (context &key on-part)
+           (error 'nle::provider-error :status 413 :detail "context too large")))
+      (ignore-errors (nle::call-provider context)))
+    (is (= 16000 (nle::context-window-belief "fl-p" "fl-m" 16000 nil)) "the declared window stands")
+    (is (null (nlk:context-window-observation "fl-p" "fl-m")) "the floor is withdrawn"))
+  ;; A floor inside the declared window still outranks an estimate-grade
+  ;; ceiling under it, as it did.
+  (nlk:observe-context-window-floor "fl-p2" "fl-m2" 12000)
+  (nle::observe-context-window-rejection
+   (nle::make-effective-provider-config :provider "fl-p2" :model "fl-m2" :context-tokens 16000
+                                        :api-key "k" :lane "openai-completions"
+                                        :endpoint "http://stub.invalid")
+   10000)
+  (is (= 12000 (nlk:context-window-observation "fl-p2" "fl-m2"))))
+
 (deftest provider-output-limit-400-evicts-nothing (with-temp-store ())
   ;; A 400 saying `max_tokens' exceeds the model's output limit would read as
   ;; an overflow on the bare `token' needle and evict turns. Only the window's
@@ -5435,6 +5936,233 @@ next boot resume."
          (betas (nle::apply-anthropic-cache-breakpoints body)))
     (is (member "extended-cache-ttl-2025-04-11" betas :test #'equal))
     (is (equal "1h" (gethash "ttl" (gethash "cache_control" system-block))))))
+
+;;; --- breakpoints across a turn boundary ------------------------------------
+
+(defun anthropic-turns-context (turns &key images &aux (nle::*provider* "anthropic")
+                                                     (nle::*endpoint* nil))
+  "A Messages-lane context over TURNS, message lists oldest first, the last
+the live turn, with IMAGES, (ANCHOR . IMAGES) groups, attached to it."
+  (nle::compile-turn-context
+   (nle::record-with #'nle::make-context-request
+                     (nle::snapshot-context-request
+                      nil
+                      :messages (reduce #'append turns)
+                      :history-turns (loop for (messages . more) on turns
+                                           collect (nle::make-history-turn
+                                                    :messages messages :terminal-p (and more t))))
+                     :visible-images images)))
+
+(defun cache-marks (body &aux (marks '()))
+  "Every block of BODY carrying a cache_control marker, in prompt order, as
+(WHERE INDEX): WHERE :TOOLS, :SYSTEM or a message index."
+  (flet ((scan (where blocks)
+           (when (vectorp blocks)
+             (loop for block across blocks
+                   for index from 0
+                   when (and (hash-table-p block) (gethash "cache_control" block))
+                     do (push (list where index) marks)))))
+    (scan :tools (gethash "tools" body))
+    (scan :system (gethash "system" body))
+    (loop for message across (or (gethash "messages" body) #())
+          for index from 0
+          do (scan index (gethash "content" message)))
+    (nreverse marks)))
+
+(defun cache-prefix-text (body through &key markers)
+  "BODY's tools, system and messages up to THROUGH, a message index, as the
+JSON text the prompt cache keys that prefix by; the cache_control markers
+left out unless MARKERS."
+  (labels ((strip (value)
+             (typecase value
+               (hash-table (unless markers (remhash "cache_control" value))
+                (loop for item being the hash-values of value do (strip item)))
+               ((and vector (not string)) (map nil #'strip value)))
+             value))
+    (let ((copy (strip (nle::copy-json-value body))))
+      (nlk:encode-json-object
+       (json-obj "tools" (or (gethash "tools" copy) #())
+                 "system" (gethash "system" copy)
+                 "messages" (subseq (gethash "messages" copy) 0 (1+ through)))))))
+
+(defun cache-turn-one ()
+  "A finished turn: a question, one tool round, the answer."
+  (list (nle::message "user" "turn one")
+        (wire-message "assistant" :content "checking"
+                                  :tool-calls (vector (wire-tool-call "call-1" "eval" "{}")))
+        (nle::message "tool" "3" :name "eval" :tool-call-id "call-1")
+        (wire-message "assistant" :content "turn one done")))
+
+(defun cache-turn-two (&key live)
+  "Turn two as its own second round sends it (LIVE), its thinking signed, or
+as the turn after it folds it: answered, the thinking gone."
+  (let ((call (wire-message "assistant" :content "looking"
+                                        :tool-calls (vector (wire-tool-call "call-2" "eval" "{}")))))
+    (when live
+      (setf (gethash "reasoning_blocks" call)
+            (vector (json-obj "thinking" "hmm" "signature" "sig-2"))))
+    (append (list (nle::message "user" "turn two") call
+                  (nle::message "tool" "4" :name "eval" :tool-call-id "call-2"))
+            (unless live (list (wire-message "assistant" :content "turn two done"))))))
+
+(deftest anthropic-cache-breakpoint-keeps-the-turns-ahead-across-a-turn-that-changed ()
+  ;; Turn two carries an image and signed thinking; once it ends, turn three
+  ;; folds it without either. Every tail entry turn two wrote sits behind
+  ;; that change, so turn three reads only what turn two marked at turn
+  ;; one's end -- and marks that end itself, however long turn two ran.
+  (let* ((image '((nil ("image/png" . "QUJD"))))
+         (round-one (nle::anthropic-request-body
+                     (anthropic-turns-context (list (cache-turn-one) (list (nle::message "user" "turn two")))
+                                              :images image)))
+         (round-two (nle::anthropic-request-body
+                     (anthropic-turns-context (list (cache-turn-one) (cache-turn-two :live t))
+                                              :images image)))
+         (turn-three (nle::anthropic-request-body
+                      (anthropic-turns-context (list (cache-turn-one) (cache-turn-two)
+                                                     (list (nle::message "user" "turn three"))))))
+         (two (gethash "messages" round-two))
+         (three (gethash "messages" turn-three)))
+    ;; the premise: turn two sends its image and its thinking, turn three neither
+    (is (equal '("text" "image") (map 'list (lambda (block) (gethash "type" block))
+                                      (gethash "content" (aref two 4)))))
+    (is (equal "thinking" (gethash "type" (aref (gethash "content" (aref two 5)) 0))))
+    (is (equal '("text") (map 'list (lambda (block) (gethash "type" block))
+                              (gethash "content" (aref three 4)))))
+    (is (notany (lambda (block) (equal "thinking" (gethash "type" block)))
+                (gethash "content" (aref three 5))))
+    ;; turn two's own prefix changed: no entry it wrote from there on is read again
+    (is (not (equal (cache-prefix-text round-two 4) (cache-prefix-text turn-three 4))))
+    ;; turn one ends at message 3; turn two's first round marks it beside the
+    ;; tail and the round before it, which lies in turn one
+    (is (equal '((:system 0) (2 0) (3 0) (4 1)) (cache-marks round-one)))
+    ;; its second round marks it beside the tail and turn two's own round boundary
+    (is (equal '((:system 0) (3 0) (4 1) (6 0)) (cache-marks round-two)))
+    ;; turn three marks turn two's end for the next turn, and turn one's end, to read
+    (is (equal '((:system 0) (3 0) (7 0) (8 0)) (cache-marks turn-three)))
+    (dolist (body (list round-one round-two turn-three))
+      (is (<= (length (cache-marks body)) 4) "never more than the four breakpoints"))
+    ;; what turn two wrote at turn one's end is turn three's prefix there, byte
+    ;; for byte: tools, system and turn one, the markers included, and the
+    ;; first round's with the markers aside
+    (is (equal (cache-prefix-text round-two 3 :markers t) (cache-prefix-text turn-three 3 :markers t)))
+    (is (equal (cache-prefix-text round-one 3) (cache-prefix-text turn-three 3)))))
+
+(deftest anthropic-cache-breakpoint-at-a-turn-end-merged-into-the-next-turn ()
+  ;; A turn stopped behind its tool result: the next turn's question merges
+  ;; into the same user message, and the turn's end is that message's
+  ;; tool_result block, not the question behind it.
+  (let* ((stopped (butlast (cache-turn-one)))
+         (body (nle::anthropic-request-body
+                (anthropic-turns-context (list stopped (list (nle::message "user" "turn two"))))))
+         (blocks (gethash "content" (aref (gethash "messages" body) 2))))
+    (is (equal '("tool_result" "text") (map 'list (lambda (block) (gethash "type" block)) blocks)))
+    (is (equal '((:system 0) (0 0) (2 0) (2 1)) (cache-marks body)))))
+
+(deftest anthropic-cache-breakpoints-in-a-turn-with-none-ahead ()
+  ;; One live turn, compiled with its history turn or without, images or not:
+  ;; the tail, the previous round's boundary, system and tools, as before.
+  (let* ((turn (list (nle::message "user" "add")
+                     (wire-message "assistant" :content "checking"
+                                               :tool-calls (vector (wire-tool-call "call-1" "eval" "{}")))
+                     (nle::message "tool" "3" :name "eval" :tool-call-id "call-1")))
+         (flat (nle::anthropic-request-body (anthropic-context turn)))
+         (one (nle::anthropic-request-body (anthropic-turns-context (list turn))))
+         (pictured (nle::anthropic-request-body
+                    (anthropic-turns-context (list turn) :images '((nil ("image/png" . "QUJD")))))))
+    (is (equal '((:tools 0) (:system 0) (0 0) (2 0)) (cache-marks flat)))
+    (is (equal (cache-marks flat) (cache-marks one)) "a live turn alone is the flat compile")
+    (is (equal '((:tools 0) (:system 0) (0 1) (2 0)) (cache-marks pictured))))
+  ;; a lone question: the tail, system and tools
+  (is (equal '((:tools 0) (:system 0) (0 0))
+             (cache-marks (nle::anthropic-request-body (anthropic-user-context "add")))))
+  ;; no messages, or no message member at all: the static markers alone
+  (dolist (body (list (json-obj "system" (vector (json-obj "type" "text" "text" "s")) "messages" (vector))
+                      (json-obj "system" (vector (json-obj "type" "text" "text" "s")))))
+    (is (null (nle::apply-anthropic-cache-breakpoints body :turn-ends '((0 . 0) (0 . 0)))))
+    (is (equal '((:system 0)) (cache-marks body)))))
+
+(deftest anthropic-cache-breakpoints-ahead-of-a-turn-spend-only-what-explicit-markers-leave ()
+  ;; Two explicit markers on the system blocks leave two: the tail and the
+  ;; end of the turn ahead, in that order.
+  (let* ((context (anthropic-turns-context (list (cache-turn-one) (cache-turn-two :live t))))
+         (body (nle::anthropic-request-body context)))
+    (is (equal '((:system 0) (3 0) (4 0) (6 0)) (cache-marks body)))
+    (loop for message across (gethash "messages" body)
+          do (loop for block across (gethash "content" message)
+                   do (remhash "cache_control" block)))
+    (setf (gethash "system" body)
+          (vector (json-obj "type" "text" "text" "a" "cache_control" (json-obj "type" "ephemeral"))
+                  (json-obj "type" "text" "text" "b" "cache_control" (json-obj "type" "ephemeral"))))
+    (nle::apply-anthropic-cache-breakpoints body :turn-ends '((3 . 0) nil))
+    (is (equal '((:system 0) (:system 1) (3 0) (6 0)) (cache-marks body)))))
+
+(deftest anthropic-cache-ttl-reads-the-anthropic-cache-section ()
+  (let ((context (anthropic-turns-context (list (cache-turn-one) (cache-turn-two :live t)))))
+    (flet ((send (config)
+             (with-temp-file (path :contents config)
+               (let ((nle::*shared-config-path* path))
+                 (multiple-value-bind (body betas) (nle::anthropic-request-body context)
+                   (list (nle::cache-control-ttls
+                          (sb-ext:string-to-octets (nlk:encode-json-object body) :external-format :utf-8))
+                         betas))))))
+      ;; unconfigured: five minutes, no ttl member, no beta
+      (let ((body (nle::anthropic-request-body context)))
+        (is (= 4 (length (cache-marks body))))
+        (is (notany (lambda (mark)
+                      (destructuring-bind (where index) mark
+                        (gethash "ttl" (gethash "cache_control"
+                                                (aref (if (eq where :system)
+                                                          (gethash "system" body)
+                                                          (gethash "content" (aref (gethash "messages" body) where)))
+                                                      index)))))
+                    (cache-marks body))))
+      (is (equal '((300 300 300 300) nil) (send "{}")))
+      ;; the hour stamps every marker and asks for its beta, which cache warming reads as 3600 s
+      (is (equal '((3600 3600 3600 3600) ("extended-cache-ttl-2025-04-11"))
+                 (send "{\"anthropic_cache\": {\"static_ttl\": \"1h\", \"conversation_ttl\": \"1h\"}}")))
+      ;; the system's hour ahead of the conversation's five minutes
+      (is (equal '((3600 300 300 300) ("extended-cache-ttl-2025-04-11"))
+                 (send "{\"anthropic_cache\": {\"static_ttl\": \"1h\"}}")))
+      ;; the conversation's hour behind the system's five minutes is a request the API refuses
+      (signals-error nlk:config-refusal
+        (nlk:section-settings (nlk:find-section '("anthropic_cache"))
+                              (json-obj "conversation_ttl" "1h")))
+      ;; a refused section sends what every route accepts
+      (is (equal '((300 300 300 300) nil)
+                 (send "{\"anthropic_cache\": {\"conversation_ttl\": \"1h\"}}")))
+      ;; a bound policy stands instead of the section
+      (let ((nle::*anthropic-cache-breakpoints* '(:static "5m" :conversation "5m")))
+        (is (equal '((300 300 300 300) nil)
+                   (send "{\"anthropic_cache\": {\"static_ttl\": \"1h\", \"conversation_ttl\": \"1h\"}}"))))
+      (let ((nle::*anthropic-cache-breakpoints* '(:static "5m" :conversation "1h")))
+        ;; a bound conversation hour takes the static markers with it
+        (is (equal '((3600 3600 3600 3600) ("extended-cache-ttl-2025-04-11")) (send "{}"))))
+      (let ((nle::*anthropic-cache-breakpoints* nil))
+        (is (null (cache-marks (nle::anthropic-request-body context))) "NIL places none")))))
+
+(deftest anthropic-cache-room-ttl-covers-a-channel-session ()
+  (let ((asked '()))
+    (with-stubbed-fdefinition (nlk:session-source-kind (session-id)
+                                (push session-id asked)
+                                (if (equal session-id "discord-1") "channel" "gateway"))
+      (with-temp-file (path :contents "{\"anthropic_cache\": {\"static_ttl\": \"5m\"}}")
+        (let ((nle::*shared-config-path* path))
+          (is (equal '(:static "5m" :conversation "5m") (nle::anthropic-cache-policy "discord-1")))
+          (is (null asked) "no room_ttl asks no session its source")))
+      (with-temp-file (path :contents "{\"anthropic_cache\": {\"room_ttl\": \"1h\"}}")
+        (let ((nle::*shared-config-path* path))
+          (is (equal '(:static "1h" :conversation "1h") (nle::anthropic-cache-policy "discord-1")))
+          (is (equal '(:static "5m" :conversation "5m") (nle::anthropic-cache-policy "tui-1")))
+          (is (equal '(:static "5m" :conversation "5m") (nle::anthropic-cache-policy nil)))
+          (let ((body (json-obj "system" (vector (json-obj "type" "text" "text" "s"))
+                                "messages" (vector (json-obj "role" "user" "content"
+                                                             (vector (json-obj "type" "text" "text" "hi")))))))
+            (is (equal '("extended-cache-ttl-2025-04-11")
+                       (nle::apply-anthropic-cache-breakpoints
+                        body :policy (nle::anthropic-cache-policy "discord-1"))))
+            (is (equal '(3600 3600)
+                       (nle::cache-control-ttls
+                        (sb-ext:string-to-octets (nlk:encode-json-object body) :external-format :utf-8))))))))))
 
 ;;; --- the turn.provider_request durable fact --------------------------------
 
@@ -6256,15 +6984,41 @@ own provider with one model pinned to another lane.")
               (nle::*provider-models-memo* nil)
               (nle::*model-capability-memo* nil))
           (with-temp-file (nle::*provider-models-cache-path*
-                           :contents (format nil "{\"acme\": {\"fetched_at\": ~d, \"base_url\": \"https://api.acme.dev/v1\", \"error\": null, \"models\": [{\"id\": \"brand-new\", \"context_window\": 400000}, {\"id\": \"acme-large\", \"context_window\": 1}]}}"
+                           :contents (format nil "{\"acme\": {\"fetched_at\": ~d, \"base_url\": \"https://api.acme.dev/v1\", \"error\": null, \"models\": [{\"id\": \"brand-new\", \"context_window\": 400000}, {\"id\": \"acme-large\", \"context_window\": 131072}]}}"
                                              (get-universal-time)))
             (let ((new (nle::resolve-model-capability "brand-new" "acme")))
               (is (eql 400000 (nle::model-capability-context-tokens new)) "a model no catalog carries has the window its provider's listing names")
               (is (not (nle::model-capability-context-tokens-operator-p new)) "a prior, not the operator's contract"))
-            (is (eql 200000 (nle::model-capability-context-tokens (nle::resolve-model-capability "acme-large" "acme"))) "the catalog's window outranks the listing's")
+            (is (eql 131072 (nle::model-capability-context-tokens (nle::resolve-model-capability "acme-large" "acme"))) "the provider's listing outranks even its own catalog row")
             (is (null (nle::model-capability-context-tokens (nle::resolve-model-capability "brand-new" "elsewhere"))) "another provider's listing is not this one's")
             (nle::write-provider-models-cache (nlk:decode-json (format nil "{\"acme\": {\"fetched_at\": ~d, \"base_url\": \"https://api.acme.dev/v1\", \"error\": null, \"models\": [{\"id\": \"brand-new\", \"context_window\": 500000}]}}" (get-universal-time))))
-            (is (eql 500000 (nle::model-capability-context-tokens (nle::resolve-model-capability "brand-new" "acme"))) "a new listing moves the window at once")))))))
+            (is (eql 500000 (nle::model-capability-context-tokens (nle::resolve-model-capability "brand-new" "acme"))) "a new listing moves the window at once")
+            (is (eql 200000 (nle::model-capability-context-tokens (nle::resolve-model-capability "acme-large" "acme"))) "a model the listing drops is sized by the catalog again")))))))
+
+(deftest an-endpoints-listed-window-outranks-the-catalog ()
+  ;; #647: a vLLM serving gpt-oss-120b at max_model_len 131072 was sized by
+  ;; the first catalog namespace carrying that id (40000), since models.dev
+  ;; has no namespace for an operator's own endpoint, and every session
+  ;; evicted at 34k. The endpoint names the window it serves: a catalog row
+  ;; neither lowers nor raises it, and the operator's window outranks both.
+  (with-catalog-fixture (catalog)
+    (with-temp-auth (auth "{}")
+      (let ((nle::*auth-file-path* auth)
+            (nle::*provider-models-memo* nil)
+            (nle::*model-capability-memo* nil))
+        ;; a month old: a listing past its TTL still speaks for this base_url
+        (with-temp-file (nle::*provider-models-cache-path*
+                         :contents (format nil "{\"vllm\": {\"fetched_at\": ~d, \"base_url\": \"http://127.0.0.1:8000/v1\", \"error\": null, \"models\": [{\"id\": \"acme-large\", \"context_window\": 262144}, {\"id\": \"acme-mini\", \"context_window\": 16384}, {\"id\": \"acme-plain\"}]}}"
+                                           (- (get-universal-time) (* 30 86400))))
+          (flet ((window (model) (nle::model-capability-context-tokens (nle::resolve-model-capability model "vllm"))))
+            (with-temp-shared-config ("{\"providers\": {\"vllm\": {\"sdk\": \"openai-completions\", \"base_url\": \"http://127.0.0.1:8000/v1\", \"api_key\": \"k\"}}}")
+              (is (eql 262144 (window "acme-large")) "acme's 200000 row does not lower the endpoint's window")
+              (is (eql 16384 (window "acme-mini")) "nor its 32000 row raise it")
+              (is (not (nle::model-capability-context-tokens-operator-p (nle::resolve-model-capability "acme-large" "vllm"))) "a prior: the server's rejection still teaches a ceiling"))
+            (with-temp-shared-config ("{\"providers\": {\"vllm\": {\"sdk\": \"openai-completions\", \"base_url\": \"http://127.0.0.1:8000/v1\", \"api_key\": \"k\", \"models\": [{\"id\": \"acme-large\", \"context_window\": 100000}]}}}")
+              (is (eql 100000 (window "acme-large")) "the operator's window outranks the endpoint's"))
+            (with-temp-shared-config ("{\"providers\": {\"vllm\": {\"sdk\": \"openai-completions\", \"base_url\": \"http://127.0.0.1:9000/v1\", \"api_key\": \"k\"}}}")
+              (is (eql 200000 (window "acme-large")) "a listing fetched from another address speaks for none"))))))))
 
 (defparameter +blanked-catalog-json+
   "{\"blanked\": {\"name\": \"Blanked AI\", \"npm\": \"@ai-sdk/openai-compatible\",
@@ -6419,6 +7173,7 @@ cloudflare-workers-ai's and databricks' do: one in the path, one the host.")
     (is (equal "timeout" (label 'usocket:timeout-error)))
     (is (equal "connection refused" (label 'usocket:connection-refused-error)))
     (is (equal "host not found" (label 'usocket:ns-host-not-found-error)))
+    (is (equal "temporary DNS failure" (label 'usocket:ns-try-again-error)) "a lookup that failed for now is no unknown host")
     (is (equal "tls certificate rejected" (label 'cl+ssl::ssl-error-verify)))
     (is (equal "tls failure" (label 'cl+ssl::ssl-error-ssl)))
     ;; a class no row names keeps its name, never its printed self
@@ -6440,6 +7195,47 @@ cloudflare-workers-ai's and databricks' do: one in the path, one the host.")
     (is (equal "nothing listens at api.example.com:443" (refused-at "https://api.example.com/v1")))
     (is (equal "timeout" (nle::transport-failure-label (make-condition 'usocket:timeout-error)
                                                        "http://127.0.0.1:1/v1")) "any other failure keeps its label")))
+
+(deftest winhttp-failures-read-as-the-transport-vocabulary ()
+  ;; On Windows dexador speaks WinHTTP, whose failures below HTTP are one
+  ;; WINHTTP::WIN-ERROR with a code: unnamed, a provider's refused dial read
+  ;; `the request to ... failed (win-error)', never as transient, and a
+  ;; sign-in's name lookup that failed for now was not asked again. Each code
+  ;; the vocabulary has a class for is signalled as that class.
+  (let ((url "https://api.example.test:8443/v1/chat/completions"))
+    (flet ((failure (code &optional timeout) (nlk::winhttp-failure code url timeout))
+           (label (code) (nle::transport-failure-label (nlk::winhttp-failure code url) url)))
+      (is (typep (failure 12007) 'usocket:ns-error) "a name not resolved is a host error, as usocket's is")
+      (is (equal "name not resolved at api.example.test:8443" (label 12007)))
+      ;; WinHTTP says one code for a name not found and a resolver that failed for now
+      (is (nle::transient-transport-failure-p (failure 12007)) "a name not resolved is worth one more ask")
+      (is (typep (failure 12029) 'usocket:connection-refused-error))
+      (is (equal "nothing listens at api.example.test:8443" (label 12029)))
+      (is (typep (failure 12030) 'usocket:connection-reset-error))
+      (is (equal "connection reset" (label 12030)))
+      (is (nle::transient-transport-failure-p (failure 12030)) "a reset earns a second attempt, as everywhere")
+      (is (typep (failure 12002 30) 'nlk::http-timeout) "a timeout whose limit is known is the exchange's own")
+      (is (equal "api.example.test did not answer within 30 seconds" (princ-to-string (failure 12002 30))))
+      (is (equal "timeout" (label 12002)))
+      (is (equal "tls handshake refused" (label 12175)))
+      (is (not (nle::transient-transport-failure-p (failure 12175))) "a refused handshake answers the same way twice")
+      (is (null (failure 12345)) "a code with no class stays WinHTTP's own"))))
+
+#+win32
+(deftest a-provider-request-on-windows-reads-winhttp-s-failure-as-its-class ()
+  ;; The turn's request rides dexador's WinHTTP backend on Windows: a refused dial was a
+  ;; WIN-ERROR, a provider error that read `the request to ... failed (win-error)' and was never
+  ;; told from a host not found.
+  (flet ((post-failing (code)
+           (handler-case (nle::cancellable-post ("{}" "http://127.0.0.1:9/v1/chat/completions")
+                           (error 'winhttp::win-error :code code))
+             (error (condition) condition))))
+    (let ((refused (post-failing 12029)))
+      (is (typep refused 'nle::provider-connection-refused) (format nil "a refusal, named as one: ~a" refused))
+      (is (equal "nothing listens at 127.0.0.1:9 — is the server running?" (nle::provider-error-detail refused))))
+    (let ((unresolved (post-failing 12007)))
+      (is (typep unresolved 'nle::provider-path-down) (format nil "a name not resolved is the path down: ~a" unresolved))
+      (is (equal "name not resolved at 127.0.0.1:9" (nle::provider-error-detail unresolved))))))
 
 (deftest a-host-not-found-names-the-host-and-never-a-class ()
   ;; The import's check, offline, read `Anthropic not checked: PROVIDER-ERROR:
@@ -7144,6 +7940,28 @@ cloudflare-workers-ai's and databricks' do: one in the path, one the host.")
       ;; the signed call replays its signature on the same part, the other unsigned
       (is (equal "sig-a" (gethash "thoughtSignature" (aref parts 0))))
       (is (null (nth-value 1 (gethash "thoughtSignature" (aref parts 1))))))))
+
+(deftest google-unsigned-first-tool-call-uses-skip-sentinel (let ((nle::*provider* "google")
+                                                                  (nle::*model* "gemini-4-neon")
+                                                                  (nle::*api-key* "k")))
+  ;; Harness-synthesized tool calls (exit-wake-message) and cross-provider tool
+  ;; calls carry no Gemini thoughtSignature. Without Google's bypass sentinel on
+  ;; the first functionCall, Gemini 3+ rejects the request with HTTP 400.
+  (let* ((wake (nle::exit-wake-message '(42 43)))
+         (calls (gethash "tool_calls" wake))
+         (contents (gethash "contents"
+                            (nle::google-request-body
+                             (compiled-context
+                              (list (nle::message "user" "run")
+                                    wake
+                                    (nle::message "tool" "ok" :name "eval"
+                                                  :tool-call-id (gethash "id" (aref calls 0)))
+                                    (nle::message "tool" "ok" :name "eval"
+                                                  :tool-call-id (gethash "id" (aref calls 1))))))))
+         (parts (gethash "parts" (aref contents 1))))
+    (is (= 2 (length parts)))
+    (is (equal "skip_thought_signature_validator" (gethash "thoughtSignature" (aref parts 0))))
+    (is (null (nth-value 1 (gethash "thoughtSignature" (aref parts 1)))))))
 
 (deftest google-eof-is-normal-completion (let ((nle::*provider* "google")
                                                (nle::*api-key* "k")))
@@ -7910,7 +8728,9 @@ three
 
 (deftest a-write-between-two-calls-rides-neither-result (with-temp-store ())
   ;; A write between two calls of one turn belongs to neither: a reading
-  ;; call ships no diff, and a writing call ships its own write alone.
+  ;; call ships no diff and records no capture (its bracket opened on the
+  ;; peer's write and closed on the same tree), and a writing call ships its
+  ;; own write alone.
   (let ((workspace (temp-directory "wsforeign")))
     (with-workspace-captures (t)
       (nlk:with-cleanup ((ignore-errors (uiop:delete-directory-tree workspace :validate t)))
@@ -7953,12 +8773,9 @@ three
                    (is (equal '("notes.txt") (diff-paths "call-1")))
                    (is (null (diff-paths "call-2")))
                    (is (equal '("mine.txt") (diff-paths "call-3")))
-                   (let ((capture (find "call-2" (nlk:session-workspace-captures "wsforeign")
-                                        :key (lambda (entry) (getf entry :tool-call-id))
-                                        :test #'equal)))
-                     (is (and capture
-                              (equal (getf capture :pre-tree-sha)
-                                     (getf capture :tree-sha))))))
+                   (is (equal '("call-1" "call-3")
+                              (mapcar (lambda (entry) (getf entry :tool-call-id))
+                                      (nlk:session-workspace-captures "wsforeign")))))
                   (t (is (every #'null (mapcar #'diff-paths
                                                '("call-1" "call-2" "call-3"))))))))))))
 
@@ -9288,6 +10105,41 @@ signals is a decider that cannot be reached. Every other call goes out."
   (is-eval "(error \"plain\")"
     (:absent "calling" "an error that is not an arity error carries no callee")))
 
+(deftest eval-snippet-an-unknown-keyword-names-the-callee-and-its-keys ()
+  ;; SBCL names only the refused keyword, so the result names the ones the
+  ;; callee takes.
+  (nle:eval-string "(defun snippet-key-probe (a &key b ((:see c)) (d 1)) (list a b c d))")
+  (is-eval "(snippet-key-probe 1 :limit 3)"
+    ("Unknown &KEY argument: :LIMIT" result)
+    (", calling SNIPPET-KEY-PROBE, whose keywords are :b, :see, :d" "the keys it takes are named"))
+  (nle:eval-string "(defun snippet-nokey-probe (a &key) a)")
+  (is-eval "(snippet-nokey-probe 1 :limit 3)"
+    (", whose keywords are none" result))
+  (is-eval "(funcall (lambda (&key a) a) :b 1)"
+    ;; Some SBCLs append IN <source> to this anonymous frame's name.
+    (is (or (search ", calling (LAMBDA (&KEY A))" result)
+            (search ", calling (LAMBDA (&KEY A) IN " result)))
+    (:absent "whose keywords" "an anonymous callee's keys are unknown, so none are claimed"))
+  (is-eval "(snippet-nokey-probe)"
+    (:absent "whose keywords" "an argument-count error lists no keywords"))
+  ;; A key that is not a keyword is written as the symbol it is.
+  (nle:eval-string "(defun snippet-plain-key-probe (a &key ((plain p) 2)) (list a p))")
+  (is-eval "(snippet-plain-key-probe 1 :plain 3)"
+    (", calling SNIPPET-PLAIN-KEY-PROBE, whose keywords are 'plain" result))
+  ;; Signalled from Lisp: the callee is the function that signalled, past the
+  ;; handler and ERROR, and one without &key claims no keywords.
+  (nle:eval-string "(defun snippet-signal-probe (x) (error 'sb-ext:unknown-keyword-argument :name :bad) x)")
+  (is-eval "(snippet-signal-probe 1)"
+    (", calling SNIPPET-SIGNAL-PROBE" result)
+    (:absent "whose keywords" "a function without &key claims none")
+    (:absent "NOTE-ARITY-CALLEE" "the handler's own frame is never the callee"))
+  ;; A frame whose keys hold the refused one is not the function that refused
+  ;; it (a local function compiled into its caller): no claim.
+  (is (null (nle::accepted-keywords 'nle::snippet-key-probe :b)))
+  (is (null (nle::accepted-keywords 'nle::snippet-signal-probe :bad)))
+  (is (equal ":b, :see, :d" (nle::accepted-keywords 'nle::snippet-key-probe :limit)))
+  (is (equal "none" (nle::accepted-keywords 'nle::snippet-nokey-probe :limit))))
+
 (deftest eval-value-a-multi-line-string-prints-as-text ()
   ;; A file, a listing, a command's output: read as text, not as a literal
   ;; with every quote escaped. One line keeps the REPL's quotes.
@@ -9575,8 +10427,9 @@ as its PUTHASH does when it finds the table mid-write."
 (deftest a-tool-round-walks-its-bracket-and-its-checkpoint-anchors-that-tree (with-temp-store ())
   ;; Three walks per tool call: a baseline, the reply's recapture, and a
   ;; deferred checkpoint reading the same unchanged tree a third time. The
-  ;; checkpoint anchors the reply's tree: its fact carries that sha and no
-  ;; walk of its own. The baseline stays a walk at dispatch; otherwise a
+  ;; checkpoint anchors the reply's tree with no walk of its own, and the
+  ;; call changed nothing, so no fact repeats the tree it opened on. The
+  ;; baseline stays a walk at dispatch; otherwise a
   ;; bracket opened on an earlier tree would charge a peer's writes during
   ;; the provider round to the call. The turn-start capture stays deferred,
   ;; overlapping the first request.
@@ -9611,11 +10464,10 @@ as its PUTHASH does when it finds the table mid-write."
                    (result (find "c1" captures
                                  :key (lambda (capture) (getf capture :tool-call-id))
                                  :test #'equal)))
-              (is (= 3 (length captures)) "start, tool round and end captures recorded")
-              (is (and start result))
-              (when (and start result)
-                (is (equal (getf start :tree-sha) (getf result :pre-tree-sha)))
-                (is (equal (getf result :pre-tree-sha) (getf result :tree-sha)))
+              (is (= 2 (length captures)) "start and end captures recorded")
+              (is start)
+              (is (null result) "and none for a tool round that changed nothing")
+              (when start
                 (is (null (gethash (getf start :turn-id) nlk::*deferred-turn-facts*)))))
             (let* ((kinds (mapcar #'nlk:event-kind (session-events "onewalk" :created nil)))
                    (captures (loop for kind in kinds for i from 0
@@ -9623,9 +10475,10 @@ as its PUTHASH does when it finds the table mid-write."
                    (assistants (loop for kind in kinds for i from 0
                                      when (equal kind "turn.assistant_message_completed") collect i))
                    (result (position "turn.tool_result" kinds :test #'equal)))
-              (when (and (= 3 (length captures)) (= 2 (length assistants)) result)
+              (is (and (= 2 (length captures)) (= 2 (length assistants)) result))
+              (when (and (= 2 (length captures)) (= 2 (length assistants)) result)
                 (is (< (first captures) (first assistants)))
-                (is (< result (second captures) (second assistants))))))))))
+                (is (< result (second assistants) (second captures))))))))))
 
 ;;; --- the request fact's prefix diagnosis -----------------------------------
 ;;; A round whose cached input fell short of the previous prompt is either a
@@ -9657,7 +10510,6 @@ as its PUTHASH does when it finds the table mid-write."
            (rounds 0))
       (with-streaming-provider-stub
           (context on-part
-           (declare (ignorable context on-part))
            (incf rounds)
            (if (= rounds 1)
                (values (wire-message "assistant" :content ""
@@ -9686,7 +10538,6 @@ as its PUTHASH does when it finds the table mid-write."
            (sent bodies))
       (with-streaming-provider-stub
           (context on-part
-           (declare (ignorable context on-part))
            (values (wire-message "assistant" :content "ok") nil "stop"
                    (sb-ext:string-to-octets (pop sent))))
         (nle:run "one" :session (nle:intern-session "prefix-turns") :command-id "prefix-turns-1")

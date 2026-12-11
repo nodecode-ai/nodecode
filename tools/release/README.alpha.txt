@@ -1,4 +1,4 @@
-nodecode — alpha build (Linux x86_64, macOS Apple Silicon)
+nodecode - alpha build (Linux x86_64, macOS Apple Silicon and Intel)
 
 WHAT THIS IS
   A self-contained build. No git clone, no SBCL, no Quicklisp, no compile
@@ -35,23 +35,18 @@ CHECK YOUR BOX FIRST — LINUX
   On a bare Debian, all four of those come from:
     sudo apt install -y ca-certificates git libsqlite3-0 openssl
 
-CHECK YOUR BOX FIRST — MACOS
-  Apple Silicon, macOS 15 or newer. Paste this:
+CHECK YOUR BOX FIRST - MACOS
+  Apple Silicon, macOS 11 or newer; or Intel, macOS 10.15 or newer.
+  Paste this:
 
     sw_vers -productVersion
-    printf '%-18s ' openssl@3; [ -e /opt/homebrew/opt/openssl@3/lib/libssl.3.dylib ] && echo present || echo MISSING
-    printf '%-18s ' zstd; [ -e /opt/homebrew/opt/zstd/lib/libzstd.1.dylib ] && echo present || echo MISSING
     printf '%-18s ' git; command -v git >/dev/null && echo present || echo MISSING
 
-  Homebrew's openssl@3 and zstd are required: the build opens both by their
-  Homebrew paths, and without either the executable does not start at all.
-  The CA bundle comes with openssl@3, so the provider list is not empty on a
-  Mac for that reason.
-    brew install openssl@3 zstd
-
-  It is openssl@3 by name: the build opens that formula's own path. Homebrew's
-  unversioned `openssl' is OpenSSL 4 now, which removed a function this build
-  calls. Having it installed is fine; the build never opens it.
+  Homebrew is not needed. The build carries the OpenSSL 3 it opens and
+  Mozilla's CA certificates in its lib/ folder (libssl.3.dylib,
+  libcrypto.3.dylib, cert.pem), and its runtime links only the system's
+  libraries. Builds through 0.1.18 needed Homebrew's openssl@3 and zstd,
+  which a fresh Intel Mac cannot get: Homebrew's installer refuses Intel.
   git comes with the Xcode command line tools (xcode-select --install).
   sqlite3 is the system's own; nothing to install.
 

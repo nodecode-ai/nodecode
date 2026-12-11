@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# release-publish.sh --- the Release workflow's last job: the three archives
+# release-publish.sh --- the Release workflow's last job: the four archives
 # the build jobs made, published under their label by publish.sh -- to stable
 # for a tag, to the nightly channel for a nightly -- or, for a rehearsal,
 # checked and every credential the publish uses tried, with nothing moved.
@@ -9,10 +9,14 @@
 # COMMIT is the build the jobs made (default HEAD): a nightly's is main's
 # newest green commit, which may be older than the checkout running this.
 #
-# DIST holds what the build jobs uploaded: the Linux and Mac tarballs and the
-# Windows zip, each beside its sidecar. publish.sh finds every archive already
-# there and packs none (its `have' check), so this job only transports; the
-# Windows tar.zst is packed here from the zip first, on this build host.
+# DIST holds what the build jobs uploaded: the Linux, Apple Silicon Mac and
+# Intel Mac tarballs and the Windows zip, each beside its sidecar. publish.sh
+# finds every archive already there and packs none (its `have' check), so this
+# job only transports; the Windows tar.zst is packed here from the zip first,
+# on this build host. All four arrive whatever is held back: a held platform's
+# build job still builds and smokes it, and only publish.sh leaves it out
+# (platforms.sh), so NODECODE_PUBLISH_SKIP_WINDOWS and
+# NODECODE_PUBLISH_SKIP_MACOS_INTEL hold back what ships, never what is built.
 #
 # The settings come from the environment, which the workflow fills from the
 # `release' environment's secrets -- that environment answers only a v* tag
@@ -25,6 +29,8 @@
 #   PUBLISH_KNOWN_HOSTS  that host's key, pinned
 #   SITE_DEPLOY_KEY      the site repository's deploy key, for the installers
 #   GH_TOKEN             the run's own token, for the release on GitHub
+#   BUNNY_DL_STORAGE_KEY optional Bunny Storage write key for /dl/nodecode-*
+#   BUNNY_API_KEY        optional Bunny API key to purge updated pointers
 # They are written into one folder of this run's own, removed at exit. ssh,
 # scp and git reach the hosts through shims that name that folder's config, so
 # the runner account's ~/.ssh is never read or written.
@@ -52,7 +58,7 @@ done
 # Each arrives with its sidecar, and the two agree; an archive of another
 # label means a build job built some other commit.
 for name in "nodecode-$label-x86_64-linux.tar.gz" "nodecode-$label-arm64-darwin.tar.gz" \
-            "nodecode-$label-x86_64-windows.zip"; do
+            "nodecode-$label-x86_64-darwin.tar.gz" "nodecode-$label-x86_64-windows.zip"; do
   [ -s "$dist/$name" ] && [ -s "$dist/$name.sha256" ] || {
     echo "release: $name or its sidecar did not arrive from its build job" >&2
     exit 1
@@ -163,4 +169,14 @@ fi
 echo 'release: the commit helper the installer mirror needs commits'
 gh api "repos/$github_repo/releases" --jq 'length' > /dev/null
 echo "release: $github_repo's releases answer the run's token"
-echo "release-rehearsal-ok $label: all three archives, the Windows tar.zst, the host, the site, the commit helper and GitHub answer; nothing moved"
+if [ -n "${BUNNY_DL_STORAGE_KEY:-}" ]; then
+  bunny_zone="${NODECODE_PUBLISH_BUNNY_STORAGE_ZONE:-nodecode-dl}"
+  bunny_host="${NODECODE_PUBLISH_BUNNY_STORAGE_HOST:-storage.bunnycdn.com}"
+  (umask 077 && printf 'AccessKey: %s\n' "$BUNNY_DL_STORAGE_KEY" > "$priv/bunny-storage.hdr")
+  curl -fsS -H "@$priv/bunny-storage.hdr" -o /dev/null "https://$bunny_host/$bunny_zone/dl/" || {
+    echo "release: Bunny Storage ($bunny_zone) did not answer BUNNY_DL_STORAGE_KEY" >&2
+    exit 1
+  }
+  echo "release: Bunny Storage ($bunny_zone) answers BUNNY_DL_STORAGE_KEY"
+fi
+echo "release-rehearsal-ok $label: all four archives, the Windows tar.zst, the host, the site, the commit helper and GitHub answer; nothing moved"

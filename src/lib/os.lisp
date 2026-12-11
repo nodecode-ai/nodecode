@@ -111,6 +111,8 @@ and each TYPE are SB-ALIEN's, or SAP, INT or STR for the three most written."
      (attribute (sb-alien:unsigned 64)) (value sap) (size (sb-alien:unsigned 64))
      (previous sap) (returned sap))
     ("DeleteProcThreadAttributeList" %delete-attribute-list sb-alien:void (attributes sap))
+    ("GetConsoleProcessList" %get-console-process-list sb-win32::dword (list sap)
+     (count sb-win32::dword))
     ("CreateJobObjectW" %create-job-object sb-win32::handle (security (* t)) (name (* t)))
     ("AssignProcessToJobObject" %assign-process-to-job-object int (job sb-win32::handle)
      (process sb-win32::handle))
@@ -504,9 +506,7 @@ process's, is the child's stdout instead, LOG then its stderr alone."
   ;; (setsid -f, or macOS's wrapped shell), the wrapper started through
   ;; SPAWN-PROGRAM, which creates the log, and reaped here. On Windows one CreateProcessW with
   ;; DETACHED_PROCESS: no console, so the console that closes over the parent
-  ;; takes nothing with it; stdin is NUL and both output handles the log,
-  ;; inherited through the STARTUPINFO. Every inheritable handle of this
-  ;; process rides along, as under SBCL's own RUN-PROGRAM there.
+  ;; takes nothing with it; stdin is NUL and both output handles the log.
   (with-handlers ((error (condition)
                     (values nil (princ-to-string condition))))
     (ensure-directories-exist log)
@@ -521,41 +521,74 @@ process's, is the child's stdout instead, LOG then its stderr alone."
              :output (or stdout log) :error-output (if stdout log :output))))
       (wait-for-child pid process))
     #+win32
-    (let* ((command-line
-             ;; Quoted the way the C runtime unquotes, by SBCL's own RUN-PROGRAM
-             ;; quoting: an argument empty or holding a space, a tab or a quote
-             ;; is quoted, and the backslashes before a quote doubled.
-             (sb-impl::prepare-args command t))
-           (null-handle (sb-win32::duplicate-and-unwrap-fd
-                         (sb-posix:open "NUL" sb-posix:o-rdonly) :inheritp t))
-           (log-handle (sb-win32::duplicate-and-unwrap-fd
-                        (sb-posix:open (uiop:native-namestring log)
-                                       (logior sb-posix:o-wronly sb-posix:o-creat
-                                               sb-posix:o-append)
-                                       #o600)
-                        :inheritp t)))
+    (let ((null-handle (inheritable-handle (sb-posix:open "NUL" sb-posix:o-rdonly)))
+          (log-handle (inheritable-handle
+                       (sb-posix:open (uiop:native-namestring log)
+                                      (logior sb-posix:o-wronly sb-posix:o-creat
+                                              sb-posix:o-append)
+                                      #o600))))
       (with-cleanup ((sb-win32::close-handle null-handle) (sb-win32::close-handle log-handle))
-        (sb-alien:with-alien ((information sb-win32::process-information)
-                              (startup sb-win32::startup-info))
-          (sb-win32::zero-alien startup sb-win32::startup-info)
+        (start-windows-process command (list null-handle log-handle log-handle)
+                               +detached-process+)))
+    command))
+
+#+win32
+(progn
+  (defun inheritable-handle (fd)
+    "An inheritable handle on what descriptor FD names, FD closed."
+    (sb-win32::duplicate-and-unwrap-fd fd :inheritp t))
+
+  (defun start-windows-process (command handles flags)
+    "Start COMMAND, a program and its arguments, under creation FLAGS, its
+standard input, output and error HANDLES, three inheritable handles, and no
+other handle of this process (%CREATE-PROCESS-INHERITING-STD-HANDLES).
+=> the child's process id; an error when Windows refuses."
+    ;; Quoted the way the C runtime unquotes, by SBCL's own RUN-PROGRAM
+    ;; quoting: an argument empty or holding a space, a tab or a quote is
+    ;; quoted, and the backslashes before a quote doubled.
+    (let ((command-line (sb-impl::prepare-args command t)))
+      (sb-alien:with-alien ((information sb-win32::process-information)
+                            (startup sb-win32::startup-info))
+        (sb-win32::zero-alien startup sb-win32::startup-info)
+        (destructuring-bind (stdin stdout stderr) handles
           (setf (sb-alien:slot startup 'sb-win32::cb)
                 (sb-alien:alien-size sb-win32::startup-info :bytes)
                 (sb-alien:slot startup 'sb-win32::flags)
                 sb-win32::+startf-use-std-handles+
-                (sb-alien:slot startup 'sb-win32::stdin) null-handle
-                (sb-alien:slot startup 'sb-win32::stdout) log-handle
-                (sb-alien:slot startup 'sb-win32::stderr) log-handle)
-          (unless (sb-win32::create-process
-                   nil command-line nil nil t
-                   +detached-process+ nil nil
-                   (sb-alien:alien-sap startup) (sb-alien:alien-sap information))
-            (error "CreateProcess ~a: Windows error ~d"
-                   (first command) (sb-win32::get-last-error)))
-          (sb-win32::close-handle
-           (sb-alien:slot information 'sb-win32::thread-handle))
-          (sb-win32::close-handle
-           (sb-alien:slot information 'sb-win32::process-handle)))))
-    command))
+                (sb-alien:slot startup 'sb-win32::stdin) stdin
+                (sb-alien:slot startup 'sb-win32::stdout) stdout
+                (sb-alien:slot startup 'sb-win32::stderr) stderr))
+        (unless (sb-win32::create-process
+                 nil command-line nil nil t flags nil nil
+                 (sb-alien:alien-sap startup) (sb-alien:alien-sap information))
+          (error "CreateProcess ~a: Windows error ~d"
+                 (first command) (sb-win32::get-last-error)))
+        (sb-win32::close-handle (sb-alien:slot information 'sb-win32::thread-handle))
+        (sb-win32::close-handle (sb-alien:slot information 'sb-win32::process-handle))
+        (sb-alien:slot information 'sb-win32::process-id))))
+
+  (defun start-successor (command)
+    "Start COMMAND as this process's successor, as an exec would run it: on
+this process's console when it has one, its standard input, output and error
+this process's descriptors 0, 1 and 2 -- the null device for one that is
+closed -- its environment and folder this process's. => the successor's
+process id; an error when Windows refuses."
+    ;; Windows has no exec. A console process started without DETACHED_PROCESS
+    ;; shares its parent's console, its Ctrl+C included; one whose parent has
+    ;; no console would be handed a new console window, so it starts detached.
+    (let ((handles '()))
+      (with-cleanup ((mapc #'sb-win32::close-handle handles))
+        (dotimes (fd 3)
+          (push (inheritable-handle
+                 (or (ignore-errors (sb-posix:dup fd))
+                     (sb-posix:open "NUL" (if (zerop fd) sb-posix:o-rdonly sb-posix:o-wronly))))
+                handles))
+        (start-windows-process command (reverse handles)
+                               (sb-alien:with-alien ((one sb-win32::dword))
+                                 (if (zerop (%get-console-process-list
+                                             (sb-alien:alien-sap (sb-alien:addr one)) 1))
+                                     +detached-process+
+                                     0)))))))
 
 ;;; --- a child's tree, on Windows ---------------------------------------------
 ;;; Windows keeps no process group, and a parent's process id draws no tree:
@@ -1000,6 +1033,49 @@ RUN-PROGRAM builds it."
 (defparameter *child-external-format* '(:utf-8 :replacement #\?)
   "The external format of a child's pipes: UTF-8, a byte that is not UTF-8
 read as ? rather than signalled.")
+
+;;; --- no UTF-8 lead byte past U+10FFFF reaches SBCL's stream decoder -------
+;;; SBCL's fd-stream UTF-8 decoder (2.6.8, 2.6.9, and its master at this
+;;; writing) takes every byte from F5 to FF for the lead of a four-byte
+;;; character. F5 91 A9 AE builds a code past U+10FFFF, and CODE-CHAR signals
+;;; a TYPE-ERROR before :REPLACEMENT or a decoding-error handler is asked: one
+;;; such byte in a command's output -- a binary, /dev/urandom -- ended SH with
+;;; all of its output lost (2026-12-05). F8 88 80 80 read as U+8000. No UTF-8
+;;; holds a byte from F5 up, and SB-EXT:OCTETS-TO-STRING's decoder refuses
+;;; them; the stream's does not. Every byte a stream decodes enters its buffer
+;;; through REFILL-INPUT-BUFFER, so there each such byte a UTF-8 character
+;;; stream reads becomes C0, which is no UTF-8 either and which the decoder
+;;; does refuse: the stream's replacement, one for each byte as
+;;; OCTETS-TO-STRING reads them, or its decoding error where it has none. A
+;;; binary stream's bytes are never touched; a bivalent one read as bytes
+;;; after would see C0 there, which nothing in this image does.
+
+(defun utf-8-character-stream-p (stream)
+  "Whether STREAM, an fd-stream, decodes its bytes as UTF-8 characters."
+  (and (eq (stream-element-type stream) 'character)
+       (let ((format (sb-impl::fd-stream-external-format stream)))
+         (member (if (consp format) (first format) format) '(:utf-8 :utf8)))))
+
+(defun %refill-refusing-leads-past-unicode (refill stream)
+  "REFILL, SBCL's REFILL-INPUT-BUFFER, on STREAM, each byte from F5 up it
+read into a UTF-8 character stream's buffer made C0."
+  ;; Interrupts stay off from the read's end to the scan's: a timeout that
+  ;; unwound between them would leave the read's bytes unscanned.
+  (sb-sys:without-interrupts
+    (let ((count (sb-sys:with-local-interrupts (funcall refill stream))))
+      (when (and (typep count '(integer 1)) (utf-8-character-stream-p stream))
+        (let* ((buffer (sb-impl::fd-stream-ibuf stream))
+               (sap (sb-impl::buffer-sap buffer))
+               (tail (sb-impl::buffer-tail buffer)))
+          (loop for at from (- tail count) below tail
+                when (>= (sb-sys:sap-ref-8 sap at) #xf5)
+                  do (setf (sb-sys:sap-ref-8 sap at) #xc0))))
+      count)))
+
+;; By name, so a reload of the wrapper reaches the encapsulation already in place.
+(sb-ext:without-package-locks
+  (sb-int:encapsulate 'sb-impl::refill-input-buffer 'utf-8-leads-past-unicode
+                      '%refill-refusing-leads-past-unicode))
 
 #-win32
 (defun %spawn-posix (argv directory environment output errors input)
@@ -1489,11 +1565,14 @@ its own random state from (CryptGenRandom)."
   (setf (gethash lock *held-locks*) path)
   lock)
 
+(defparameter +lock-wait-poll-seconds+ 0.05
+  "How often a wait for a lock another process holds asks again on Windows,
+where no wait for a file opened with no sharing can be left to the kernel.")
+
 (defun lock-file (path &key wait &aux (native (uiop:native-namestring path)))
   "Take the exclusive lock on the file at PATH, creating it, and answer the
 lock — a descriptor, a handle on Windows — or NIL when another live process
-holds it. WAIT waits for that process to let go instead, NIL then only when
-the kernel will not lock the file at all (POSIX: Windows answers at once)."
+holds it. WAIT waits for that process to let go instead."
   (declare (ignorable wait))
   ;; The kernel releases a lock with its process, so a crash cannot
   ;; wedge the next taker: an fcntl record lock (per process, unshared by fork)
@@ -1502,8 +1581,11 @@ the kernel will not lock the file at all (POSIX: Windows answers at once)."
   ;; *HELD-LOCKS*, which is what keeps a later probe from closing it. Signals
   ;; when the file cannot be opened at all. The descriptor closes at an exec
   ;; (FD_CLOEXEC): a successor would hold a lock it does not know of for
-  ;; life. A wait is the kernel's, never a poll, taken again when a signal
-  ;; ends it early.
+  ;; life. A wait is the kernel's on POSIX, taken again when a signal ends it
+  ;; early. Windows has no wait for an open the holder's no-sharing refuses, so
+  ;; there the open is asked again every +LOCK-WAIT-POLL-SECONDS+; the lock
+  ;; this process holds already is refused at once, never waited on, since the
+  ;; open that wait asks again would be refused by this very process for ever.
   #-win32
   (let ((fd (sb-posix:open native (logior sb-posix:o-creat sb-posix:o-rdwr) #o600)))
     (sb-posix:fcntl fd sb-posix:f-setfd 1)
@@ -1514,12 +1596,18 @@ the kernel will not lock the file at all (POSIX: Windows answers at once)."
                 (sb-posix:close fd)
                 (return nil))))))
   #+win32
-  (let ((handle (%create-file native +generic-read-write+ 0 nil
-                              +open-always+ +file-attribute-normal+ 0)))
-    (cond ((/= handle sb-win32::invalid-handle) (note-held-lock handle native))
-          ((= (sb-win32::get-last-error) +error-sharing-violation+) nil)
-          (t (error "cannot lock ~a: Windows error ~d"
-                    path (sb-win32::get-last-error))))))
+  (flet ((take ()
+           (let ((handle (%create-file native +generic-read-write+ 0 nil
+                                       +open-always+ +file-attribute-normal+ 0)))
+             (cond ((/= handle sb-win32::invalid-handle) (note-held-lock handle native))
+                   ((= (sb-win32::get-last-error) +error-sharing-violation+) nil)
+                   (t (error "cannot lock ~a: Windows error ~d"
+                             path (sb-win32::get-last-error)))))))
+    (if (and wait (not (held-lock path)))
+        (loop (let ((lock (take)))
+                (when lock (return lock)))
+              (sleep +lock-wait-poll-seconds+))
+        (take))))
 
 (defun held-lock (path &aux (native (uiop:native-namestring path)))
   "The lock this process holds on the file at PATH (a LOCK-FILE answer), or
@@ -1677,6 +1765,40 @@ written: whole seconds since 1970, UTC."
         (sb-posix:stat-mtime stat)
         (- (floor (logior (sb-alien:deref data 5) (ash (sb-alien:deref data 6) 32)) 10000000)
            11644473600))))
+
+;;; A cache that keeps what it read from a file, to answer from until the
+;;; file changes, keys it on the file's stat. The stat says whole seconds --
+;;; and FAT's two-second steps where the folder is on one -- so a write in the
+;;; step the file last moved leaves the stat where the read found it: the
+;;; same inode, the same size, the same mtime, other bytes. A sub-second
+;;; mtime would not close it either: Linux stamps a write with a clock that
+;;; ticks every few milliseconds, so two writes within a tick share their
+;;; mtime to the nanosecond. What closes it is time itself: a stamp whose
+;;; file last moved more than +FILE-STAMP-SETTLE-SECONDS+ before the stat was
+;;; taken is settled, and any write after the stat lands in a later step and
+;;; moves it. Only a settled stamp may key a kept read. The change time is in
+;;; the stamp too: a copy that keeps the source's mtime (cp -p, touch -d)
+;;; moves it, and where Windows has none to give, its creation time stands
+;;; in and moves nothing.
+(defparameter +file-stamp-settle-seconds+ 2
+  "How long before its stat a file must have last moved for the stamp to key
+a kept read (SETTLED-FILE-STAMP): FAT's mtime step, the coarsest there is.")
+
+(defun settled-file-stamp (path &aux (now (sb-ext:get-time-of-day)))
+  "PATH's stat as the stamp a cache keys what it reads from PATH on: (INO SIZE
+MTIME CTIME), or NIL when PATH has no stat. The second value is T when the
+stamp is settled -- PATH last moved more than +FILE-STAMP-SETTLE-SECONDS+
+before now -- and only then may the read the caller makes next be kept under
+it. Take the stamp before the read, never after."
+  ;; The clock is read before the stat, the stat before the caller's read: a
+  ;; write after the read lands past NOW, in a step the stamp does not hold.
+  (let ((stat (ignore-errors
+               (sb-posix:stat (if (pathnamep path) (sb-ext:native-namestring path) path)))))
+    (when stat
+      (let ((mtime (sb-posix:stat-mtime stat))
+            (ctime (sb-posix:stat-ctime stat)))
+        (values (list (sb-posix:stat-ino stat) (sb-posix:stat-size stat) mtime ctime)
+                (< (max mtime ctime) (- now +file-stamp-settle-seconds+)))))))
 
 (defun claim-temp-beside (path claim)
   "Call CLAIM with fresh names beside PATH until one is not taken, CLAIM
@@ -1897,17 +2019,53 @@ GetStdHandle see what the C runtime descriptors now see."
         for fd from 0
         do (%set-std-handle which (sb-win32::get-osfhandle fd))))
 
+#+win32
+(defvar *std-stream-handles* '()
+  "SBCL's std streams, each with the handle of its own it reads or writes
+through since %STDIO-ONTO first moved a descriptor under it.")
+
+#+win32
+(defun %std-streams-follow-fds (&key first)
+  "Give SBCL's std streams -- *STDIN*, *STDOUT* and *STDERR* -- handles of
+their own: with FIRST, each stream that holds none yet a duplicate of the
+handle it reads or writes now; else each a duplicate of the handle behind
+descriptor 0, 1 or 2, the one it held before closed."
+  ;; SBCL opens each std stream on the very HANDLE the C runtime keeps behind
+  ;; descriptor 0, 1 or 2 (GetStdHandle). A dup2 onto the descriptor closes
+  ;; that handle and duplicates its source into a new one, which takes the
+  ;; closed one's value only when no other thread opened a handle in between.
+  ;; When one did, the stream wrote through a closed handle -- `Couldn't write
+  ;; to standard output: The handle is invalid' -- or through one that now
+  ;; named another thread's file. A handle of the stream's own is closed by
+  ;; nothing but this.
+  (let ((me (sb-win32::get-current-process)))
+    (loop for stream in (list sb-impl::*stdin* sb-impl::*stdout* sb-impl::*stderr*)
+          for fd from 0
+          for held = (assoc stream *std-stream-handles*)
+          when (and (typep stream 'sb-sys:fd-stream) (not (and first held)))
+            do (multiple-value-bind (duplicated own)
+                   (sb-win32::duplicate-handle
+                    me (if first (sb-sys:fd-stream-fd stream) (sb-win32::get-osfhandle fd))
+                    me 0 nil sb-win32::+duplicate-same-access+)
+                 (when duplicated
+                   (setf (sb-sys:fd-stream-fd stream) own)
+                   (cond (held (sb-win32::close-handle (cdr held))
+                               (setf (cdr held) own))
+                         (t (push (cons stream own) *std-stream-handles*))))))))
+
 (defun %stdio-onto (fds &key quietly)
   "Lisp's own buffered output flushed through, then the descriptors FDS moved
-onto 0, 1 and 2 in turn, the std handles following on Windows; QUIETLY a
-move that refuses is passed over."
+onto 0, 1 and 2 in turn, the std handles and SBCL's std streams following on
+Windows; QUIETLY a move that refuses is passed over."
   (ignore-errors (finish-output *standard-output*))
   (ignore-errors (finish-output *error-output*))
+  #+win32 (when fds (ignore-errors (%std-streams-follow-fds :first t)))
   (loop for fd in fds
         for target from 0
         do (if quietly (ignore-errors (sb-posix:dup2 fd target)) (sb-posix:dup2 fd target)))
   #+win32 (when fds
-            (if quietly (ignore-errors (%std-handles-follow-fds)) (%std-handles-follow-fds))))
+            (if quietly (ignore-errors (%std-handles-follow-fds)) (%std-handles-follow-fds))
+            (ignore-errors (%std-streams-follow-fds))))
 
 (defvar *severed-stdio* nil
   "Duplicates of the process's own descriptors 0, 1 and 2 while the outermost
@@ -1929,7 +2087,8 @@ keystrokes), fds 1 and 2 append to LOG-PATH."
   ;; opened or any syscall refuses: with no controlling terminal there is no
   ;; viewport to protect, and the log must never eat the only visible output.
   ;; On Windows the terminal is CONOUT$ and the null device NUL, and the three
-  ;; std handles follow the descriptors both ways.
+  ;; std handles follow the descriptors both ways, as do SBCL's std streams,
+  ;; each through a handle of its own (%STD-STREAMS-FOLLOW-FDS).
   (with-cleanup (;; Stray Lisp-stream buffers flush into whatever fd 1/2 point at now
                  ;; (the log when severed), then the fds move back. Restoring a saved
                  ;; fd onto an unmoved original (the partial-severance states) is a
@@ -1941,6 +2100,8 @@ keystrokes), fds 1 and 2 append to LOG-PATH."
     (with-handlers ((sb-posix:syscall-error () nil))
       (sb-posix:close (sb-posix:open #-win32 "/dev/tty" #+win32 "CONOUT$"
                                      sb-posix:o-rdwr))
+      ;; A first-run home has no folder yet while the shell paints ahead of its organism.
+      (ignore-errors (ensure-directories-exist log-path))
       (setf null-fd (sb-posix:open #-win32 "/dev/null" #+win32 "NUL"
                                    sb-posix:o-rdonly)
             log-fd (sb-posix:open (uiop:native-namestring log-path)
@@ -2096,8 +2257,8 @@ through the plugins nsswitch.conf lists."
       :get0)))
 
 ;;; The shared objects a saved image opens again. The image opens libcrypto,
-;;; libssl and libsqlite3 (on a Mac openssl@3 and zstd by their Homebrew
-;;; paths, on Windows the DLLs the release carries beside nodecode.exe), and
+;;; libssl and libsqlite3 (on a Mac the OpenSSL 3 the release carries in its
+;;; lib/ folder, on Windows the DLLs it carries beside nodecode.exe), and
 ;;; SBCL opens each one again at the start of a saved image, before any of the
 ;;; image's own code runs. A machine that lacked one stopped right there in
 ;;; SBCL's error and a full backtrace, `--version' included: "Error opening
@@ -2141,8 +2302,8 @@ OPEN-IMAGE-LIBRARIES, the first init hook."
              ((named "libssl" "libcrypto")
               "apt install openssl (Debian, Ubuntu) or dnf install openssl-libs (Fedora, RHEL)")))
       (:darwin
-       (cond ((named "libssl" "libcrypto") "brew install openssl@3")
-             ((named "libzstd") "brew install zstd")))
+       (when (named "libssl" "libcrypto")
+         "install the release again, which carries it in the lib folder beside nodecode"))
       (:windows
        (when (named "libsqlite3" "libssl" "libcrypto")
          "install the release again, which carries it beside nodecode.exe")))))
@@ -2164,13 +2325,32 @@ and how to install it here."
     (format nil "nodecode: cannot start: ~@[~a: ~]~a.~@[ Install it: ~a.~]"
             (unless (search name said) name) said hint)))
 
+;;; A Mac release carries the OpenSSL 3 it opens in a lib/ folder beside the
+;;; executable (tools/build/openssl/build.sh, pack.sh), so no Mac needs
+;;; Homebrew to start it: the build recorded the path of the OpenSSL it was
+;;; built against, on the box that built it, and a start opens the file of
+;;; that name in lib/ instead. Builds through 0.1.18 opened Homebrew's
+;;; openssl@3 and zstd by their Homebrew paths, and a fresh Intel Mac, which
+;;; Homebrew no longer installs on, could not start them at all.
+
+(defun carried-library (pathname &optional (folder (ignore-errors (runtime-directory))))
+  "PATHNAME, a shared object the image opens, or the file of its name the
+release carries in the lib/ folder of FOLDER (the executable's), when there
+is one."
+  (or (and folder
+           (probe-file (merge-pathnames (make-pathname :directory '(:relative "lib")
+                                                       :name (pathname-name pathname)
+                                                       :type (pathname-type pathname))
+                                        folder)))
+      pathname))
+
 (defun open-image-libraries (&key (exit (lambda (code) (sb-ext:exit :code code :abort t))))
   "Init hook: open *IMAGE-LIBRARIES* again, in order. => T when every one
 opened; else one line each for the ones this machine lacks, and EXIT gets 1."
   ;; Every one is tried, so one start names all a person must install.
   (let ((lines (loop for pathname in *image-libraries*
                      for line = (handler-case
-                                    (progn (sb-alien:load-shared-object pathname) nil)
+                                    (progn (sb-alien:load-shared-object (carried-library pathname)) nil)
                                   (error (condition)
                                     (missing-library-line pathname condition)))
                      when line collect line)))
@@ -2424,8 +2604,8 @@ page comes back alone when next touched."
 ;;; provider, an evaluation in SLEEP or SH), so it stays reachable; the
 ;;; classification reads the interrupted context's pc and result register.
 ;;; Where that reading is not written (x86-64 Linux and arm64 Darwin have
-;;; it), every landing counts as safe, as it did before; Windows interrupts at
-;;; safepoints only.
+;;; it; x86-64 Darwin does not yet), every landing counts as safe, as it did
+;;; before; Windows interrupts at safepoints only.
 
 #+(and linux x86-64)
 (defparameter +waiting-syscalls+
@@ -2448,39 +2628,280 @@ sendto, pread, pwrite, waitid, poll, __semwait_signal (nanosleep's), kevent,
 kevent64, kevent_qos, pselect and the _nocancel twin of each; then __ulock_wait
 and __ulock_wait2, the futex.")
 
+;;; The classification compares the interrupted pc -- or, for a ulock wait, the
+;;; return address -- with where the runtime's own wait lives: libc's SYSCALL
+;;; on x86-64 Linux, the runtime's FUTEX_WAIT on arm64 Darwin. Resolving that
+;;; by name inside the handler would call DLADDR, which takes the loader's
+;;; lock, and cons the name, on top of a thread that may hold malloc's lock.
+;;; So it is resolved once, here, before any handler runs; a saved image
+;;; resolves it again at its start, because ASLR moves it at every exec.
+
 #+(or (and linux x86-64) (and darwin arm64))
-(defun %pc-function-name (pc)
-  "The name of the exported C function PC is in, or NIL."
-  (sb-alien:with-alien ((info (sb-alien:array sb-sys:system-area-pointer 4)))
-    (unless (zerop (sb-alien:alien-funcall
-                    (sb-alien:extern-alien "dladdr" (function sb-alien:int sb-sys:system-area-pointer
-                                                             (* (sb-alien:array sb-sys:system-area-pointer 4))))
-                    pc (sb-alien:addr info)))
-      (let ((name (sb-alien:deref info 2)))
-        (unless (zerop (sb-sys:sap-int name))
-          (sb-alien::c-string-to-string name :latin-1 'character))))))
+(defvar *futex-wait-code* nil
+  "Where the runtime's own park is, resolved outside every interruption:
+on x86-64 Linux the address of the SYSCALL instruction in libc's SYSCALL;
+on arm64 Darwin the half-open range (START . END) of the runtime's FUTEX_WAIT.
+NIL until resolved, and in a saved image until its start resolves it again.")
+
+#+(and linux x86-64)
+(defun %dlsym-default (name)
+  "NAME's address in the global scope, or NIL."
+  ;; RTLD_DEFAULT is NULL on Linux.
+  (let ((symbol (sb-alien:alien-funcall
+                 (sb-alien:extern-alien "dlsym"
+                                        (function sb-sys:system-area-pointer
+                                                  sb-sys:system-area-pointer
+                                                  sb-alien:c-string))
+                 (sb-sys:int-sap 0) name)))
+    (unless (zerop (sb-sys:sap-int symbol)) symbol)))
+
+#+(and darwin arm64)
+(defun %dlsym-default (name)
+  "NAME's address in the global scope, or NIL."
+  ;; Darwin's RTLD_DEFAULT is (void *)-2, not NULL.
+  (let ((symbol (sb-alien:alien-funcall
+                 (sb-alien:extern-alien "dlsym"
+                                        (function sb-sys:system-area-pointer
+                                                  sb-sys:system-area-pointer
+                                                  sb-alien:c-string))
+                 (sb-sys:int-sap (ldb (byte 64 0) -2)) name)))
+    (unless (zerop (sb-sys:sap-int symbol)) symbol)))
+
+#+(and linux x86-64)
+(defun resolve-futex-wait-code ()
+  "Resolve *FUTEX-WAIT-CODE*: the SYSCALL instruction in libc's SYSCALL.
+A failure leaves it NIL, which classifies a futex park as unsafe rather than
+refusing a boot."
+  (setf *futex-wait-code*
+        (ignore-errors
+         (let ((start (%dlsym-default "syscall")))
+           (when start
+             ;; SYSCALL is a handful of moves and one `syscall' (0F 05); the
+             ;; first one in its first 64 bytes is the instruction a thread
+             ;; parked in it has pc on.
+             (loop for offset from 0 below 64
+                   when (and (= #x0f (sb-sys:sap-ref-8 start offset))
+                             (= #x05 (sb-sys:sap-ref-8 start (1+ offset))))
+                     do (return (+ (sb-sys:sap-int start) offset))))))))
+
+#+(and darwin arm64)
+(defun %uleb128 (sap offset limit)
+  "The ULEB128 at SAP+OFFSET, read no further than LIMIT.
+=> (values VALUE NEXT-OFFSET), or NIL when the bytes run out."
+  (let ((value 0) (shift 0) (position offset))
+    (loop
+      (when (>= position limit) (return nil))
+      (let ((byte (sb-sys:sap-ref-8 sap position)))
+        (incf position)
+        (setf value (logior value (ash (logand byte #x7f) shift)))
+        (when (zerop (logand byte #x80))
+          (return (values value position)))
+        (incf shift 7)
+        (when (> shift 63) (return nil))))))
+
+#+(and darwin arm64)
+(defconstant +macho-64-magic+ #xfeedfacf
+  "The magic every 64-bit Mach-O image begins with.")
+
+#+(and darwin arm64)
+(defconstant +lc-segment-64+ #x19
+  "LC_SEGMENT_64: a segment's name, vmaddr and file range.")
+
+#+(and darwin arm64)
+(defconstant +lc-function-starts+ #x26
+  "LC_FUNCTION_STARTS: the __LINKEDIT offset and size of the function starts.")
+
+#+(and darwin arm64)
+(defun %macho-segment-name (header offset)
+  "The segment name at HEADER+OFFSET, a 16-byte field that ends at its first
+zero byte, read no further than those 16 bytes."
+  (let ((name (make-string 16))
+        (length 0))
+    (loop for i from 0 below 16
+          for byte = (sb-sys:sap-ref-8 header (+ offset i))
+          until (zerop byte)
+          do (setf (char name i) (code-char byte)
+                   length (1+ i)))
+    (subseq name 0 length)))
+
+#+(and darwin arm64)
+(defun %macho-function-starts (header &optional limit)
+  "The offsets from HEADER at which its image's functions start, read from
+LC_FUNCTION_STARTS, or NIL when the header carries none or does not hold
+together. LIMIT, the bytes of HEADER that may be read, is the header and the
+commands its sizeofcmds names by default."
+  ;; The data is a run of ULEB128 deltas, each the distance from the last
+  ;; start, beginning at zero. It lies in __LINKEDIT, whose file offset maps
+  ;; to the image by its own segment, not by the header's: __DATA's zero-fill
+  ;; puts the two out of step. Every command and every field read is held
+  ;; inside the header's own sizeofcmds, so a truncated or malformed header
+  ;; answers NIL instead of reading past what it declared.
+  (when (and (or (null limit) (<= 32 limit))
+             (= +macho-64-magic+ (sb-sys:sap-ref-32 header 0)))
+    (let ((ncmds (sb-sys:sap-ref-32 header 16))
+          (limit (or limit (+ 32 (sb-sys:sap-ref-32 header 20))))
+          (text-vmaddr nil)
+          (linkedit nil)
+          (data nil)
+          (offset 32))
+      (dotimes (i ncmds)
+        (when (> (+ offset 8) limit) (return))
+        (let ((cmd (sb-sys:sap-ref-32 header offset))
+              (size (sb-sys:sap-ref-32 header (+ offset 4))))
+          (when (or (< size 8) (> (+ offset size) limit)) (return))
+          (cond
+            ((= cmd +lc-segment-64+)
+             ;; segname, vmaddr, fileoff and filesize end at offset 56; a
+             ;; command smaller than 72 holds no whole segment.
+             (when (>= size 72)
+               (let ((name (%macho-segment-name header (+ offset 8)))
+                     (vmaddr (sb-sys:sap-ref-64 header (+ offset 24)))
+                     (fileoff (sb-sys:sap-ref-64 header (+ offset 40)))
+                     (filesize (sb-sys:sap-ref-64 header (+ offset 48))))
+                 (cond ((string= name "__TEXT") (setf text-vmaddr vmaddr))
+                       ((string= name "__LINKEDIT")
+                        (setf linkedit (list vmaddr fileoff filesize)))))))
+            ((= cmd +lc-function-starts+)
+             ;; dataoff and datasize end at offset 16.
+             (when (>= size 16)
+               (setf data (cons (sb-sys:sap-ref-32 header (+ offset 8))
+                                (sb-sys:sap-ref-32 header (+ offset 12)))))))
+          (incf offset size)))
+      (when (and text-vmaddr linkedit data)
+        (let* ((dataoff (car data))
+               (datasize (cdr data))
+               (linkedit-vmaddr (first linkedit))
+               (linkedit-fileoff (second linkedit))
+               (linkedit-filesize (third linkedit)))
+          (when (and (>= linkedit-vmaddr text-vmaddr)
+                     (<= linkedit-fileoff dataoff)
+                     (<= (+ dataoff datasize) (+ linkedit-fileoff linkedit-filesize)))
+            (let* ((base (sb-sys:sap+ header
+                                      (+ (- linkedit-vmaddr text-vmaddr)
+                                         (- dataoff linkedit-fileoff))))
+                   (address 0)
+                   (starts '()))
+              (loop with position = 0
+                    do (multiple-value-bind (delta next) (%uleb128 base position datasize)
+                         (unless (and delta (plusp delta)) (return))
+                         (setf position next)
+                         (incf address delta)
+                         (push address starts)))
+              (nreverse starts))))))))
+
+#+(and darwin arm64)
+(defun resolve-futex-wait-code ()
+  "Resolve *FUTEX-WAIT-CODE*: the half-open range of the runtime's FUTEX_WAIT.
+A failure leaves it NIL, which classifies a futex park as unsafe rather than
+refusing a boot."
+  (setf *futex-wait-code*
+        (ignore-errors
+         (let ((symbol (%dlsym-default "futex_wait"))
+               (header (sb-alien:alien-funcall
+                        (sb-alien:extern-alien "_dyld_get_image_header"
+                                               (function sb-sys:system-area-pointer
+                                                         sb-alien:unsigned-int))
+                        0)))
+           (when (and symbol header)
+             (let* ((start (sb-sys:sap-int symbol))
+                    (offset (- start (sb-sys:sap-int header)))
+                    (starts (%macho-function-starts header)))
+               (loop for (begin end) on starts
+                     when (and end (= begin offset))
+                       do (return (cons start (+ (sb-sys:sap-int header) end))))))))))
+
+#+(or (and linux x86-64) (and darwin arm64))
+(defun forget-futex-wait-code ()
+  "Forget where the runtime's own park is: ASLR moves it at the next exec."
+  (setf *futex-wait-code* nil))
+
+#+(or (and linux x86-64) (and darwin arm64))
+(pushnew 'forget-futex-wait-code sb-ext:*save-hooks*)
+
+#+(or (and linux x86-64) (and darwin arm64))
+(pushnew 'resolve-futex-wait-code sb-ext:*init-hooks*)
+
+;; The test image and the builder are not restored from a core, so they
+;; resolve here; a saved image resolves at its start instead.
+#+(or (and linux x86-64) (and darwin arm64))
+(resolve-futex-wait-code)
+
+#+(or (and linux x86-64) (and darwin arm64))
+(progn
+  ;; The runtime's own accessors return a SAP or an alien pointer, each a heap
+  ;; object; building one inside a handler would cons on top of whatever lock
+  ;; the interrupted thread holds. These return the address itself as an
+  ;; integer, and the reads below wrap it in a dynamic-extent SAP that stays
+  ;; on the stack.
+  (sb-alien:define-alien-routine ("os_context_pc" %context-pc-word) sb-alien:unsigned
+    (context sb-sys:system-area-pointer))
+  (sb-alien:define-alien-routine ("os_context_register_addr" %context-register-address)
+      sb-alien:unsigned
+    (context sb-sys:system-area-pointer)
+    (index sb-alien:int))
+  (sb-alien:define-alien-routine ("os_context_flags_addr" %context-flags-address)
+      sb-alien:unsigned
+    (context sb-sys:system-area-pointer)))
+
+#+(or (and linux x86-64) (and darwin arm64))
+(defun %context-register-word (context index)
+  "The low 32 bits of register INDEX, read as a fixnum.
+A register read whole may hold a word wider than a fixnum -- the -EINTR a
+broken wait leaves in the result register is one -- and boxing it would cons
+on top of whatever lock the interrupted thread holds. Every value this
+classification reads (a system call number, its result, errno) fits 32 bits."
+  (let ((sap (sb-sys:int-sap (%context-register-address context index))))
+    (declare (dynamic-extent sap))
+    (sb-sys:sap-ref-32 sap 0)))
+
+#+(or (and linux x86-64) (and darwin arm64))
+(defun %context-register-long (context index)
+  "The whole register INDEX, read without consing."
+  (let ((sap (sb-sys:int-sap (%context-register-address context index))))
+    (declare (dynamic-extent sap))
+    (sb-sys:sap-ref-64 sap 0)))
+
+#+(and darwin arm64)
+(defun %context-flags (context)
+  "The flags register, read without consing."
+  (let ((sap (sb-sys:int-sap (%context-flags-address context))))
+    (declare (dynamic-extent sap))
+    (sb-sys:sap-ref-32 sap 0)))
+
+#+(or (and linux x86-64) (and darwin arm64))
+(defun %pc-in-code-p (address)
+  "Whether ADDRESS lies in a Lisp code object, asked of the runtime by
+address: CODE-HEADER-FROM-PC would build a SAP and cons. The lookup runs as
+that function ran it, code pages pinned and the collector held off."
+  (sb-sys:with-code-pages-pinned (:dynamic)
+    (sb-sys:without-gcing
+      (plusp (sb-alien:alien-funcall
+              (sb-alien:extern-alien "lisp_component_ptr_from_pc"
+                                     (function sb-alien:unsigned sb-alien:unsigned))
+              address)))))
 
 (defun interruption-may-unwind-p (&aux (context sb-kernel:*current-internal-error-context*))
   "Inside an interruption, true when unwinding out of it strands no C
 library's lock: its thread was running Lisp code, or was parked in a system
 call that waits (+WAITING-SYSCALLS+)."
-  ;; Nothing here may call malloc: this can run on top of a malloc that holds
-  ;; its arena's lock, and the lock is not recursive. dladdr does not.
+  ;; Nothing here may take a lock or cons: this can run on top of a malloc
+  ;; that holds its arena's lock, and the lock is not recursive. What it
+  ;; compares with was resolved before any handler ran (*FUTEX-WAIT-CODE*).
   #+(and linux x86-64)
   (or (null context)                    ; run outside a signal: Lisp
-      (let* ((context (sb-alien:sap-alien context (* sb-sys:os-context-t)))
-             (pc (sb-vm:context-pc context))
-             (address (sb-sys:sap-int pc))
-             (result (sb-vm:context-register context sb-vm::rax-offset)))
+      (let* ((address (%context-pc-word context))
+             (result (%context-register-word context sb-vm::rax-offset)))
         (flet ((syscall-at (offset)
                  ;; the two bytes of `syscall' (0F 05), read only inside pc's page
-                 (let ((byte (+ (logand address #xfff) offset)))
-                   (and (<= 0 byte) (<= (+ byte 2) #x1000)
-                        (= #x0f (sb-sys:sap-ref-8 pc offset))
-                        (= #x05 (sb-sys:sap-ref-8 pc (1+ offset)))))))
-          (or (and (sb-di::code-header-from-pc pc) t)
+                 (let ((sap (sb-sys:int-sap address)))
+                   (declare (dynamic-extent sap))
+                   (let ((byte (+ (logand address #xfff) offset)))
+                     (and (<= 0 byte) (<= (+ byte 2) #x1000)
+                          (= #x0f (sb-sys:sap-ref-8 sap offset))
+                          (= #x05 (sb-sys:sap-ref-8 sap (1+ offset))))))))
+          (or (%pc-in-code-p address)
               ;; A wait the signal broke: the call returned -EINTR, pc past it.
-              (and (= result (- (ash 1 64) 4)) (syscall-at -2))
+              (and (= result #xfffffffc) (syscall-at -2))
               ;; A wait the kernel will restart: pc back on the call, and the
               ;; result register holding its number again. A futex only from
               ;; libc's syscall(), which is how the runtime sleeps; glibc's own
@@ -2488,39 +2909,42 @@ call that waits (+WAITING-SYSCALLS+)."
               (and (member result +waiting-syscalls+)
                    (syscall-at 0)
                    (or (/= result 202)
-                       (equal (%pc-function-name pc) "syscall")))))))
+                       (eql address *futex-wait-code*)))))))
   ;; arm64 Darwin: `svc #0x80' (D4001001) traps with the call's number in x16.
   ;; A wait the signal broke returns past it with EINTR, the carry flag set and
   ;; errno in x0 -- the ulock waits answer -EINTR in x0 instead; a wait the
-  ;; kernel will restart has pc back on the svc. A ulock wait only from the
-  ;; runtime's futex_wait, which is how it sleeps, named by lr since the stub is
-  ;; a leaf: os_unfair_lock waits there too, malloc's among them, inside
-  ;; whatever lock its caller holds.
+  ;; kernel will restart has pc back on the svc. A ulock wait is safe only from
+  ;; the runtime's futex_wait, which is how it sleeps: os_unfair_lock waits
+  ;; there too, malloc's among them, inside whatever lock its caller holds.
+  ;; The stub is a leaf, so lr names its caller, and it is compared with the
+  ;; range resolved before any handler ran.
   #+(and darwin arm64)
   (or (null context)                    ; run outside a signal: Lisp
-      (let* ((context (sb-alien:sap-alien context (* sb-sys:os-context-t)))
-             (pc (sb-vm:context-pc context))
-             (address (sb-sys:sap-int pc))
-             (call (sb-vm:context-register context 16))
-             (result (sb-vm:context-register context 0))
+      (let* ((address (%context-pc-word context))
+             (call (%context-register-word context 16))
+             (result (%context-register-word context 0))
+             (lr (%context-register-long context sb-vm::lr-offset))
              (ulock (member call '(515 544))))
         (flet ((svc-at (offset)
                  ;; the four bytes of `svc #0x80', read only inside pc's page
-                 (let ((byte (+ (logand address #xfff) offset)))
-                   (and (<= 0 byte) (<= (+ byte 4) #x1000)
-                        (= #xd4001001 (sb-sys:sap-ref-32 pc offset))))))
-          (or (and (sb-di::code-header-from-pc pc) t)
+                 (let ((sap (sb-sys:int-sap address)))
+                   (declare (dynamic-extent sap))
+                   (let ((byte (+ (logand address #xfff) offset)))
+                     (and (<= 0 byte) (<= (+ byte 4) #x1000)
+                          (= #xd4001001 (sb-sys:sap-ref-32 sap offset)))))))
+          (or (%pc-in-code-p address)
               (and (member call +waiting-syscalls+)
                    (or (and (svc-at -4)
                             (if ulock
-                                (= result (- (ash 1 64) 4))
+                                (= result #xfffffffc)
                                 (and (= result 4)
-                                     (nth-value 1 (sb-vm::context-overflow-carry-flags context)))))
+                                     (logbitp 29 (%context-flags context)))))
                        (svc-at 0))
                    (or (not ulock)
-                       (equal (%pc-function-name
-                               (sb-sys:int-sap (sb-vm:context-register context sb-vm::lr-offset)))
-                              "futex_wait")))))))
+                       (let ((range *futex-wait-code*))
+                         (and range
+                              (<= (car range) lr)
+                              (< lr (cdr range))))))))))
   #-(or (and linux x86-64) (and darwin arm64))
   (progn context t))
 
@@ -2574,6 +2998,14 @@ THREAD stayed inside C code for WITHIN seconds and FUNCTION did not run."
   ;; (WITHOUT-INTERRUPTS, a guarded SQLite call): at least a twentieth of a
   ;; second, so WITHIN 0 makes one delivery and a probe that may skip a pass
   ;; asks that.
+  ;;
+  ;; A saved image resolves the runtime's wait at its start; a caller here in
+  ;; a fresh image, or in one whose start could not, resolves it now, where
+  ;; no handler runs.
+  #+(or (and linux x86-64) (and darwin arm64))
+  (when (and (null *futex-wait-code*)
+             (null sb-kernel:*current-internal-error-context*))
+    (resolve-futex-wait-code))
   (let ((native (if (typep thread 'sb-thread:thread) thread (bt2:thread-native-thread thread)))
         (deadline (+ (get-internal-real-time) (* within internal-time-units-per-second))))
     (loop
@@ -2606,7 +3038,12 @@ strands nothing (INTERRUPT-THREAD-SAFELY, whose answer this is)."
 
 ;;; Libraries end their own threads through BT2:DESTROY-THREAD -- the
 ;;; websocket client its reader on every close, clack its acceptor -- so the
-;;; entry itself goes through TERMINATE-THREAD-SAFELY. Idempotent: a reload
+;;; entry itself goes through TERMINATE-THREAD-SAFELY. A caller that assumed
+;;; the thread was dead may find it alive when the delivery could not land;
+;;; each caller that does is safe anyway: the websocket client closes the
+;;; socket first, so its reader ends on its own, clack's stop goes on to the
+;;; gateway's quiesce, which refuses a save beside a thread it cannot stop,
+;;; and %THREADS-RELEASED-P joins and asks again. Idempotent: a reload
 ;;; replaces the advice rather than stacking it.
 (when (sb-int:encapsulated-p 'bt2:destroy-thread 'safe-point)
   (sb-int:unencapsulate 'bt2:destroy-thread 'safe-point))
@@ -2615,3 +3052,181 @@ strands nothing (INTERRUPT-THREAD-SAFELY, whose answer this is)."
                       (if (eq thread (bt2:current-thread))
                           (funcall next thread) ; its own refusal
                           (progn (terminate-thread-safely thread) thread))))
+
+(defun shutdown-fd (fd)
+  "SHUT_RDWR on FD. Does not close it: another thread closing would race
+with fd reuse. A reader blocked in read returns with end of file or an
+error. => T when shutdown returned 0."
+  #-win32
+  (and (integerp fd) (not (minusp fd))
+       (zerop (sb-alien:alien-funcall
+               (sb-alien:extern-alien "shutdown"
+                                      (function sb-alien:int sb-alien:int sb-alien:int))
+               fd 2)))
+  #+win32 (progn fd nil))
+
+(defstruct cancel-fd-region
+  entries parent requested-p)
+
+(defvar *cancel-wake-fds* nil
+  "The current cancellable wait's socket ownership region, or NIL. Parent
+regions retire their entries too when a nested wait returns one to a pool.")
+
+(defvar *cancel-fd-lock* (bt2:make-lock :name "cancel-fds")
+  "Held to change any region, and for the whole of a waker's shutdowns: a socket
+forgotten (pooled) before the lock is taken is never cut by that waker.")
+
+;;; A descriptor number is not an ownership: closed, it is handed to the next
+;;; open in any thread, and a pooled connection keeps its number under a new
+;;; owner. The region keeps what the socket IS (device and inode, unique among
+;;; live sockets), the waker acts through a private duplicate of the number,
+;;; and only when that duplicate is still the socket noted. A duplicate pins
+;;; what it names, so nothing can change between the check and the shutdown.
+
+(defun socket-endpoint-identity (fd)
+  "Local and peer sockaddr bytes of connected socket FD, or NIL: identifies
+sockets on kernels (such as Darwin) where fstat zeroes st_dev and st_ino."
+  #-win32
+  (handler-case
+      (sb-alien:with-alien ((lbuf (array sb-alien:unsigned-char 128))
+                            (pbuf (array sb-alien:unsigned-char 128))
+                            (llen sb-alien:unsigned-int 128)
+                            (plen sb-alien:unsigned-int 128))
+        (let ((r1 (sb-alien:alien-funcall
+                   (sb-alien:extern-alien "getsockname"
+                                          (function sb-alien:int sb-alien:int
+                                                    (* sb-alien:unsigned-char)
+                                                    (* sb-alien:unsigned-int)))
+                   fd (sb-alien:cast lbuf (* sb-alien:unsigned-char)) (sb-alien:addr llen)))
+              (r2 (sb-alien:alien-funcall
+                   (sb-alien:extern-alien "getpeername"
+                                          (function sb-alien:int sb-alien:int
+                                                    (* sb-alien:unsigned-char)
+                                                    (* sb-alien:unsigned-int)))
+                   fd (sb-alien:cast pbuf (* sb-alien:unsigned-char)) (sb-alien:addr plen))))
+          (when (and (zerop r1) (zerop r2) (< 0 llen 129) (< 0 plen 129))
+            (cons (loop for i below llen collect (sb-alien:deref lbuf i))
+                  (loop for i below plen collect (sb-alien:deref pbuf i))))))
+    (error () nil))
+  #+win32 (progn fd nil))
+
+(defun fd-identity (fd)
+  "(DEV . INO) of the open file FD names when non-zero, else its connected
+socket endpoints (Darwin fstat zeroes dev/ino on sockets), or NIL."
+  #-win32
+  (handler-case
+      (let* ((stat (sb-posix:fstat fd))
+             (dev (sb-posix:stat-dev stat))
+             (ino (sb-posix:stat-ino stat)))
+        (if (and (zerop dev) (zerop ino))
+            (socket-endpoint-identity fd)
+            (cons dev ino)))
+    (error () nil))
+  #+win32 (progn fd nil))
+
+(defun duplicate-fd (fd)
+  "A new close-on-exec descriptor for what FD names now, or NIL."
+  #-win32 (handler-case (sb-posix:fcntl fd #+linux 1030 #+darwin 67 #-(or linux darwin) 0 0)
+            (error () nil))
+  #+win32 (progn fd nil))
+
+(defun shutdown-owned-fd (fd identity)
+  "Shut down FD only through a duplicate still naming IDENTITY. Caller holds
+*cancel-fd-lock*, so pool publication cannot race the ownership check."
+  #-win32
+  (when-let (copy (duplicate-fd fd))
+    (unwind-protect (and (equal identity (fd-identity copy)) (shutdown-fd copy))
+      (ignore-errors (sb-posix:close copy))))
+  #+win32 (progn fd identity nil))
+
+(defun note-cancel-fd (fd)
+  "Remember FD for this wait. If cancellation won before a connect returned,
+wake its newly enrolled socket too; the empty-region wake is not lost."
+  (when (and *cancel-wake-fds* (integerp fd) (not (minusp fd)))
+    (let ((identity (fd-identity fd)))
+      (when identity
+        (bt2:with-lock-held (*cancel-fd-lock*)
+          (setf (cancel-fd-region-entries *cancel-wake-fds*)
+                (acons fd identity (remove fd (cancel-fd-region-entries *cancel-wake-fds*) :key #'car)))
+          (when (cancel-fd-region-requested-p *cancel-wake-fds*)
+            (shutdown-owned-fd fd identity)))))))
+
+(defun forget-cancel-fd (fd)
+  "A pool return retires FD from every enclosing wait before publication."
+  (when (integerp fd)
+    (bt2:with-lock-held (*cancel-fd-lock*)
+      (loop for region = *cancel-wake-fds* then (cancel-fd-region-parent region)
+            while region
+            do (setf (cancel-fd-region-entries region)
+                     (remove fd (cancel-fd-region-entries region) :key #'car))))))
+
+(defun shutdown-owned-fds (region)
+  "Latch cancellation and SHUT_RDWR only sockets REGION still owns.
+The shared lock orders enrollment, pool return and shutdown. => count cut."
+  (bt2:with-lock-held (*cancel-fd-lock*)
+    (setf (cancel-fd-region-requested-p region) t)
+    (loop for (fd . identity) in (cancel-fd-region-entries region)
+          count (shutdown-owned-fd fd identity))))
+
+(defun stream-fd (stream &optional (depth 4))
+  "A socket or file descriptor STREAM reads through, or NIL. Walks a
+keep-alive or TLS wrapper. Does not close anything."
+  (when (and stream (plusp depth) (streamp stream))
+    (cond ((sb-sys:fd-stream-p stream) (sb-sys:fd-stream-fd stream))
+          (t (or (let ((package (find-package :dexador.keep-alive-stream)))
+                   (when (and package (find-symbol "KEEP-ALIVE-STREAM" package)
+                              (typep stream (find-symbol "KEEP-ALIVE-STREAM" package)))
+                     (stream-fd (funcall (find-symbol "KEEP-ALIVE-STREAM-STREAM" package) stream)
+                                (1- depth))))
+                 (let ((package (find-package :cl+ssl)))
+                   (when (and package (find-symbol "SSL-STREAM" package)
+                              (typep stream (find-symbol "SSL-STREAM" package)))
+                     (stream-fd (funcall (find-symbol "SSL-STREAM-SOCKET" package) stream)
+                                (1- depth))))
+                 (dolist (slot (sb-mop:class-slots (class-of stream)))
+                   (let* ((name (sb-mop:slot-definition-name slot))
+                          (value (and (slot-boundp stream name) (slot-value stream name))))
+                     (when (streamp value)
+                       (let ((found (stream-fd value (1- depth))))
+                         (when found (return found)))))))))))
+
+(defun note-cancel-stream (stream)
+  (note-cancel-fd (ignore-errors (stream-fd stream))))
+
+(defvar *cancel-socket-hooks* nil)
+
+(defun install-cancel-socket-hooks ()
+  "Note the fd of a socket this thread opens or borrows while a cancellable
+wait is running. Idempotent. A missing library is skipped."
+  (unless *cancel-socket-hooks*
+    (bt2:with-lock-held (*cancel-fd-lock*)
+      (unless *cancel-socket-hooks*
+        (when (and (fboundp 'usocket:socket-connect)
+                   (not (sb-int:encapsulated-p 'usocket:socket-connect 'cancel-fd)))
+          (sb-int:encapsulate
+           'usocket:socket-connect 'cancel-fd
+           (lambda (next &rest args)
+             (let ((socket (apply next args)))
+               (ignore-errors
+                (note-cancel-fd (sb-bsd-sockets:socket-file-descriptor (usocket:socket socket))))
+               socket))))
+        (when (and (fboundp 'dexador.connection-cache:steal-connection)
+                   (not (sb-int:encapsulated-p 'dexador.connection-cache:steal-connection 'cancel-fd)))
+          (sb-int:encapsulate
+           'dexador.connection-cache:steal-connection 'cancel-fd
+           (lambda (next &rest args)
+             (let ((stream (apply next args)))
+               (note-cancel-stream stream)
+               stream))))
+        ;; Pooled, a connection's next owner may be any thread: the wait that
+        ;; used it stops owning it before the pool can hand it out.
+        (when (and (fboundp 'dexador.connection-cache:push-connection)
+                   (not (sb-int:encapsulated-p 'dexador.connection-cache:push-connection 'cancel-fd)))
+          (sb-int:encapsulate
+           'dexador.connection-cache:push-connection 'cancel-fd
+           (lambda (next host-port stream &rest more)
+             (forget-cancel-fd (ignore-errors (stream-fd stream)))
+             (apply next host-port stream more))))
+        (setf *cancel-socket-hooks* t))))
+  t)
+

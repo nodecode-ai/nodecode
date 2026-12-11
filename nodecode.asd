@@ -46,13 +46,14 @@ of stacking."
                                                :ignore-error-status t))))))
       (format nil "~a~@[+~a~]" base commit))))
 
-;; Which OpenSSL cl+ssl opens on an Apple Silicon Mac: Homebrew's openssl@3, by
-;; its own versioned path, never the unversioned `openssl' Homebrew now points
-;; at OpenSSL 4 (src/lib/openssl.lisp). A system of its own because it must
-;; load before cl+ssl does, and nodecode's own files load after every
-;; dependency.
+;; Which OpenSSL cl+ssl opens on a Mac: the OpenSSL 3 a release build is
+;; pointed at (NODECODE_BUILD_MAC_OPENSSL), which the release carries in its
+;; lib/ folder, else Homebrew's openssl@3 by its own versioned path, never
+;; the unversioned `openssl' Homebrew now points at OpenSSL 4
+;; (src/lib/openssl.lisp). A system of its own because it must load before
+;; cl+ssl does, and nodecode's own files load after every dependency.
 (defsystem "nodecode/openssl"
-  :description "On Apple Silicon, cl+ssl opens Homebrew's openssl@3 by its versioned path."
+  :description "On a Mac, cl+ssl opens the OpenSSL 3 the release carries by its versioned name."
   :license "MIT"
   :depends-on ("cl+ssl/config")
   :components ((:file "src/lib/openssl")))
@@ -60,7 +61,7 @@ of stacking."
 (defsystem "nodecode"
   :description "A self-modifying agent organism in SBCL: gateway, session, turn loop, and heredity."
   :license "MIT"
-  :version "0.1.17"
+  :version "0.1.23"
   ;; Dependency amendment seam.
   ;; A1 added: shasht (JSON codec) and two SBCL contribs.
   ;;
@@ -355,6 +356,7 @@ of stacking."
      (:file "tui/paint")
      (:file "tui/fact-block")
      (:file "tui/composer")
+     (:file "tui/composer-lanes")
      (:file "tui/dialog")
      (:file "tui/models-wizard")
      (:file "tui/history")
@@ -410,6 +412,7 @@ of stacking."
      ;; a client that renders and does not fold. After client: it folds with
      ;; APPLY-GATEWAY-EVENT and subscribes the way a shell does.
      (:file "gateway/rows")
+     (:file "gateway/lanes")
      ;; observe: where the time and money went -- one session's timeline
      ;; and the usage across sessions, folded from the facts the turn loop
      ;; records, for the web page; its routes are gateway routes.
@@ -580,6 +583,7 @@ of stacking."
      ;; fixtures, and asserts what a minted-but-unspoken id did NOT write.
      (:file "store/standby-test")
      (:file "session/lifecycle-test")
+     (:file "session/cancel-waker-test")
      (:file "session/session-admit-test")
      (:file "organism/evolve-test")
      (:file "organism/cells-test")
@@ -680,6 +684,9 @@ of stacking."
      (:file "tui/own-models-test")
      (:file "tui/profile-delete-test")
      (:file "tui/composer-test")
+     (:file "tui/composer-sigils-test")
+     (:file "tui/composer-lanes-test")
+     (:file "tui/composer-highlight-test")
      (:file "tui/setup-test")
      (:file "tui/setup-sign-in-test")
      (:file "tui/indentation-test")
@@ -701,6 +708,8 @@ of stacking."
      (:file "gateway/gateway-test")
      ;; Uses gateway-test's WS peers and account-login-test's fixtures.
      (:file "tui/logout-all-shells-test")
+     ;; Uses gateway-test's WITH-TEMP-GATEWAY and account-login-test's fixtures.
+     (:file "tui/account-sign-in-offline-test")
      (:file "tui/open-effect-test")
      (:file "tui/local-command-test")
      ;; Uses gateway-test's silent peers.
@@ -725,6 +734,7 @@ of stacking."
      (:file "gateway/activity-test")
      (:file "gateway/notify-test")
      (:file "gateway/rows-test")
+     (:file "gateway/lanes-test")
      ;; rpc-test drives the same WS fixtures: a program's lines through
      ;; `nodecode rpc' to a gateway and its frames back.
      (:file "cli/rpc-test")

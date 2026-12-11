@@ -6,7 +6,7 @@ summary: "The release each platform runs on the stable channel, how to see your 
 {/* source: tools/release/publish.sh */}
 ## Stable today
 
-Linux x86_64, macOS Apple Silicon and Windows x86_64 run the newest release below. The installer and the updater read it from a pointer at `https://nodecode.ai/dl/`, one for each platform, and the pointer names the build it serves:
+Linux x86_64, macOS Apple Silicon, macOS Intel and Windows x86_64 run the newest release below. The installer and the updater read it from a pointer at `https://nodecode.ai/dl/`, one for each platform, and the pointer names the build it serves:
 
 ```sh
 curl -fsSL https://nodecode.ai/dl/stable-x86_64-linux
@@ -16,7 +16,7 @@ curl -fsSL https://nodecode.ai/dl/stable-x86_64-linux
 121590a33
 ```
 
-The other two are `stable-x86_64-windows` and `stable-arm64-darwin`. Every release is also a version on [GitHub's releases page](https://github.com/nodecode-ai/nodecode/releases), with its commits listed.
+The other three are `stable-x86_64-windows`, `stable-arm64-darwin` and `stable-x86_64-darwin`. Every release is also a version on [GitHub's releases page](https://github.com/nodecode-ai/nodecode/releases), with its commits listed.
 
 {/* source: nodecode.asd */}
 ## Your build
@@ -30,6 +30,89 @@ nodecode 0.1.17+121590a33
 ```
 
 The version comes first and the build label, the commit the release was built from, follows the `+`. An installed build moves to a new release by itself, between turns. `nodecode update` moves it now. See [Updates](updates.mdx).
+
+{/* source: tools/release/publish.sh */}
+## 0.1.23
+
+Linux, macOS (Apple Silicon and Intel) and Windows. Changes since 0.1.22 (`e25449a46`).
+
+- Composer completion lanes and configurable sigils: profiles can remap file completion off `@` via `sigils.json`, cells can register inline composer completion lanes (`/api/gateway/lanes`), and recognised/unresolved lane tokens paint live in the composer without blocking input (#502).
+- Provider and loop-guard accuracy: an endpoint's own listed context window now outranks `models.dev` in both turn budgeting and `/models` while keeping operator overrides on top (#651), and `loop-guard` now reads a model's `models.dev` family before falling back to model-id substrings so renamed models keep their family's guard level (#650).
+- TUI, terminal, and shell reliability: quitting or `SIGHUP` now bypasses a busy worker with bounded teardown joins and blocks on `/dev/tty` instead of 1 ms polling (#664), `sh` replaces UTF-8 lead bytes past `U+10FFFF` with `?` instead of failing with a `TYPE-ERROR` (#641), `!` shell output streams in 4 KB chunks capped at 2,000 characters per line (#582), and the folder walk joins ASCII paths without wide-string copies (#564).
+- Gateway, channels, and cells: timer callbacks reuse a bounded worker pool (#644), supervised-store shells stay attach-only on live/restarting units with jittered reconnects (#645), WebSocket handshake timeouts check deadline identity instead of wall-clock drift (#660), channel setup automatically switches off-by-import `"enabled": false` sections on before starting (#600), completed cell commands can dismiss pickers (#500), cell draft effects enter as pastes (#583), cell status rows clean up with their cell (#580), Google Gemini unsigned first `functionCall` sends `skip_thought_signature_validator` (#528), and `eval` unknown-keyword errors name the callee and accepted keywords (#584).
+- Bundled cells (`bbe46ac69`, plus `619ba15be`): `nodecode-channel-discord` uses pointer-sized words and `size_t` in `dave.lisp` so 32-bit builds compile cleanly (#659, cells#206), `nodecode-goal` ends multi-attempt goals as `failed` instead of `met` when the kept patch fails to apply (cells#202), `nodecode-channel-kit` supervised laps retry on deadline timeouts (#661, cells#207), and `nodecode-chrome` fixes profile refusal and listbox snapshots (cells#204).
+- Older macOS and docs: source builds now work on OS X 10.10 and earlier (`clock_gettime` fallback and `mktemp` templates, #656, #658), and `/docs/cyber` adds Claude Code, Cline, OpenCode, and LiteLLM/UI guides (#642, #653).
+
+{/* source: tools/release/publish.sh */}
+## 0.1.22
+
+Linux, macOS (Apple Silicon and Intel) and Windows. Changes since 0.1.21 (`7f31fef2b`).
+
+- Updated hub cells (such as `nc://claude-code`) now converge live into a running gateway between turns and restart started cells so hooks rebind immediately, schedule a restart when idle if boot state or prior disk drift needs one, refresh behind hub clones during offline `nodecode update`, and follow migrated hub repositories (`nodecode-ai/addons` to `nodecode-ai/cells`) and subfolder moves. Fixes `0.1.18+` users whose gateway kept running older `claude-code` code in memory and hit Anthropic's `Found 5` `cache_control` limit (#636).
+- First-launch setup now surfaces an unresponsive gateway right on the setup sheet instead of hanging on `setting up...`, the footer switches from `setting up...` to `disconnected` once gateway sync fails, and unresponsive-gateway wording in the TUI banner, `nodecode gateway status`, and `/gateway` is tightened and profile-aware (#634, #635).
+- Channel kit and Discord cells (`01ba679`): bot mentions (`@BotName`, `<@id>`) and wake words quoted inside inline code spans or fenced code blocks no longer wake bots or rewrite into live mentions, a bot only joins a Discord thread after opening it, answering in it, or running a command there (and stops when removed), and parallel table renders no longer collide on temp filenames (#629, #630, #631).
+- Docs updates: `/docs/cyber` adds `CLAUDE_CODE_MAX_CONTEXT_TOKENS=1048576` and `CLAUDE_CODE_AUTO_MODE_SERVER=0` to the Claude Code block so Cyber v1 starts without a model warning or held auto-mode tool call (#637), and `/docs/pricing` reflects Saturday-Sunday weekend pricing (#632) and the 6-declines-per-hour checkout limit (#633).
+
+{/* source: tools/release/publish.sh */}
+## 0.1.21
+
+Linux, macOS (Apple Silicon and Intel) and Windows. Changes since 0.1.20 (`cd3f6f56f`).
+
+- Sign-in to `nodecode.ai` now retries temporary DNS failures (`EAI_AGAIN` / WinHTTP `12007`) inside one monotonic timeout budget, waits out brief outages while you approve in the browser, answers HTTP `502` with plain-English wording instead of a raw Lisp condition under `400`, gives the shell read-timeout headroom over the claim budget, and fits the setup error whole on 80-column terminals (#622, #624, #627).
+- Windows WinHTTP failures below HTTP (name resolution, connection refused/reset, timeouts, and refused TLS handshakes) now map into the transport failure vocabulary so retries and error messages match Linux and macOS (#624).
+- Frozen or unresponsive gateways are now detected and recoverable: `nodecode gateway` reports `on, but not answering` instead of `serving`, WebSocket handshakes in the shell, RPC, ACP, and provider streams are bounded to 10 s instead of stalling on `setting up...`, and `gateway restart`/`off` escalate past a wedged process (#619).
+- Workspace snapshot stores no longer stage a nodecode home or profile directory, sweep orphaned temporary pack files left by interrupted repacks, and `gateway restart` preserves the service unit's working folder (#625).
+- Windows stdio severance now keeps SBCL's standard stream handles intact across descriptor moves, fixing intermittent handle errors during headless restarts and profile switches (#626).
+- Held command exit wakes now stamp their deadline before arming their timer, fixing a race under load where a held wake could miss firing (#618).
+- Source builds on SBCL 2.6.10 and 2.6.11 now compile cleanly across Linux, macOS, and Windows: terminal size reads via `sb-posix:ioctl` (#616), cell name conflicts read via `sb-impl` (#617), and Windows cell layer compile cleanup is guarded (#621).
+- Release archives now publish to Bunny Storage without restarting the web container, and `/docs/install` and `/docs/cyber` add official package manager, SDK, and editor plugin links (#609, #610, #611, #612).
+
+{/* source: tools/release/publish.sh */}
+## 0.1.20
+
+Linux, macOS (Apple Silicon and Intel) and Windows. Changes since 0.1.19 (`c4e35b465`).
+
+- First-launch setup sign-in on a live shell now reads `model.http-port` instead of the undefined `chat-model-http-port` when refreshing `/api/gateway/models` after browser approval, fixing the `EVENT-LOOP` crash that stranded new installs on `"Loading nodecode.ai's models…"` (#607).
+- Stdio severance (`call-with-severed-stdio`) now creates a missing log directory once a controlling terminal is present, so a brand-new home whose shell paints ahead of its organism no longer skips severance and lets stderr backtraces corrupt the TUI (#607).
+- Cell load snapshots now record where each variable was last defined and credit a cell only with variables its own `defvar`/`defparameter` definitions set, preventing unrelated background writes (such as the models catalog probe stamp) from being flagged as cell overrides (#602).
+- Cell board layer notices (`layer` and `layer-slow`) now read every cell record regardless of which subset of folders `describe-cells` prints, so a single-folder report no longer clears another folder's notice (#603).
+- Cyber v1 docs updates: Vercel AI SDK setup snippet, updated account concurrency limit (64 concurrent requests), and `/abliterated` links (#604, #605, #606).
+
+{/* source: tools/release/publish.sh */}
+## 0.1.19
+
+Linux, macOS (Apple Silicon and Intel) and Windows. Changes since 0.1.18 (`76c40b3e2`).
+
+- macOS releases (Apple Silicon and Intel) are now self-contained and require no Homebrew: each tarball carries OpenSSL 3.5.9 (`lib/libssl.3.dylib`, `lib/libcrypto.3.dylib`, `lib/OPENSSL-LICENSE.txt`) and Mozilla CA roots (`lib/cert.pem`), and the macOS SBCL runtime no longer links `libzstd`. Fixes fresh Intel Mac installs where Homebrew's installer refuses non-Apple Silicon processors (#595).
+- `install.sh` now detects Apple Silicon Macs running under Rosetta (`sysctl.proc_translated=1`) and installs the native `arm64` build automatically (#596).
+- Apple Silicon builds now target macOS 11 (Big Sur) and newer instead of macOS 15 (Sequoia), covering every Apple Silicon Mac out of the box (#596).
+- macOS CI and release verification now runs `install.sh` end-to-end inside a Homebrew-hidden `sandbox-exec` clean room, verifying `--version`, SQLite read/write, and HTTPS with the carried OpenSSL and CA roots (#595, #596).
+- Organism timers (nursery restore, forced/idle GC, cache warming, exit-wake hold, and shell command timeouts) now run on a dedicated condition-variable scheduler thread instead of `SIGALRM`, fixing intermittent macOS `libmalloc` crashes (`Memory fault at 0x307`) and Linux glibc deadlocks when a timer interrupted OpenSSL or SQLite (#598).
+
+{/* source: tools/release/publish.sh */}
+## 0.1.18
+
+Linux, macOS (Apple Silicon and Intel) and Windows. Changes since 0.1.17 (`121590a33`).
+
+- macOS Intel (`x86_64-darwin`, macOS 10.15 Catalina and later) now ships as a full release platform beside Apple Silicon, Linux and Windows. `install.sh` picks Intel automatically, checks for Homebrew `openssl@3` and `zstd` under `/usr/local`, and older system SQLite (`3.28+`) falls back cleanly where `INSERT ... RETURNING` is unavailable.
+- A round with two or more overlapping independent tool calls (such as parallel `eval` snippets) now runs them concurrently across worker threads while keeping preflight, workspace diffs, cancellation and result order deterministic.
+- Anthropic prompt caching now stays hot across turn boundaries (even after earlier turns shed images or signed thinking) and adds the `anthropic_cache` config section (`static_ttl`, `conversation_ttl`, `room_ttl`: `5m` or `1h`).
+- Long turns automatically thin settled bulky tool results past `context.soft_ceiling_tokens` (default `160000`, `0` turns it off) toward `context.soft_floor_ratio` (default `0.6`), keeping the newest live rounds intact instead of growing unchecked until hard eviction.
+- Context-window token estimates calibrate across the whole prompt (clamped and blended so an outlier round never locks a lane), default `eval` yield increases from `10s` to `30s` (`240s` for polls), and cache-warming refreshes and failures log visibly instead of disarming silently.
+- Faster cold boot, generation manifests, JSON decoding and gateway model listing, with settled-stamp disk caches, 64 MiB boot nursery tuning and zero-alloc JSONC passes.
+- Stops `session_state_events` database bloat with historyless working-state writes (`:history nil`), incremental page reclamation (`auto_vacuum = incremental` + bounded vacuum and WAL checkpoint), and skipping no-op workspace captures.
+- `eval-await` now accepts a list of eval IDs (`eval-await-all` / `eval-await-any`), `eval-wait-until` polls a shell command server-side without burning model rounds, and background evals finishing together coalesce into one wake turn.
+- When failover moves a round to another model, the shell keeps showing which model took the turn, and chat-room cards show both failover moves and when earlier turns left context.
+- File verbs and `~/` paths treat `[`, `*` and `?` as literal filename characters instead of Lisp wildcards, and bare `~` resolves to the home directory.
+- A round waits out a lost network path to a host that already answered instead of failing at once.
+- On Windows, two serves starting together serialize shared cell-cache loads so no layer file is lost, headless serves restart by starting their successor, and image dumps retire the Win32 timer thread cleanly.
+- A serve's folder load holds its systemd unit's start open until ready, the floor's hand-on trims to the newest generations, only the store's holder mints the operator token, cell-drift separates struct names and `:hook` clauses from floor evals, and the update feed's TLS socket verifies its host regardless of `cl+ssl` defaults.
+- The obsolete `just loc` line-count ceiling leaves `just check`, and pricing docs reflect no per-account top-up cap.
+- The stock cells move to cells `b8c5dcc`:
+  - cron: adds `(cron:list)` beside `(cron:jobs)` and splits job definitions from runtime tick state, writing without history to avoid event-log bloat.
+  - channel kit: bare `@mention` messages reach their lane cleanly (`[a mention with no words]`), cards keep showing failover models and context trims, and lane hand-off stores start times without history bloat.
+  - claude-code: cache-warming refreshes replay the round's accepted request directly without spawning a fresh CLI process.
+  - context: edits context at mid-turn checkpoints while work remains rather than rewriting the cache right as a turn ends.
 
 {/* source: tools/release/publish.sh */}
 ## 0.1.17

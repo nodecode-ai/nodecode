@@ -1627,26 +1627,30 @@ entries: take the store's ownership lock, seed the session, and raise the
 floor."
   ;; The folder already loaded in MAIN, so the image is the composed self by
   ;; the time the lock is taken. Returns (VALUES SESSION-ID OPERATOR-TOKEN).
-  ;; Signals NLK::STORE-IN-USE, store untouched, when a live process already
-  ;; owns it.
-  (let ((sid (or session-id (fresh-session-id)))
-        ;; The token every local first-party surface shares, minted on first use.
-        (token (or (gateway-configured-operator-token)
-                   (let ((token (format nil "~(~{~2,'0x~}~)" (coerce (random-bytes 32) 'list))))
-                     ;; The directory closes before the file exists, so no one else can
-                     ;; open the token file while it is being written.
-                     (write-secret-file (home "operator-token") token)
-                     token))))
-    (nlk:note-boot-phase "store-token")
+  ;; Signals NLK::STORE-IN-USE, store and operator token untouched, when a
+  ;; live process already owns it.
+  (let ((sid (or session-id (fresh-session-id))))
     (nlk:open-store :path (or store-path nlk::*default-store-path*))
     (nlk:note-boot-phase "store-opened")
-    ;; The boot session is minted standing by: it becomes durable with the
-    ;; first block, so a boot nobody spoke in leaves no session at all. The
-    ;; floor engagement below names it as the boot that engaged, and lands
-    ;; either way (an organism fact asserts nothing about the session).
-    (nlk:standby-session :id sid)
-    (nlk:engage-floor :session-id sid)
-    (values sid token)))
+    ;; The token every local first-party surface shares, minted on first use,
+    ;; and only once the lock is held: serves started together on a fresh home
+    ;; each minted their own and wrote the file before the open's election,
+    ;; and when a loser's write came last, the file no longer held the token
+    ;; the winner served with, so every shell that read it was refused 401.
+    (let ((token (or (gateway-configured-operator-token)
+                     (let ((token (format nil "~(~{~2,'0x~}~)" (coerce (random-bytes 32) 'list))))
+                       ;; The directory closes before the file exists, so no one else can
+                       ;; open the token file while it is being written.
+                       (write-secret-file (home "operator-token") token)
+                       token))))
+      (nlk:note-boot-phase "store-token")
+      ;; The boot session is minted standing by: it becomes durable with the
+      ;; first block, so a boot nobody spoke in leaves no session at all. The
+      ;; floor engagement below names it as the boot that engaged, and lands
+      ;; either way (an organism fact asserts nothing about the session).
+      (nlk:standby-session :id sid)
+      (nlk:engage-floor :session-id sid)
+      (values sid token))))
 
 ;;; +GATEWAY-SESSION-ID+, the session a gateway's boot names, is spelled the
 ;;; way FRESH-SESSION-ID spells the rest; engine/exec.lisp defines it, since a
@@ -1902,10 +1906,11 @@ the exec (SERVE-NEXT :SWITCH)."
   (serve-next :switch))
 
 (defun run-current-again (&optional (argv sb-ext:*posix-argv*))
-  "Exec this organism's installed binary on ARGV, every descriptor above
-stderr closed first. Answers only the kernel's refusal."
+  "Run this organism's installed binary on ARGV in this process's place
+(NLK::RUN-IN-PLACE), every descriptor above stderr closed first. Answers only
+the refusal."
   (nlk::close-inherited-descriptors)
-  (nlk::exec-program (nlk:organism-binary) argv))
+  (nlk::run-in-place (nlk:organism-binary) argv))
 
 (defun stop-on-sigterm (supervisor)
   "Install a closure over the already running supervisor, not thread-local state."
@@ -2298,10 +2303,13 @@ PORT, SID the id it painted on: what MODEL's launch asked for
                ;; store first: a shell that won that race would leave the gateway
                ;; waiting behind it, the wrong way round (AWAIT-GATEWAY-STORE).
                (await-gateway-store path)
-               ;; A store nobody holds gets its organism from this shell, in a
-               ;; process of its own (FRONT-ORGANISM); a held one is attached to
-               ;; as it is, through the sidecar the reconnector polls.
-               (unless (nlk::store-lease-held-p path)
+               ;; A store supervised by an installed gateway unit is attach-only:
+               ;; never hijack history.db with a shell-launched `serve' even if
+               ;; the unit is recovering from Result=watchdog or a >60s outage.
+               ;; An unsupervised store nobody holds gets its organism from this
+               ;; shell, in a process of its own (FRONT-ORGANISM).
+               (when (and (shell-may-own-store-p path)
+                          (not (nlk::store-lease-held-p path)))
                  (front-organism path)
                  (nlk:note-boot-phase "organism-serving"))))))
       ;; A shell that never attached has no session to resume (ENDED NIL),

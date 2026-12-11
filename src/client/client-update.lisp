@@ -37,6 +37,21 @@ thread reads it and clears this place.")
 
 ;;; --- update method for gateway-chat-model -------------------------------
 
+(defun transport-error-status-text (text)
+  "Format TEXT from GW-TRANSPORT-ERROR-MSG for the status bar without
+repeating `Gateway` when TEXT already starts with the gateway."
+  (let* ((trimmed (string-left-trim '(#\Space #\Tab) (or text "")))
+         (body (if (and (>= (length trimmed) 11)
+                        (string-equal trimmed "the gateway" :end1 11))
+                   (subseq trimmed 4)
+                   trimmed)))
+    (if (and (>= (length body) 7)
+             (string-equal body "gateway" :end1 7)
+             (or (= (length body) 7)
+                 (not (alphanumericp (char body 7)))))
+        (concatenate 'string "Gateway" (subseq body 7))
+        (format nil "Gateway error: ~a" trimmed))))
+
 (defun key-msg-matches-p (model action msg)
   "Whether the key press MSG dispatches ACTION under MODEL's keymap."
   (model-key-matches-p model action (nlt:key-event-code msg) (nlt:key-event-mod msg)))
@@ -452,7 +467,7 @@ thread reads it and clears this place.")
        ;; An outage this shell asked for -- a heap save -- is said as what it
        ;; waits on, not as a fault (EXPECTED-OUTAGE-TEXT, /image).
        (let ((expected (and (not (eq verdict :permanent)) (expected-outage-text))))
-         (show-status model (or expected (format nil "Gateway error: ~a" (gw-transport-error-msg-text msg)))
+         (show-status model (or expected (transport-error-status-text (gw-transport-error-msg-text msg)))
                       :error-p (not expected)))
        (setf model.sync-lifecycle
              (case verdict ((:permanent) :failed) ((nil) :reconnecting) (t verdict)))
@@ -947,6 +962,48 @@ to take. One file read (NLK:GATEWAY-INSTALLED-P); no process spawned."
   (and (equal (namestring (merge-pathnames store-path))
               (namestring (merge-pathnames nlk::*default-store-path*)))
        (nlk:gateway-installed-p)))
+
+(defun gateway-active-unit-p (state)
+  "Whether STATE describes a supported, active or restarting service-manager
+unit (including one restarting after a watchdog or signal fault), as opposed to
+a stopped, unloaded, disabled, or failed unit."
+  (and state
+       (nlk:gateway-state-supported state)
+       (not (nlk:gateway-state-off state))
+       (not (equal (nlk:gateway-state-active state) "failed"))
+       (or (member (nlk:gateway-state-active state)
+                   '("active" "activating" "deactivating")
+                   :test #'equal)
+           (equal (nlk:gateway-state-sub state) "auto-restart"))
+       t))
+
+(defun shell-may-own-store-p (store-path &key (state #'nlk:gateway-state))
+  "Whether a TUI shell may start a foreground `serve' organism for STORE-PATH.
+Returns NIL while an active or restarting service-manager unit supervises
+STORE-PATH (so shells wait for the unit rather than hijacking history.db), and T
+when no unit supervises it or the unit is stopped, unloaded, or failed."
+  (not (and (gateway-supervises-p store-path)
+            (gateway-active-unit-p (ignore-errors (funcall state))))))
+
+(defun gateway-manager-label (&optional (manager nlk::*service-manager*))
+  "Human-readable service manager name for reconnect notices."
+  (case manager
+    (:systemd "systemd")
+    (:launchd "launchd")
+    (otherwise "the service manager")))
+
+(defvar *reconnect-jitter-state* nil
+  "Per-process PRNG state for reconnect jitter, lazily seeded independently.")
+
+(defun reconnect-jitter-seconds (base &optional (fraction 0.35))
+  "Non-negative jitter in seconds in [0, BASE * FRACTION], seeded independently
+per process so simultaneously restored shells spread out their reconnect dials."
+  (let ((span (* (max 0.0 (float base 1.0)) (max 0.0 (float fraction 1.0)))))
+    (if (<= span 0.0)
+        0.0
+        (let ((state (or *reconnect-jitter-state*
+                         (setf *reconnect-jitter-state* (make-random-state t)))))
+          (random span state)))))
 
 (defun gateway-returning-p (state)
   "Whether STATE's gateway serves, or is on its way back from an exit with

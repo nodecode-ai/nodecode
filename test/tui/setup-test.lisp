@@ -1810,6 +1810,34 @@ what the walk sends off the loop, newest first, and only a first job runs."
           (is (search "Located 0 keys." (car (last (said-rows model)))))
           (is (row-carrying "Located 0 keys." (nle::compose-frame model))))))))
 
+(deftest setup-first-launch-says-a-gateway-that-never-answers-over-its-wait ()
+  ;; A first launch over a frozen gateway: discovery came back, the walk waits
+  ;; for a replay that never comes, and the ladder's notice went to a composer
+  ;; status the sheet stood in front of -- `Looking for other coding agents...'
+  ;; for good, no word of the gateway (2026-12-04).
+  (let ((completion nil) (continued 0)
+        (silent "Gateway not responding (pid 4242) - run nodecode gateway restart"))
+    (with-frame-model (model 52 30 :session-id "first-launch-silent")
+      (with-stubbed-fdefinition (nle::off-loop (model thunk then)
+                                 (setf completion then))
+        (nle::setup-import-wait model (nle::make-setup-run :steps '(:provider :model :effort))
+                               "Looking for other coding agents…" (constantly nil)
+                               (nlk:lambda-ignoring (model value) (incf continued))))
+      (let ((dialog model.dialog))
+        (funcall completion model nil)
+        (nle:update model (make-instance 'nle::gw-transport-error-msg :text silent :verdict :failed))
+        (funcall (nle::picker-dialog-on-tick dialog) model dialog)
+        (is (eq dialog model.dialog) "the walk still waits for the gateway")
+        (is (zerop continued))
+        (is (row-carrying "Gateway not responding (pid 4242)" (nle::compose-frame model)) "the sheet says the gateway is not responding")
+        (is (row-carrying "nodecode gateway restart" (nle::compose-frame model)) "and what ends it, wrapped rather than cut")
+        ;; The gateway answers again: the link's failure is over (GW-CONNECTION-MSG).
+        (nle::show-status model nil)
+        (setf (nle::gateway-model-sync-lifecycle model) :connected)
+        (funcall (nle::picker-dialog-on-tick dialog) model dialog)
+        (is (not (row-carrying "not responding" (nle::compose-frame model))) "an answered gateway takes the line down")
+        (is (row-carrying "Looking for other coding agents" (nle::compose-frame model)))))))
+
 
 ;;; /setup's provider step is the shared list, including its pointer contract.
 

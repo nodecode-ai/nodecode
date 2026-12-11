@@ -563,14 +563,23 @@ installs do not fit the deadline SECONDS leaves them."
                                     (cell-label name) commit (nlk:offer-commit entry)))
             ;; `nodecode add' of a hub cell installed at an older pin: the
             ;; clone moves on to the pin the person read, and a loaded one
-            ;; runs the code it loaded until the next restart, as a move the
-            ;; update makes does (REFRESH-HUB-INSTALLS)
+            ;; converges live when its changes are hot, else waits for restart.
             (when-let (from (and move commit entry (nlk:hub-clone-behind name entry)))
-              (let ((record (nlk:find-cell name)))
-                (handler-case (nlk:move-hub-clone entry)
+              (let ((record (nlk:find-cell name))
+                    (live-state nil))
+                (handler-case
+                    (nlk:move-hub-clone
+                     entry nlk::*cells-directory*
+                     (when (and record (eq record.state :loaded))
+                       (lambda (aside target)
+                         (setf live-state (converge-hub-cell name aside target)))))
                   (error (condition)
                     (nlk::protocol-refuse :refused "~a stays at ~a: ~a" (cell-label name) (short-pin from) condition)))
-                (setf moved (list from commit (and record (eq record.state :loaded) t))))))
+                (when (eq live-state :restart)
+                  (let ((pending (reconcile-stale-hub-cells :apply t)))
+                    (when pending
+                      (nlk:note-standing "hub-cells" (hub-restart-notice pending) :info))))
+                (setf moved (list from commit (eq live-state :restart))))))
           (setf names (or (nlk:offer-closure (list name) offers)
                           (if unread
                               (error "no cell named ~a is shipped, and the hub could not be read to look for it: ~a" name unread)
@@ -583,12 +592,12 @@ installs do not fit the deadline SECONDS leaves them."
   (start-cells names)
   (broadcast-organism "organism.cells" (json-object "names" (coerce names 'vector)))
   (let ((record (nlk:find-cell name)))
-    (destructuring-bind (&optional from to loaded) moved
+    (destructuring-bind (&optional from to restart-needed) moved
       (format nil "~@[~{~a moved from ~a to ~a~}; ~]~a is on~@[, with ~{~a~^, ~}~]~:[~;; ~:*~{~a~^; ~}; the next restart loads it again~]~@[; it did not start: ~a~]~@[; it runs ~a until the next restart~]"
               (and moved (list (cell-label name) (short-pin from) (short-pin to)))
               (cell-label name) (mapcar #'cell-label (remove name names :test #'string=))
               failures (and record record.refusal (first-line (princ-to-string record.refusal)))
-              (and loaded (short-pin from))))))
+              (and restart-needed (short-pin from))))))
 
 (defun short-pin (commit)
   "COMMIT, a hub pin, as a sentence names it: its first nine hex digits."

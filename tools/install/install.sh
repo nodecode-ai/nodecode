@@ -5,8 +5,8 @@
 #
 #   curl -fsSL https://nodecode.ai/install.sh | sh
 #
-# Fetches the release tarball for this machine — x86_64 Linux, Apple Silicon
-# macOS — checks it against the sha256
+# Fetches the release tarball for this machine - x86_64 Linux, Apple Silicon
+# or Intel macOS - checks it against the sha256
 # the release carries (no sidecar, no install), and lays it out under ~/.local/share/nodecode/<version>/
 # — the executable and src/, which must stay together: SOURCE-ROOT resolves
 # <runtime-directory>/src/, so that directory is the organism's own view of
@@ -24,9 +24,9 @@
 # The preflight is not decoration. Every check here is a failure someone
 # actually hit: glibc below 2.34 cannot run the image at all, and a missing CA
 # bundle makes the setup wizard's provider list come up EMPTY WITH NO ERROR,
-# which reads as a broken build. On a Mac the hard gates are Homebrew's
-# openssl@3 and zstd: the image opens both by their Homebrew paths at every
-# start, and without either the executable does not answer at all.
+# which reads as a broken build. On a Mac the hard gate is the macOS floor:
+# the release carries the OpenSSL and the roots it opens, so no Mac needs
+# Homebrew.
 #
 #   NODECODE_VERSION   install this version instead of the one the channel names
 #   NODECODE_CHANNEL   the channel whose pointer to read (default: stable)
@@ -86,6 +86,7 @@ esac
 
 os="$(uname -s)"
 arch="$(uname -m)"
+rosetta=0
 case "$os" in
   Linux)
     platform=linux
@@ -96,9 +97,26 @@ case "$os" in
     ;;
   Darwin)
     platform=darwin
+    # On Apple Silicon under Rosetta, uname -m reports x86_64 while the kernel
+    # answers 1 to sysctl.proc_translated. Switch to arm64 so a Rosetta
+    # terminal installs the native Apple Silicon build instead of x86_64.
+    if [ "$arch" = x86_64 ]; then
+      sysctl_cmd=''
+      if have sysctl; then
+        sysctl_cmd=sysctl
+      elif [ -x /usr/sbin/sysctl ]; then
+        sysctl_cmd=/usr/sbin/sysctl
+      fi
+      if [ -n "$sysctl_cmd" ] && [ "$("$sysctl_cmd" -n sysctl.proc_translated 2>/dev/null || true)" = 1 ]; then
+        arch=arm64
+        rosetta=1
+      fi
+    fi
+    # The oldest macOS the build starts on, as major.minor: Apple Silicon
+    # builds are made for macOS 11, Intel ones for 10.15.
     case "$arch" in
-      arm64) ;;
-      x86_64) die "no macOS build for Intel yet — this release is Apple Silicon only" ;;
+      arm64) macos_floor=11.0 macos_floor_name='11 (Big Sur)' ;;
+      x86_64) macos_floor=10.15 macos_floor_name='10.15 (Catalina)' ;;
       *) die "no build for $arch" ;;
     esac
     ;;
@@ -131,12 +149,22 @@ fi
 fi
 
 if [ "$platform" = darwin ]; then
-  # The macOS build is made on macOS 15 and the executable carries it as its
-  # floor (LC_BUILD_VERSION minos 15.0): below that the loader refuses it.
+  [ "$rosetta" -eq 1 ] && say "Apple Silicon under Rosetta detected - installing native arm64 build"
+  # The executable carries its floor as LC_BUILD_VERSION minos (11.0 on Apple
+  # Silicon, 10.15 on Intel): below that the loader refuses it. Major and
+  # minor are compared as numbers, so 10.15.7 and 11.0 pass an Intel floor of
+  # 10.15 and 10.14.6 does not.
   macos="$(sw_vers -productVersion 2>/dev/null || true)"
   macos_major="$(printf '%s' "${macos%%.*}" | tr -cd '0-9')"
-  if [ -n "$macos_major" ] && [ "$macos_major" -lt 15 ]; then
-    die "macOS $macos is too old — nodecode needs 15 (Sequoia) or newer"
+  macos_minor=0
+  case "$macos" in *.*) macos_minor="$(printf '%s' "${macos#*.}" | cut -d. -f1 | tr -cd '0-9')" ;; esac
+  [ -n "$macos_minor" ] || macos_minor=0
+  floor_major="${macos_floor%%.*}" floor_minor="${macos_floor#*.}"
+  if [ -n "$macos_major" ]; then
+    if [ "$macos_major" -lt "$floor_major" ] ||
+       { [ "$macos_major" -eq "$floor_major" ] && [ "$macos_minor" -lt "$floor_minor" ]; }; then
+      die "macOS $macos is too old - nodecode needs $macos_floor_name or newer"
+    fi
   fi
 fi
 
@@ -165,43 +193,15 @@ done
   provider list on first run will be EMPTY with no error on screen."
 fi
 
-if [ "$platform" = darwin ]; then
-  # The executable opens two libraries by Homebrew's path at every start:
-  # OpenSSL 3, which cl+ssl reopens by the path it had on the box that built
-  # the image, and zstd, which the SBCL runtime itself links (its core
-  # compression). Either one missing and dyld aborts before a line of Lisp
-  # runs, so openssl@3 alone -- which does not pull zstd in -- was a Mac the
-  # installer passed and the executable never answered on. sqlite3 is the
-  # system's own. The CA bundle comes with openssl@3 (its ca-certificates
-  # dependency), so the quiet failure Linux has is not this platform's —
-  # unless the bundle is gone. Everything missing is named in one command,
-  # and Homebrew itself when a fresh Mac has none.
-  #
-  # OpenSSL's path is openssl@3's own, its versioned files
-  # (src/lib/openssl.lisp). Homebrew's unversioned `openssl' names OpenSSL 4
-  # now, which removed ASN1_STRING_data: a build that opened it started, then
-  # failed every TLS call, sign-in included, with `The alien function
-  # "ASN1_STRING_data" is undefined'. And `brew install openssl@3' no longer
-  # makes /opt/homebrew/opt/openssl at all. So whatever that path holds, or
-  # whether it is there, is not asked.
-  formulae=''
-  { [ -e /opt/homebrew/opt/openssl@3/lib/libssl.3.dylib ] &&
-    [ -e /opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib ]; } || formulae="$formulae openssl@3"
-  [ -e /opt/homebrew/opt/zstd/lib/libzstd.1.dylib ] || formulae="$formulae zstd"
-  if [ -n "$formulae" ] && [ -x /opt/homebrew/bin/brew ]; then
-    die "nodecode needs Homebrew's$formulae —
-  brew install$formulae
-  then run this installer again."
-  elif [ -n "$formulae" ]; then
-    die "nodecode needs Homebrew (https://brew.sh) and its$formulae —
-  /bin/bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\"
-  /opt/homebrew/bin/brew install$formulae
-  then run this installer again."
-  fi
-  [ -e /opt/homebrew/etc/openssl@3/cert.pem ] || say "WARNING: no CA bundle at /opt/homebrew/etc/openssl@3/cert.pem —
-  brew reinstall ca-certificates, or the provider list on first run will be
-  EMPTY with no error on screen."
-fi
+# A Mac needs no library of its own. The release carries the OpenSSL 3 it
+# opens and Mozilla's roots in its lib/ folder (tools/build/openssl/build.sh),
+# its runtime links only the system's libraries, and sqlite3 is the system's.
+# Releases through 0.1.18 opened Homebrew's openssl@3 and zstd by their
+# Homebrew paths, and this installer stopped a Mac without them to have
+# Homebrew install them -- which a fresh Intel Mac cannot: Homebrew's installer
+# refuses every Intel Mac since
+# https://github.com/Homebrew/install/pull/1140, and Homebrew ships no Intel
+# macOS bottle of either.
 
 have git || say "WARNING: git is not installed — nodecode commits its layers,
   its memory and its checkpoint history through it.$([ "$platform" = darwin ] && printf '\n  xcode-select --install puts it on a Mac.')"

@@ -86,13 +86,12 @@ nodecode gateway                 # state, pid, port, uptime, build
 | --- | --- | --- |
 | `glibc X is too old` | glibc is older than 2.34. | Move to Ubuntu 22.04+, Debian 12+, RHEL 9+, Fedora 35+ or Arch. No flag helps. |
 | `no Linux build for ARCH yet` | The machine is not x86_64. | None. No build exists. |
-| `no macOS build for Intel yet` | An Intel Mac. | None. No build exists. |
-| `macOS X is too old` | macOS is older than 15. | Upgrade macOS. |
-| `nodecode needs Homebrew's openssl@3` or `zstd` | A Homebrew library is missing. | `brew install openssl@3 zstd`, then run the installer again. |
-| The macOS executable does not answer at all | Homebrew `openssl@3` or `zstd` is missing. | `brew install openssl@3 zstd`. |
-| `The alien function "ASN1_STRING_data" is undefined` on a Mac | A build through 0.1.12 opened Homebrew's plain `openssl`, which is OpenSSL 4 now, and OpenSSL 4 removed that function. Later builds open `openssl@3` and read certificates through the name OpenSSL 4 kept. | `brew install openssl@3 zstd`, then run the installer again. A `DYLD_LIBRARY_PATH` wrapper is not enough: the processes nodecode starts itself, like `nodecode serve`, still open OpenSSL 4. |
+| `macOS X is too old` | macOS is older than 15 on Apple Silicon, or 10.15 on Intel. | Upgrade macOS. |
+| `nodecode needs Homebrew's openssl@3` or `zstd`, or `nodecode needs Homebrew` | An installer through 0.1.18. Homebrew's installer refuses Intel Macs, so on Intel this could not be met. | Run `curl -fsSL https://nodecode.ai/install.sh \| sh` again. Later builds carry their own OpenSSL 3 and need no Homebrew. |
+| The macOS executable does not answer at all, or `Library not loaded: …/opt/zstd/lib/libzstd.1.dylib` | A build through 0.1.18 on a Mac without Homebrew's `openssl@3` and `zstd`. | Run the installer again for a later build. |
+| `The alien function "ASN1_STRING_data" is undefined` on a Mac | A build through 0.1.12 opened Homebrew's plain `openssl`, which is OpenSSL 4 now, and OpenSSL 4 removed that function. | Run the installer again. Later builds carry their own OpenSSL 3. |
 | `WARNING: not found: libsqlite3.so.0 ...` | A runtime library is missing on Linux. | Install sqlite3 and OpenSSL 3. |
-| `WARNING: no CA bundle found` | No CA certificates. | Linux: install `ca-certificates`. macOS: `brew reinstall ca-certificates`. |
+| `WARNING: no CA bundle found` | No CA certificates. | Install `ca-certificates`. |
 | `WARNING: git is not installed` | git is missing. | Install git. macOS: `xcode-select --install`. |
 | `git is not on PATH` on Windows | Git for Windows is missing. | `winget install --id Git.Git -e --source winget`, then open a new terminal. |
 | `sha256 mismatch` | The download is damaged. | Run the installer again. |
@@ -134,6 +133,8 @@ nodecode gateway                 # state, pid, port, uptime, build
 | --- | --- | --- |
 | `This account has no API credit yet: add some at https://nodecode.ai/account/top-up` | An API sign-in on an account with no balance. | Top up. |
 | `nodecode.ai refused this machine's key (HTTP 401) ... Sign in again with /login or nodecode login.` | The saved account key was revoked or replaced. | `/login` or `nodecode login`. |
+| `sign-in: nodecode.ai not reached (temporary DNS failure); try again.` | This machine could not look up nodecode.ai's address across its sign-in retries: the network is still coming up, or its DNS server timed out. A sign-in already waiting for the browser keeps waiting through such an outage for up to a minute. | Check the network, then sign in again. |
+| `sign-in: nodecode.ai not reached (host not found).` | This machine's DNS does not know nodecode.ai: a captive portal, a filter, or no network. | Open any page in a browser to clear a portal, or check the DNS settings. |
 | A `nodecode` model answers `402` | The account has neither a plan nor a balance to pay from. | [Top up](https://nodecode.ai/account/top-up) the balance. |
 
 {/* source: src/client/client-boot.lisp */}

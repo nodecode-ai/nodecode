@@ -13,17 +13,20 @@
     (loop for (key value) on members by #'cddr do (setf (gethash key object) value))
     object))
 
-(defun setup-fake-organism (&key offer &aux (calls '()) installed secret chosen restarted)
+(defun setup-fake-organism (&key offer vetoed &aux (calls '()) installed secret chosen restarted
+                                                    (enabled (not vetoed)))
   "A control surface for the setup sheet: (values CALL CALLS), CALLS answering every
 call made so far, oldest first, as (METHOD PATH BODY-JSON). OFFER, when
 given, answers a field's choices probe from the field's name, and the owner
-field offers choices too."
+field offers choices too. VETOED, the section says \"enabled\": false until
+that member is written, and the channels list nothing for it meanwhile, as
+the channel kit does."
   (labels ((field (name type &rest more)
              (apply #'setup-fake-object "name" name "type" type "doc" (format nil "~a doc" name) more))
            (section ()
              (setup-fake-object
               "key" "channels.discord" "path" (vector "channels" "discord")
-              "guide" "make an app; copy the token" "check" t
+              "guide" "make an app; copy the token" "check" t "enabled" enabled
               "needs" (if (and secret chosen) "complete" "still needed: bot token, allowed_channels or allowed_users")
               "secret" (setup-fake-object "noun" "bot token" "env" "bot_token_env" "file" "bot_token_file")
               "fields" (vector (field "bot_token_env" "env")
@@ -41,15 +44,19 @@ field offers choices too."
                                                        (setup-fake-object "name" "nodecode-channel-kit" "on" t)
                                                        (setup-fake-object "name" "nodecode-channel-telegram" "on" t))))
                    ((equal path "/api/channels")
-                    (setup-fake-object "channels" (vector (setup-fake-object "id" "telegram" "state" "running" "connected" t)
-                                                          (setup-fake-object "id" "discord" "state" (if restarted "running" "unconfigured")
-                                                                             "connected" restarted "detail" "as nodebot"))))
+                    (setup-fake-object "channels" (concatenate 'vector
+                                                               (vector (setup-fake-object "id" "telegram" "state" "running" "connected" t))
+                                                               (and enabled
+                                                                    (vector (setup-fake-object "id" "discord" "state" (if restarted "running" "unconfigured")
+                                                                                               "connected" restarted "detail" "as nodebot"))))))
                    ((equal path "/api/channels?op=restart") (setf restarted t) (setup-fake-object "channels" #()))
                    ((equal path "/api/gateway/config")
                     (when (eq method :post)
                       (cond ((gethash "secret" body) (setf secret (gethash "secret" body)))
                             ((equal "allowed_channels" (aref (gethash "path" body) 2))
-                             (setf chosen (coerce (gethash "value" body) 'list)))))
+                             (setf chosen (coerce (gethash "value" body) 'list)))
+                            ((equal "enabled" (aref (gethash "path" body) 2))
+                             (setf enabled (gethash "value" body)))))
                     (setup-fake-object "said" (and (eq method :post) "saved it")
                                        "sections" (if installed (vector (section)) #())))
                    ((equal path "/api/gateway/config/probe")
@@ -156,6 +163,37 @@ default; the channels after two asks that say to wait, ASKS counting them."
           (is (wrote "{\"path\":[\"channels\",\"discord\",\"owner\"],\"value\":[\"77\"]}") "the owner's default"))
         (press model :enter)
         (is (null model.dialog) "Enter closes a finished setup")))))
+
+(deftest channel-setup-sheet-switches-a-vetoed-section-on-before-it-starts ()
+  ;; An import lands a bot that was off in its home as "enabled": false, and
+  ;; the restart skips a vetoed section: set up and started as it was, it
+  ;; ended on `discord did not connect: no lane'.
+  (multiple-value-bind (call calls) (setup-fake-organism :vetoed t)
+    (with-frame-model (model 100 35 :session-id "channel-setup-vetoed")
+      (nle::open-channel-setup model "discord" :call call)
+      (nle:update model (nlt:make-paste-msg :text "good-token"))
+      (press model :enter)
+      (press model :enter)
+      (press model #\a)
+      (press model :enter)
+      (is (sheet-row model "✓" "allowed channels: #general"))
+      (press model :enter)
+      (press model :enter)
+      (is (sheet-row model "✓" "channels.discord was off (\"enabled\": false): on now") "the veto named as it is lifted")
+      (is (sheet-row model "✓" "discord is connected: as nodebot") "the complete section starts its channel")
+      (let* ((made (mapcar #'third (funcall calls)))
+             (on (position "{\"path\":[\"channels\",\"discord\",\"enabled\"],\"value\":true}" made :test #'equal))
+             (restart (position "/api/channels?op=restart" (funcall calls) :key #'second :test #'equal)))
+        (is on "enabled written true")
+        (is (and on restart (< on restart)) "before the channels restart"))))
+  (multiple-value-bind (call calls) (setup-fake-organism)
+    (with-frame-model (model 100 35 :session-id "channel-setup-enabled")
+      (nle::open-channel-setup model "discord" :call call)
+      (nle:update model (nlt:make-paste-msg :text "good-token"))
+      (dolist (key (list :enter :enter #\a :enter :enter :enter)) (press model key))
+      (is (sheet-row model "✓" "discord is connected: as nodebot"))
+      (let ((untouched (notany (lambda (made) (search "enabled" (or (third made) ""))) (funcall calls))))
+        (is untouched "a section already on is left as it is")))))
 
 (deftest channel-setup-sheet-keeps-a-field-on-esc-and-closes-anywhere-else ()
   (multiple-value-bind (call calls) (setup-fake-organism)

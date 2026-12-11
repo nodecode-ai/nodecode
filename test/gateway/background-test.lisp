@@ -492,7 +492,7 @@ the unit folder: what another naming of the same home left there."
       (is (says (nlk:gateway-report failed :command "/gateway")
                 "on, but it failed (exit-code) — its log in /gateway says why"))
       (is (says (nlk:gateway-report failed :command "nodecode gateway")
-                "on, but it failed (exit-code) — `nodecode gateway logs' says why")))
+                "on, but it failed (exit-code) — `nodecode gateway logs` says why")))
     (is (reports "restarting after it exited"
                  :installed :ours :enabled t :active "activating" :sub "auto-restart"))
     (is (reports "does not start at login" :installed :ours :enabled nil :active "active"))
@@ -775,6 +775,31 @@ FAKE-LAUNCHD made from OPTIONS."
     (is (nlk:gateway-off-p) "the operator's off is remembered")
     (is (uiop:string-prefix-p "off (you turned it off)" (nlk::gateway-summary state)))))
 
+;; WorkingDirectory= is a systemd unit's, and systemd is Linux's.
+#-win32
+(deftest a-gateway-keeps-its-units-folder-and-never-starts-in-a-home (with-scripted-systemd (fake))
+  ;; A `gateway restart' run from inside one profile's home rewrote six other
+  ;; profiles' units to run there: their lanes' tools then wrote into that
+  ;; home and every checkpoint staged it.
+  (flet ((folder () (ppcre:register-groups-bind (path)
+                            ("(?m)^WorkingDirectory=(.*)$" (uiop:read-file-string (nlk:gateway-unit-path)))
+                          path))
+         (bare (path) (string-right-trim "/" (uiop:native-namestring path))))
+    (with-temp-directory (own "own-folder")
+      (with-temp-directory (other "other-home")
+        (write-temp-file (merge-pathnames "history.db" other))
+        (uiop:with-current-directory (own)
+          (nlk:gateway-on :program +test-binary+))
+        (is (equal (bare own) (folder)) "a new unit runs where it was turned on")
+        (uiop:with-current-directory (other)
+          (nlk:gateway-restart :program "/b/nodecode"))
+        (is (search "/b/nodecode" (uiop:read-file-string (nlk:gateway-unit-path))) "the restart rewrote the unit")
+        (is (equal (bare own) (folder)) "and kept its folder, wherever it was run from")
+        (nlk:gateway-off)
+        (uiop:with-current-directory (other)
+          (nlk:gateway-on :program +test-binary+))
+        (is (equal (bare (or (nlk::account-home) (user-homedir-pathname))) (folder)) "a unit turned on from inside a nodecode home runs in the account's home folder")))))
+
 (deftest launchd-gateway-restart-kickstarts-or-reloads (with-scripted-launchd (fake))
   (nlk:gateway-on :program +test-binary+)
   (setf (fake-launchd-calls fake) '())
@@ -843,3 +868,584 @@ FAKE-LAUNCHD made from OPTIONS."
         (is (null (nlk::systemd-watchdog-window)) "invalid arming is refused"))
       (setf usec "30000000" socket nil)
       (is (null (nlk::systemd-watchdog-window)) "without a socket there is no watchdog to notify"))))
+
+;;; A gateway that holds its store and its port and answers nothing --
+;;; frozen, wedged, stopped -- read `on - serving' (2026-12-02, macOS).
+
+(deftest gateway-report-says-a-silent-gateway-is-not-answering ()
+  (let ((state (nlk::make-gateway-state :unit "nodecode-gateway.service" :supported t
+                                        :installed :ours :enabled t :active "active"
+                                        :sub "running" :main-pid 42 :owner-pid 42
+                                        :owner-port 9100 :linger t)))
+    (is-carrying (text (nlk:gateway-report state :live '(:unanswered 3)
+                                                 :command "nodecode gateway"))
+      "on, not responding: pid 42, port 9100 - run nodecode gateway restart"
+      (:absent "serving") (:absent "not answering") (:absent "holds") (:absent "ends it"))
+    (is-carrying (text (nlk:gateway-report state :live '(:unanswered 3)
+                                                 :command "nodecode -p work gateway"))
+      "on, not responding: pid 42, port 9100 - run nodecode -p work gateway restart")
+    (is-carrying (text (nlk:gateway-report state :live '(:unanswered 3)
+                                                 :command "/gateway"))
+      "on, not responding: pid 42, port 9100 - restart in /gateway"))
+  (is (equal "nodecode gateway" (nlk:gateway-command-name (nlk::default-home))) "default home omits -p")
+  (let ((profile-dir (merge-pathnames "work/" nlk::*profiles-directory*)))
+    (is (equal "nodecode -p work gateway" (nlk:gateway-command-name profile-dir)) "named profile includes -p NAME")))
+
+(deftest gateway-live-facts-of-a-silent-gateway-say-so ()
+  (multiple-value-bind (listener port) (silent-listener)
+    (unwind-protect
+         (let ((started (get-internal-real-time))
+               (facts (nle::gateway-live-facts
+                       (nlk::make-gateway-state :owner-pid 42 :owner-port port))))
+           (is (equal '(:unanswered 3) facts) "a port that takes the connect and answers nothing")
+           (is (< (/ (- (get-internal-real-time) started) internal-time-units-per-second) 8) "in a moment, not half a minute"))
+      (usocket:socket-close listener))))
+
+#-win32
+(deftest launchd-restart-and-off-end-an-organism-that-does-not-stop
+    (with-scripted-launchd (fake))
+  ;; launchd's stop reaches the launcher, which hands it on; an organism that
+  ;; cannot take it outlived the launcher's kill holding the store, and
+  ;; `gateway restart' said the gateway restarted. A sleeping child stands in
+  ;; for it: it ignores nothing, it is simply never told.
+  (flet ((stuck-organism ()
+           (sb-ext:run-program "/bin/sleep" '("600") :wait nil)))
+    (nlk:gateway-on :program +test-binary+)
+    (dolist (stop (list (lambda () (nlk:gateway-restart :program +test-binary+))
+                        (lambda () (nlk:gateway-off))))
+      (let ((organism (stuck-organism))
+            (nlk::*gateway-stop-seconds* 1))
+        (unwind-protect
+             (let ((pid (sb-ext:process-pid organism)))
+               ;; the scripted launcher's child, its organism, is a thousand pids on
+               (loop for agent being the hash-values of (fake-launchd-agents fake)
+                     do (setf (fake-agent-pid agent) (- pid 1000)))
+               (with-stubbed-fdefinition (nlk::store-death-verdict (path)
+                                          (if (sb-ext:process-alive-p organism)
+                                              (values :live pid 9100)
+                                              (values :clean-shutdown nil nil)))
+                 (let ((said (with-output-to-string (*error-output*)
+                               (funcall stop))))
+                   (nlk:wait-until (lambda () (not (sb-ext:process-alive-p organism)))
+                                   (nlk:deadline-after 3) 0.05)
+                   (is (not (sb-ext:process-alive-p organism)) "the organism that held the store past the stop is ended")
+                   (is (search (format nil "pid ~d did not stop after 1s (killed)" pid) said) "and the stop says so"))))
+          (when (sb-ext:process-alive-p organism)
+            (sb-ext:process-kill organism 9))
+          (sb-ext:process-wait organism))))))
+
+(deftest timer-callbacks-reuse-bounded-worker-pool ()
+  (let ((count 0)
+        (lock (bt2:make-lock :name "timer-pool-test"))
+        (seen-threads (make-hash-table :test #'eq)))
+    (unwind-protect
+         (progn
+           (dotimes (i 12)
+             (nlk::thread-timer
+              (lambda ()
+                (bt2:with-lock-held (lock)
+                  (setf (gethash sb-thread:*current-thread* seen-threads) t)
+                  (incf count)))
+              "pool-test" 0.01))
+           (is (nlk:wait-until (lambda () (bt2:with-lock-held (lock) (= count 12))) (nlk:deadline-after 5) 0.01) "all 12 timer callbacks ran")
+           (is (<= (hash-table-count seen-threads) nlk::*timer-worker-count*) "12 callbacks reused bounded timer worker pool"))
+      (nlk::stop-timer-scheduler))))
+
+(deftest timer-worker-pool-grows-past-blocked-callbacks ()
+  (let ((gate-lock (bt2:make-lock :name "timer-starve-gate"))
+        (gate-cv (bt2:make-condition-variable :name "timer-starve-gate"))
+        (release nil)
+        (blocked 0)
+        (urgent-ran nil))
+    (unwind-protect
+         (progn
+           (dotimes (i nlk::*timer-worker-count*)
+             (nlk::thread-timer
+              (lambda ()
+                (bt2:with-lock-held (gate-lock)
+                  (incf blocked)
+                  (loop until release
+                        do (bt2:condition-wait gate-cv gate-lock :timeout 0.05))))
+              "blocking-warmer" 0.001))
+           (is (nlk:wait-until (lambda () (bt2:with-lock-held (gate-lock) (= blocked nlk::*timer-worker-count*)))
+                               (nlk:deadline-after 5) 0.01) "all base workers entered the blocked callbacks")
+           (nlk::thread-timer
+            (lambda ()
+              (bt2:with-lock-held (gate-lock) (setf urgent-ran t)))
+            "urgent-timeout" 0.001)
+           (is (nlk:wait-until (lambda () (bt2:with-lock-held (gate-lock) urgent-ran))
+                               (nlk:deadline-after 2) 0.01) "overflow worker runs urgent timer while all base workers are blocked"))
+      (bt2:with-lock-held (gate-lock)
+        (setf release t)
+        (bt2:condition-broadcast gate-cv))
+      (nlk::stop-timer-scheduler 5))))
+
+(deftest stop-timer-scheduler-wakes-idle-workers-and-clears-queue ()
+  (let ((done nil))
+    (unwind-protect
+         (progn
+           (nlk::thread-timer (lambda () (setf done t)) "warm-worker" 0.001)
+           (is (nlk:wait-until (lambda () done) (nlk:deadline-after 5) 0.01) "callback warmed the pool")
+           (let ((t0 (get-internal-real-time)))
+             (nlk::stop-timer-scheduler 5)
+             (let ((elapsed (/ (- (get-internal-real-time) t0)
+                               (float internal-time-units-per-second 1d0))))
+               (is (< elapsed 1.5d0) "stop-timer-scheduler wakes idle workers promptly without waiting out join timeout")
+               (is (null nlk::*timer-due-queue*) "pending timer queue is cleared on stop")
+               (is (null (remove-if-not (lambda (th)
+                                          (uiop:string-prefix-p "Timer " (or (sb-thread:thread-name th) "")))
+                                        (sb-thread:list-all-threads))) "no idle Timer worker threads remain after stop"))))
+      (nlk::stop-timer-scheduler 5))))
+
+;;; --- lazy-grow gateway-only pooled taskmaster (PR #652) ----------------------
+
+(deftest gateway-pooled-taskmaster-grows-on-demand-and-reuses-workers ()
+  ;; Given a standalone acceptor using gateway-pooled-taskmaster (max-thread=4, max-accept=8)
+  ;; When 5 sequential non-keep-alive HTTP requests arrive
+  ;; Then at most 1-2 worker threads are created and reused across the 5 requests
+  (let* ((port (nle::local-port 0))
+         (taskmaster (make-instance 'nle::gateway-pooled-taskmaster
+                                    :max-thread-count 4
+                                    :max-accept-count 8
+                                    :idle-timeout 5))
+         (seen-threads (make-hash-table :test #'eq))
+         (seen-lock (bt2:make-lock :name "seen-threads"))
+         (app (lambda (env)
+                (declare (ignore env))
+                (bt2:with-lock-held (seen-lock)
+                  (setf (gethash (bt2:current-thread) seen-threads) t))
+                '(200 (:content-type "text/plain") ("ok"))))
+         (acceptor (make-instance 'clack.handler.hunchentoot::clack-acceptor
+                                  :app app :address "127.0.0.1" :port port
+                                  :access-log-destination nil
+                                  :error-template-directory nil
+                                  :persistent-connections-p nil
+                                  :taskmaster taskmaster)))
+    (unwind-protect
+         (progn
+           (hunchentoot:start acceptor)
+           (is (= 0 (nle::gateway-pooled-taskmaster-worker-count taskmaster)) "zero worker threads exist before the first connection")
+           (dotimes (i 5)
+             (multiple-value-bind (body status)
+                 (dex:get (format nil "http://127.0.0.1:~d/" port) :keep-alive nil)
+               (is (and (= 200 status) (string= "ok" body)) "sequential request succeeds through pooled taskmaster")))
+           (is (<= (hash-table-count seen-threads) 2) "5 sequential connections reused existing pool workers instead of spawning 5 threads")
+           (is (>= (nle::gateway-pooled-taskmaster-dispatched taskmaster) 5) "taskmaster recorded all 5 dispatched connections"))
+      (ignore-errors (hunchentoot:stop acceptor :soft t)))))
+
+(deftest gateway-pooled-taskmaster-scales-down-idle-workers ()
+  ;; Given a gateway-pooled-taskmaster with a short 0.15s idle-timeout
+  ;; When a request spawns a worker and the pool then sits idle
+  ;; Then the idle worker exits cleanly and worker-count returns to 0
+  (let* ((port (nle::local-port 0))
+         (taskmaster (make-instance 'nle::gateway-pooled-taskmaster
+                                    :max-thread-count 4
+                                    :max-accept-count 8
+                                    :idle-timeout 0.15))
+         (app (lambda (env)
+                (declare (ignore env))
+                '(200 (:content-type "text/plain") ("ok"))))
+         (acceptor (make-instance 'clack.handler.hunchentoot::clack-acceptor
+                                  :app app :address "127.0.0.1" :port port
+                                  :access-log-destination nil
+                                  :error-template-directory nil
+                                  :persistent-connections-p nil
+                                  :taskmaster taskmaster)))
+    (unwind-protect
+         (progn
+           (hunchentoot:start acceptor)
+           (dex:get (format nil "http://127.0.0.1:~d/" port) :keep-alive nil)
+           (is (>= (nle::gateway-pooled-taskmaster-worker-count taskmaster) 1) "request grew the pool to at least one worker")
+           (is (nlk:wait-until
+                (lambda () (= 0 (nle::gateway-pooled-taskmaster-worker-count taskmaster)))
+                (nlk:deadline-after 3) 0.02) "idle worker scaled back down to zero after idle-timeout"))
+      (ignore-errors (hunchentoot:stop acceptor :soft t)))))
+
+(deftest gateway-pooled-taskmaster-returns-503-on-overflow ()
+  ;; Given a gateway-pooled-taskmaster with max-thread-count=1, max-accept-count=2
+  ;; When 1 request holds the sole worker and 1 fills the queue
+  ;; Then a 3rd concurrent request receives HTTP 503 Service Unavailable (not a silent close)
+  (let* ((port (nle::local-port 0))
+         (taskmaster (make-instance 'nle::gateway-pooled-taskmaster
+                                    :max-thread-count 1
+                                    :max-accept-count 2
+                                    :idle-timeout 5))
+         (entered (sb-thread:make-semaphore))
+         (release (sb-thread:make-semaphore))
+         (app (lambda (env)
+                (let ((path (getf env :path-info)))
+                  (when (string= path "/hold")
+                    (sb-thread:signal-semaphore entered)
+                    (sb-thread:wait-on-semaphore release :timeout 5))
+                  '(200 (:content-type "text/plain") ("ok")))))
+         (acceptor (make-instance 'clack.handler.hunchentoot::clack-acceptor
+                                  :app app :address "127.0.0.1" :port port
+                                  :access-log-destination nil
+                                  :error-template-directory nil
+                                  :persistent-connections-p nil
+                                  :taskmaster taskmaster))
+         (t1 nil)
+         (t2 nil)
+         (t3-status nil))
+    (unwind-protect
+         (progn
+           (hunchentoot:start acceptor)
+           (setf t1 (nlk:spawn "pool-hold-1"
+                      (ignore-errors
+                       (dex:get (format nil "http://127.0.0.1:~d/hold" port) :keep-alive nil))))
+           (is (sb-thread:wait-on-semaphore entered :timeout 5) "first request holds the single worker")
+           (setf t2 (nlk:spawn "pool-queue-2"
+                      (ignore-errors
+                       (dex:get (format nil "http://127.0.0.1:~d/q" port) :keep-alive nil))))
+           (is (nlk:wait-until
+                (lambda () (= 1 (nle::gateway-pooled-taskmaster-queued taskmaster)))
+                (nlk:deadline-after 5) 0.01) "second request occupies the single queue slot")
+           (handler-case
+               (multiple-value-bind (body status)
+                   (dex:get (format nil "http://127.0.0.1:~d/overflow" port) :keep-alive nil)
+                 (declare (ignore body))
+                 (setf t3-status status))
+             (dex:http-request-failed (e)
+               (setf t3-status (dex:response-status e))))
+           (is (= 503 t3-status) "overflow connection receives HTTP 503 instead of silent close")
+           (is (>= (nle::gateway-pooled-taskmaster-rejected taskmaster) 1) "taskmaster increments rejected counter on overflow"))
+      (sb-thread:signal-semaphore release)
+      (when t1 (ignore-errors (bt2:join-thread t1)))
+      (when t2 (ignore-errors (bt2:join-thread t2)))
+      (ignore-errors (hunchentoot:stop acceptor :soft t)))))
+
+(deftest gateway-pooled-taskmaster-leaves-other-acceptors-untouched ()
+  ;; Given a plain hunchentoot:acceptor started outside start-gateway (like a cell)
+  ;; When it starts and stops
+  ;; Then its taskmaster is stock Hunchentoot, not gateway-pooled-taskmaster
+  (let* ((port (nle::local-port 0))
+         (acceptor (make-instance 'hunchentoot:acceptor :address "127.0.0.1" :port port)))
+    (unwind-protect
+         (progn
+           (hunchentoot:start acceptor)
+           (is (not (typep (hunchentoot::acceptor-taskmaster acceptor)
+                           'nle::gateway-pooled-taskmaster)) "non-gateway acceptors keep stock Hunchentoot taskmasters"))
+      (ignore-errors (hunchentoot:stop acceptor :soft t)))))
+
+(deftest gateway-pooled-taskmaster-joins-workers-and-drains-on-shutdown ()
+  ;; Given a gateway-pooled-taskmaster with a live idle worker thread
+  ;; When hunchentoot:stop completes
+  ;; Then every worker thread created by the pool has exited and been joined
+  (let* ((port (nle::local-port 0))
+         (taskmaster (make-instance 'nle::gateway-pooled-taskmaster
+                                    :max-thread-count 4
+                                    :max-accept-count 8
+                                    :idle-timeout 30))
+         (app (lambda (env)
+                (declare (ignore env))
+                '(200 (:content-type "text/plain") ("ok"))))
+         (acceptor (make-instance 'clack.handler.hunchentoot::clack-acceptor
+                                  :app app :address "127.0.0.1" :port port
+                                  :access-log-destination nil
+                                  :error-template-directory nil
+                                  :persistent-connections-p nil
+                                  :taskmaster taskmaster))
+         (workers nil)
+         (stopped nil))
+    (unwind-protect
+         (progn
+           (hunchentoot:start acceptor)
+           (dex:get (format nil "http://127.0.0.1:~d/" port) :keep-alive nil)
+           (setf workers (copy-list (nle::gateway-pooled-taskmaster-workers taskmaster)))
+           (is (plusp (length workers)) "at least one pool worker was created")
+           (hunchentoot:stop acceptor :soft t)
+           (setf stopped t)
+           (is (every (lambda (th) (not (sb-thread:thread-alive-p th))) workers) "shutdown joined every pool worker thread before returning")
+           (is (= 0 (nle::gateway-pooled-taskmaster-worker-count taskmaster)) "worker-count is zero after shutdown"))
+      (unless stopped (ignore-errors (hunchentoot:stop acceptor :soft t))))))
+(deftest gateway-report-names-an-orphaned-gateway ()
+  (let ((silent-orphan (nlk::make-gateway-state :unit "nodecode-gateway" :supported t
+                                                :installed :ours :enabled t :active "active"
+                                                :sub "running" :main-pid 99 :owner-pid 42
+                                                :owner-port 9100 :owner-gateway t))
+        (stopped-orphan (nlk::make-gateway-state :unit "nodecode-gateway" :supported t
+                                                 :installed :ours :enabled t :active "inactive"
+                                                 :sub "dead" :main-pid nil :owner-pid 42
+                                                 :owner-port 9100 :owner-gateway t))
+        (shell-owner (nlk::make-gateway-state :unit "nodecode-gateway" :supported t
+                                              :installed :ours :enabled t :active "active"
+                                              :sub "running" :main-pid 99 :owner-pid 42
+                                              :owner-port 9100 :owner-gateway nil)))
+    (is-carrying (text (nlk:gateway-report silent-orphan :live '(:unanswered 3)
+                                                         :command "nodecode gateway"))
+      "on, not responding: orphaned gateway (pid 42, port 9100) - run nodecode gateway restart"
+      (:absent "waiting:")
+      (:absent "runs the organism now"))
+    (is-carrying (text (nlk:gateway-report stopped-orphan :live '(:unanswered 3)
+                                                          :command "nodecode gateway"))
+      "on, not responding: orphaned gateway (pid 42, port 9100) - run nodecode gateway restart"
+      (:absent "on, but stopped"))
+    (is-carrying (text (nlk:gateway-report silent-orphan :live '(:version "0.1.20")
+                                                         :command "nodecode gateway"))
+      "on, waiting on an older gateway (pid 42, port 9100) - run nodecode gateway restart"
+      (:absent "when that closes"))
+    (is-carrying (text (nlk:gateway-report shell-owner :command "nodecode gateway"))
+      "waiting: pid 42 runs the organism now"
+      (:absent "older gateway"))))
+
+#-win32
+(deftest inside-gateway-p-recognizes-an-orphaned-gateway ()
+  (let ((ppid (sb-posix:getppid)))
+    (is (nlk::inside-gateway-p (nlk::make-gateway-state :main-pid 999999 :owner-pid ppid :owner-gateway t)) "an orphaned gateway ancestor is inside")
+    (is (not (nlk::inside-gateway-p (nlk::make-gateway-state :main-pid 999999 :owner-pid ppid :owner-gateway nil))) "a foreground shell ancestor is not")))
+
+#-win32
+(deftest launchd-unit-rewrite-waits-past-the-kill-watch-before-bootstrapping
+    (with-scripted-launchd (fake))
+  ;; When a release upgrade rewrites the plist on a frozen gateway, launchd
+  ;; keeps the agent loaded until the launcher's child dies. boot-out-agent
+  ;; must wait past *gateway-stop-seconds* so the kill watch ends the frozen
+  ;; child before bootstrap runs (otherwise bootout times out at 10 s,
+  ;; bootstrap fails against the still-loaded agent, and the 15 s kill watch is
+  ;; abandoned before firing).
+  (let ((seen-seconds nil))
+    (nlk:gateway-on :program +test-binary+)
+    (let ((organism (sb-ext:run-program "/bin/sleep" '("600") :wait nil))
+          (nlk::*gateway-stop-seconds* 1)
+          (base-runner nlk:*unit-runner*)
+          (real-bootout (symbol-function 'nlk::boot-out-agent)))
+      (unwind-protect
+           (let ((pid (sb-ext:process-pid organism)))
+             (loop for agent being the hash-values of (fake-launchd-agents fake)
+                   do (setf (fake-agent-pid agent) (- pid 1000)))
+             ;; Keep agent.loaded true until organism actually exits, as launchd does.
+             (setf nlk:*unit-runner*
+                   (lambda (argv)
+                     (if (and (equal (first argv) "launchctl")
+                              (equal (second argv) "bootout"))
+                         (values "" "" 0)
+                         (progn
+                           (unless (sb-ext:process-alive-p organism)
+                             (loop for agent being the hash-values of (fake-launchd-agents fake)
+                                   do (setf (fake-agent-loaded agent) nil
+                                            (fake-agent-running agent) nil
+                                            (fake-agent-pid agent) nil)))
+                           (funcall base-runner argv)))))
+             (with-stubbed-fdefinition (nlk::store-death-verdict (path)
+                                        (if (sb-ext:process-alive-p organism)
+                                            (values :live pid 9100)
+                                            (values :clean-shutdown nil nil)))
+               (with-stubbed-fdefinition (nlk::boot-out-agent (label &key (seconds 10))
+                                          (setf seen-seconds seconds)
+                                          (funcall real-bootout label :seconds seconds))
+                 (let ((said (with-output-to-string (*error-output*)
+                               (nlk:gateway-restart :program "/opt/nodecode/v2/nodecode"))))
+                   (is (not (sb-ext:process-alive-p organism)) "frozen organism killed before bootstrap")
+                   (is (>= seen-seconds (+ nlk::*gateway-stop-seconds* 5)) "boot-out-agent waited past the kill watch")
+                   (is (search (format nil "pid ~d did not stop after 1s (killed)" pid) said) "kill reported")
+                   (is (search "/opt/nodecode/v2/nodecode" (uiop:read-file-string (nlk:gateway-unit-path))) "new plist bootstrapped")))))
+        (when (sb-ext:process-alive-p organism)
+          (sb-ext:process-kill organism 9))
+        (sb-ext:process-wait organism)))
+    ;; Verify the default 15s stop watch also gives boot-out-agent > 15s.
+    (let ((seen-default nil))
+      (with-stubbed-fdefinition (nlk::boot-out-agent (label &key (seconds 10))
+                                 (setf seen-default seconds)
+                                 (loop for agent being the hash-values of (fake-launchd-agents fake)
+                                       do (setf (fake-agent-loaded agent) nil))
+                                 t)
+        (nlk:gateway-restart :program "/opt/nodecode/v3/nodecode")
+        (is (> seen-default nlk::*gateway-stop-seconds*) "default 15s stop watch gives boot-out-agent headroom past 15s")))))
+
+#+(or linux darwin)
+(deftest launchd-status-restart-and-off-handle-an-orphaned-frozen-gateway
+    (with-scripted-launchd (fake))
+  ;; An earlier launchd stop left a frozen `nodecode gateway run' orphaned
+  ;; holding the store while launchd spawned a replacement launcher/child
+  ;; (owner-pid != main-pid). Status must name it as an unanswered orphaned
+  ;; gateway, and restart/off must kill it instead of leaving it behind.
+  (let ((counter 0))
+    (flet ((term-ignoring-orphan ()
+             (let* ((ready (nlk:home (format nil "orphan-ready-~d" (incf counter))))
+                    (path (uiop:native-namestring ready))
+                    (proc (sb-ext:run-program
+                           "/bin/sh"
+                           (list "-c" "trap '' TERM; : > \"$2\"; while :; do sleep 1; done" "gateway" "run" path)
+                           :wait nil)))
+               (nlk:wait-until (lambda () (and (probe-file ready)
+                                               (nlk:gateway-process-p (sb-ext:process-pid proc))))
+                               (nlk:deadline-after 5) 0.05)
+               proc)))
+      (nlk:gateway-on :program +test-binary+)
+      (multiple-value-bind (listener port) (silent-listener)
+        (unwind-protect
+             (dolist (stop (list (lambda () (nlk:gateway-restart :program +test-binary+))
+                                 (lambda () (nlk:gateway-off))))
+               (let ((orphan (term-ignoring-orphan))
+                     (nlk::*gateway-stop-seconds* 1))
+                 (unwind-protect
+                      (let ((pid (sb-ext:process-pid orphan)))
+                        (with-stubbed-fdefinition (nlk::store-death-verdict (path)
+                                                   (if (sb-ext:process-alive-p orphan)
+                                                       (values :live pid port)
+                                                       (values :clean-shutdown nil nil)))
+                          (let ((status (nlk:gateway-text '("status")
+                                                          :command "nodecode gateway"
+                                                          :live #'nle::gateway-live-facts)))
+                            (is (search (format nil "on, not responding: orphaned gateway (pid ~d, port ~d)" pid port) status) "status names the silent orphaned gateway")
+                            (is (not (search "runs the organism now" status)) "never calls an orphaned gateway a foreground shell"))
+                          (let ((said (with-output-to-string (*error-output*)
+                                        (funcall stop))))
+                            (nlk:wait-until (lambda () (not (sb-ext:process-alive-p orphan)))
+                                            (nlk:deadline-after 3) 0.05)
+                            (is (not (sb-ext:process-alive-p orphan)) "the orphaned frozen gateway was ended")
+                            (is (search (format nil "pid ~d did not stop after 1s (killed)" pid) said) "and the stop said so"))))
+                   (when (sb-ext:process-alive-p orphan)
+                     (sb-ext:process-kill orphan 9))
+                   (sb-ext:process-wait orphan))))
+          (ignore-errors (usocket:socket-close listener)))))))
+
+#+linux
+(deftest systemd-restart-and-off-end-an-orphaned-gateway-and-spare-a-shell
+    (with-scripted-systemd (fake))
+  (nlk:gateway-on :program +test-binary+)
+  ;; 1. A responsive orphaned gateway outside the unit exits cleanly on SIGTERM.
+  (let ((orphan (sb-ext:run-program "/bin/sh" '("-c" "trap 'kill $! 2>/dev/null; exit 0' TERM; sleep 30 & wait" "gateway" "run") :wait nil))
+        (nlk::*gateway-stop-seconds* 2))
+    (unwind-protect
+         (let ((pid (sb-ext:process-pid orphan)))
+           (nlk:wait-until (lambda () (nlk:gateway-process-p pid)) (nlk:deadline-after 5) 0.05)
+           (with-stubbed-fdefinition (nlk::store-death-verdict (path)
+                                      (if (sb-ext:process-alive-p orphan)
+                                          (values :live pid 9100)
+                                          (values :clean-shutdown nil nil)))
+             (let ((said (with-output-to-string (*error-output*)
+                           (nlk:gateway-restart :program +test-binary+))))
+               (nlk:wait-until (lambda () (not (sb-ext:process-alive-p orphan)))
+                               (nlk:deadline-after 3) 0.05)
+               (is (not (sb-ext:process-alive-p orphan)) "responsive orphan stopped on SIGTERM")
+               (is (not (search "so it was killed" said)) "no SIGKILL needed when SIGTERM stops it"))))
+      (when (sb-ext:process-alive-p orphan)
+        (sb-ext:process-kill orphan 9))
+      (sb-ext:process-wait orphan)))
+  ;; 2. A foreground shell holding the store is never signaled by gateway restart.
+  (let ((shell (sb-ext:run-program "/bin/sleep" '("600") :wait nil))
+        (nlk::*gateway-stop-seconds* 1))
+    (unwind-protect
+         (let ((pid (sb-ext:process-pid shell)))
+           (with-stubbed-fdefinition (nlk::store-death-verdict (path)
+                                      (if (sb-ext:process-alive-p shell)
+                                          (values :live pid 9100)
+                                          (values :clean-shutdown nil nil)))
+             (nlk:gateway-restart :program +test-binary+)
+             (is (sb-ext:process-alive-p shell) "a non-gateway shell holding the store is left alone")))
+      (when (sb-ext:process-alive-p shell)
+        (sb-ext:process-kill shell 9))
+      (sb-ext:process-wait shell)))
+  ;; 3. A SIGTERM-ignoring orphaned gateway is SIGKILLed on gateway off.
+  (let* ((ready (nlk:home "systemd-orphan-ready"))
+         (path (uiop:native-namestring ready))
+         (stuck (sb-ext:run-program
+                 "/bin/sh"
+                 (list "-c" "trap '' TERM; : > \"$2\"; while :; do sleep 1; done" "gateway" "run" path)
+                 :wait nil))
+         (nlk::*gateway-stop-seconds* 1))
+    (unwind-protect
+         (let ((pid (sb-ext:process-pid stuck)))
+           (nlk:wait-until (lambda () (and (probe-file ready) (nlk:gateway-process-p pid)))
+                           (nlk:deadline-after 5) 0.05)
+           (with-stubbed-fdefinition (nlk::store-death-verdict (path)
+                                      (if (sb-ext:process-alive-p stuck)
+                                          (values :live pid 9100)
+                                          (values :clean-shutdown nil nil)))
+             (let ((said (with-output-to-string (*error-output*)
+                           (nlk:gateway-off))))
+               (nlk:wait-until (lambda () (not (sb-ext:process-alive-p stuck)))
+                               (nlk:deadline-after 3) 0.05)
+               (is (not (sb-ext:process-alive-p stuck)) "stuck orphan killed on systemd gateway off")
+               (is (search (format nil "pid ~d did not stop after 1s (killed)" pid) said) "kill reported"))))
+      (when (sb-ext:process-alive-p stuck)
+        (sb-ext:process-kill stuck 9))
+      (sb-ext:process-wait stuck))))
+
+(deftest gateway-pooled-taskmaster-shuts-down-promptly-with-open-keep-alive ()
+  ;; Given a gateway-pooled-taskmaster holding an idle HTTP/1.1 keep-alive connection
+  ;; When hunchentoot:stop runs
+  ;; Then shutdown unblocks the keep-alive reader promptly instead of stalling for the join timeout
+  (let* ((port (nle::local-port 0))
+         (taskmaster (make-instance 'nle::gateway-pooled-taskmaster
+                                    :max-thread-count 4
+                                    :max-accept-count 8
+                                    :idle-timeout 30))
+         (app (lambda (env)
+                (declare (ignore env))
+                '(200 (:content-type "text/plain" :content-length 2) ("ok"))))
+         (acceptor (make-instance 'clack.handler.hunchentoot::clack-acceptor
+                                  :app app :address "127.0.0.1" :port port
+                                  :access-log-destination nil
+                                  :error-template-directory nil
+                                  :persistent-connections-p t
+                                  :taskmaster taskmaster))
+         (sock nil)
+         (stopped nil))
+    (unwind-protect
+         (progn
+           (hunchentoot:start acceptor)
+           (setf sock (usocket:socket-connect "127.0.0.1" port :element-type '(unsigned-byte 8)))
+           (let ((st (usocket:socket-stream sock)))
+             (write-sequence
+              (sb-ext:string-to-octets
+               (format nil "GET / HTTP/1.1~C~CHost: 127.0.0.1~C~CConnection: keep-alive~C~C~C~C"
+                       #\Return #\Newline #\Return #\Newline #\Return #\Newline #\Return #\Newline))
+              st)
+             (finish-output st)
+             (read-byte st)
+             (sleep 0.05))
+           (let ((t0 (get-internal-real-time)))
+             (hunchentoot:stop acceptor :soft nil)
+             (setf stopped t)
+             (let ((elapsed (/ (- (get-internal-real-time) t0)
+                               (float internal-time-units-per-second 1d0))))
+               (is (< elapsed 2.0d0) "keep-alive worker unwound promptly on shutdown")
+               (is (= 0 (nle::gateway-pooled-taskmaster-worker-count taskmaster)) "zero workers remain after keep-alive shutdown"))))
+      (when sock (ignore-errors (usocket:socket-close sock)))
+      (unless stopped (ignore-errors (hunchentoot:stop acceptor :soft nil))))))
+
+(deftest gateway-pooled-taskmaster-spawns-past-idle-worker-under-burst ()
+  ;; Given one idle warmed worker and a concurrent burst of two connections where the first blocks
+  ;; When both arrive together
+  ;; Then the taskmaster spawns a second worker immediately instead of starving the second connection
+  (let* ((port (nle::local-port 0))
+         (taskmaster (make-instance 'nle::gateway-pooled-taskmaster
+                                    :max-thread-count 4
+                                    :max-accept-count 8
+                                    :idle-timeout 30))
+         (hold-in (sb-thread:make-semaphore))
+         (hold-out (sb-thread:make-semaphore))
+         (app (lambda (env)
+                (when (string= (getf env :path-info) "/hold")
+                  (sb-thread:signal-semaphore hold-in)
+                  (sb-thread:wait-on-semaphore hold-out :timeout 5))
+                '(200 (:content-type "text/plain") ("ok"))))
+         (acceptor (make-instance 'clack.handler.hunchentoot::clack-acceptor
+                                  :app app :address "127.0.0.1" :port port
+                                  :access-log-destination nil
+                                  :error-template-directory nil
+                                  :persistent-connections-p nil
+                                  :taskmaster taskmaster))
+         (t1 nil))
+    (unwind-protect
+         (progn
+           (hunchentoot:start acceptor)
+           (dex:get (format nil "http://127.0.0.1:~d/warm" port) :keep-alive nil)
+           (is (nlk:wait-until
+                (lambda () (= 1 (nle::gateway-pooled-taskmaster-idle taskmaster)))
+                (nlk:deadline-after 2) 0.01) "one warmed worker is idle")
+           (setf t1 (nlk:spawn "pool-burst-hold"
+                      (ignore-errors
+                       (dex:get (format nil "http://127.0.0.1:~d/hold" port) :keep-alive nil))))
+           (is (sb-thread:wait-on-semaphore hold-in :timeout 3) "first request occupied the warmed worker")
+           (let ((t0 (get-internal-real-time)))
+             (multiple-value-bind (body status)
+                 (dex:get (format nil "http://127.0.0.1:~d/fast" port) :keep-alive nil)
+               (is (and (= 200 status) (string= "ok" body)) "second request completed while first held a worker")
+               (is (< (/ (- (get-internal-real-time) t0)
+                         (float internal-time-units-per-second 1d0)) 2.0d0) "second request did not wait for the held worker"))))
+      (sb-thread:signal-semaphore hold-out)
+      (when t1 (ignore-errors (bt2:join-thread t1)))
+      (ignore-errors (hunchentoot:stop acceptor :soft t)))))

@@ -14,10 +14,10 @@ trap 'rm -rf "$root"' EXIT INT TERM
 fake_bin="$root/bin"
 mkdir -p "$fake_bin"
 
-# The three arms the publisher packs: `just tarball' on this host, `just
-# macos' on the Mac it reaches over ssh, `just windows' in the sandbox. Each
-# writes the archive and sidecar its own arm produces, named for the label the
-# publisher pinned.
+# The four arms the publisher packs: `just tarball' on this host, `just
+# macos' on the Apple Silicon Mac and `just macos-intel' on the Intel Mac it
+# reaches over ssh, `just windows' in the sandbox. Each writes the archive and
+# sidecar its own arm produces, named for the label the publisher pinned.
 cat > "$fake_bin/just" <<'EOF'
 #!/bin/sh
 set -eu
@@ -34,6 +34,9 @@ case "$recipe" in
   macos)
     [ -z "${PUBLISH_TEST_MACOS_FAIL:-}" ] || { echo 'just: the Mac does not answer ssh' >&2; exit 1; }
     name="nodecode-${label}-arm64-darwin"; suffix=tar.gz ;;
+  macos-intel)
+    [ -z "${PUBLISH_TEST_MACOS_INTEL_FAIL:-}" ] || { echo 'just: the Intel Mac does not answer ssh' >&2; exit 1; }
+    name="nodecode-${label}-x86_64-darwin"; suffix=tar.gz ;;
   *) echo "just: no such arm: $*" >&2; exit 1 ;;
 esac
 printf 'hermetic %s release\n' "$recipe" > "$out/$name.$suffix"
@@ -106,6 +109,9 @@ cat > "$fake_bin/ssh" <<'EOF'
 set -eu
 for last; do :; done
 case "$last" in
+  *"restart web"*|*"docker compose"*)
+    printf '%s\n' "ssh: publish.sh must not restart the web container: $last" >&2
+    exit 1 ;;
   "cd 'dl' && for n in"*)
     if [ -n "${PUBLISH_TEST_HOST:-}" ]; then cd "$PUBLISH_TEST_HOST" && exec sh -c "$last"; fi ;;
 esac
@@ -123,15 +129,44 @@ output=''
 headers=''
 url=''
 follow=''
+method='GET'
+checksum=''
+hdr_file=''
+data_file=''
+urlencode=''
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -o) output="$2"; shift 2 ;;
     -D) headers="$2"; shift 2 ;;
+    -X) method="$2"; shift 2 ;;
+    -H)
+      case "$2" in
+        @*) hdr_file="${2#@}" ;;
+        Checksum:*) checksum="${2#Checksum: }" ;;
+      esac
+      shift 2 ;;
+    --data-binary) data_file="${2#@}"; shift 2 ;;
+    --data-urlencode) urlencode="$2"; shift 2 ;;
     -L) follow=1; shift ;;
     -*) shift ;;
     *) url="$1"; shift ;;
   esac
 done
+if [ "$method" = PUT ]; then
+  [ -n "$hdr_file" ] && grep -q '^AccessKey: ' "$hdr_file"
+  [ -n "$checksum" ] && [ -f "$data_file" ]
+  if [ -n "${PUBLISH_TEST_BUNNY_PUT:-}" ]; then
+    printf '%s %s\n' "$url" "$checksum" >> "$PUBLISH_TEST_BUNNY_PUT"
+  fi
+  exit 0
+fi
+if [ "$method" = POST ]; then
+  [ -n "$hdr_file" ] && grep -q '^AccessKey: ' "$hdr_file"
+  if [ -n "${PUBLISH_TEST_BUNNY_PURGE:-}" ]; then
+    printf '%s %s\n' "$url" "$urlencode" >> "$PUBLISH_TEST_BUNNY_PURGE"
+  fi
+  exit 0
+fi
 [ -n "$output" ]
 case "$url" in
   */install.sh*)
@@ -271,9 +306,9 @@ fail() {
   exit 1
 }
 
-# --- one publish, both platforms, one label ----------------------------------
+# --- one publish, every platform, one label ----------------------------------
 publish dist full || { cat "$root/full-errors" >&2; fail 'the publish failed'; }
-for platform in x86_64-linux arm64-darwin x86_64-windows; do
+for platform in x86_64-linux arm64-darwin x86_64-darwin x86_64-windows; do
   grep -q "$platform local sha256" "$root/full-output" || fail "no local proof for $platform"
   grep -q "nodecode-latest999-$platform\..* edge sha256" "$root/full-output" || fail "no edge proof for $platform"
   grep -q "stable-$platform points at latest999" "$root/full-output" \
@@ -290,8 +325,11 @@ grep -q 'nodecode-latest999-x86_64-windows.tar.zst edge sha256' "$root/full-outp
 # and nothing says it was skipped.
 grep -qx 'nodecode-latest999-arm64-darwin.tar.gz' "$root/full-scp" || fail 'the Mac tarball was never shipped'
 grep -qx 'nodecode-latest999-arm64-darwin.tar.gz.sha256' "$root/full-scp" || fail 'the Mac sidecar was never shipped'
+# So does the Intel Mac's, under its own name.
+grep -qx 'nodecode-latest999-x86_64-darwin.tar.gz' "$root/full-scp" || fail 'the Intel Mac tarball was never shipped'
+grep -qx 'nodecode-latest999-x86_64-darwin.tar.gz.sha256' "$root/full-scp" || fail 'the Intel Mac sidecar was never shipped'
 if grep -q SKIP_MACOS "$root/full-errors"; then
-  fail 'a full publish says it skipped the Mac'
+  fail 'a full publish says it skipped a Mac'
 fi
 # No CI: no runner branch is pushed, and gh only ever touched the releases page.
 # The one push is the installers' mirror, to the branch the site builds its
@@ -328,12 +366,12 @@ printf '%s\n' 'publish-test: one label on every platform, pointers last, 502 ret
 
 # The release is a version on GitHub's releases page: the asd's base, tagged at
 # the commit, made after every pointer and installer is proved, with the notes
-# since the release before and all eight archives and sidecars.
+# since the release before and all ten archives and sidecars.
 grep -q 'latest999 is nodecode 9.9.9, tagged v9.9.9' "$root/full-output" || fail 'the publish did not name its version'
 grep -q '^release create v9.9.9 -R test/nodecode --target latest999 --title nodecode 9.9.9 ' "$root/full-gh" \
   || fail "no release v9.9.9 at the commit: $(tr '\n' ' ' < "$root/full-gh")"
-[ "$(cat "$root/gh-state/assets")" = 8 ] || fail "the release carries $(cat "$root/gh-state/assets") assets, not 8"
-grep -q 'v9.9.9 is on the releases page with 8 assets' "$root/full-output" || fail 'the release page was not read back'
+[ "$(cat "$root/gh-state/assets")" = 10 ] || fail "the release carries $(cat "$root/gh-state/assets") assets, not 10"
+grep -q 'v9.9.9 is on the releases page with 10 assets' "$root/full-output" || fail 'the release page was not read back'
 ! grep -vE '^(api|release) ' "$root/full-gh" > /dev/null || fail "gh was asked for more than the releases page: $(tr '\n' ' ' < "$root/full-gh")"
 last_pointer_said="$(grep -n 'install.ps1 is live at' "$root/full-output" | cut -d: -f1)"
 release_said="$(grep -n 'is on the releases page' "$root/full-output" | cut -d: -f1)"
@@ -413,26 +451,99 @@ grep -q 'NODECODE_PUBLISH_SKIP_MACOS=1 publishes without it' "$root/macfail-erro
 printf '%s\n' 'publish-test: a macOS arm that fails ships no archive and moves no pointer'
 
 # --- leaving the Mac out is said ---------------------------------------------
-# NODECODE_PUBLISH_SKIP_MACOS is the one way to publish without the Mac: the
-# publish says so, packs no Mac arm, and ships no darwin archive or pointer.
+# NODECODE_PUBLISH_SKIP_MACOS is the one way to publish without the Apple
+# Silicon Mac: the publish says so, packs no Apple Silicon arm, and ships no
+# arm64-darwin archive or pointer. The Intel Mac is a machine of its own and
+# ships as ever.
 NODECODE_PUBLISH_SKIP_MACOS=1 PUBLISH_TEST_MACOS_FAIL=1 publish fresh-skip skip \
   || { cat "$root/skip-errors" >&2; fail 'the publish without the Mac failed'; }
-grep -q 'NODECODE_PUBLISH_SKIP_MACOS is set: no macOS arm' "$root/skip-errors" \
-  || fail 'the skipped Mac was not said'
-if grep -q darwin "$root/skip-scp"; then
-  fail "a publish without the Mac shipped: $(grep darwin "$root/skip-scp" | tr '\n' ' ')"
+grep -q 'NODECODE_PUBLISH_SKIP_MACOS is set: no macOS (Apple Silicon) arm, and every arm64-darwin pointer keeps the label it names' "$root/skip-errors" \
+  || fail "the skipped Mac was not said: $(cat "$root/skip-errors")"
+if grep -q arm64-darwin "$root/skip-scp"; then
+  fail "a publish without the Mac shipped: $(grep arm64-darwin "$root/skip-scp" | tr '\n' ' ')"
 fi
-for platform in x86_64-linux x86_64-windows; do
+for platform in x86_64-linux x86_64-darwin x86_64-windows; do
   grep -q "stable-$platform points at latest999" "$root/skip-output" \
     || fail "stable-$platform does not name latest999 without the Mac"
 done
-printf '%s\n' 'publish-test: leaving the Mac out is said, and ships no darwin archive or pointer'
+grep -qx 'nodecode-latest999-x86_64-darwin.tar.gz' "$root/skip-scp" || fail 'a publish without the Apple Silicon Mac left the Intel Mac out too'
+printf '%s\n' 'publish-test: leaving the Mac out is said, and ships no arm64-darwin archive or pointer'
+
+# --- an Intel Mac that does not answer moves nothing ---------------------------
+# The Intel Mac's arm runs after the Apple Silicon Mac's and before the
+# sandbox's: an Intel Mac asleep or away fails the publish by name, its own
+# log and its own setting named, and no archive leaves OUT.
+if PUBLISH_TEST_MACOS_INTEL_FAIL=1 publish fresh-intel intelfail; then
+  fail 'a failed macOS Intel arm still published'
+fi
+grep -q 'the macOS Intel arm did not pack latest999; .*/macos-intel-latest999.log names the step' "$root/intelfail-errors" \
+  || fail "the failed macOS Intel arm was not named: $(cat "$root/intelfail-errors")"
+grep -q 'NODECODE_PUBLISH_SKIP_MACOS_INTEL=1 publishes without it, leaving stable-x86_64-darwin where it is' "$root/intelfail-errors" \
+  || fail 'the failed macOS Intel arm does not say how to publish without it'
+[ ! -s "$root/intelfail-scp" ] || fail "a failed macOS Intel arm still shipped: $(tr '\n' ' ' < "$root/intelfail-scp")"
+[ -e "$sandbox/fresh-intel/nodecode-latest999-arm64-darwin.tar.gz" ] \
+  || fail 'the Intel Mac was asked before the Apple Silicon Mac'
+[ ! -e "$sandbox/fresh-intel/nodecode-latest999-x86_64-windows.zip" ] \
+  || fail 'the sandbox was booted after the Intel Mac had already failed'
+printf '%s\n' 'publish-test: a macOS Intel arm that fails ships no archive and moves no pointer'
+
+# --- holding the Intel Mac back -----------------------------------------------
+# NODECODE_PUBLISH_SKIP_MACOS_INTEL holds the Intel Mac on the release it
+# runs: the publish says so, packs no Intel arm, and ships no x86_64-darwin
+# archive or pointer, stable or nightly, while every other platform moves.
+# install.sh is mirrored as ever (Linux's and the Apple Silicon Mac's too),
+# the releases page carries no Intel asset, and its notes name the release
+# the Intel Mac keeps.
+intel_host="$root/intel-host"
+mkdir -p "$intel_host/dl"
+printf 'heldmac01\n' > "$intel_host/dl/stable-x86_64-darwin"
+printf 'oldermac2\n' > "$intel_host/dl/nightly-x86_64-darwin"
+printf 'olderlnx3\n' > "$intel_host/dl/nightly-x86_64-linux"
+printf '%s\n' '#!/bin/sh' '# an installer from before' > "$sandbox/site-remote/web/public/install.sh"
+NODECODE_PUBLISH_SKIP_MACOS_INTEL=1 PUBLISH_TEST_MACOS_INTEL_FAIL=1 PUBLISH_TEST_HOST="$intel_host" publish fresh-intel-hold intel-hold \
+  || { cat "$root/intel-hold-errors" >&2; fail 'the publish holding the Intel Mac back failed'; }
+grep -q 'NODECODE_PUBLISH_SKIP_MACOS_INTEL is set: no macOS Intel arm, and every x86_64-darwin pointer keeps the label it names' "$root/intel-hold-errors" \
+  || fail "the held Intel Mac was not said: $(cat "$root/intel-hold-errors")"
+if grep -q x86_64-darwin "$root/intel-hold-scp"; then
+  fail "a publish holding the Intel Mac shipped: $(grep x86_64-darwin "$root/intel-hold-scp" | tr '\n' ' ')"
+fi
+[ ! -e "$sandbox/fresh-intel-hold/nodecode-latest999-x86_64-darwin.tar.gz" ] || fail 'a publish holding the Intel Mac packed its arm'
+for platform in x86_64-linux arm64-darwin x86_64-windows; do
+  grep -q "stable-$platform points at latest999" "$root/intel-hold-output" \
+    || fail "stable-$platform does not name latest999 while the Intel Mac is held"
+done
+grep -qx 'nightly-x86_64-linux' "$root/intel-hold-scp" || fail 'the Linux nightly the release carries did not move'
+grep -q -- '--path web/public/install.sh' "$root/intel-hold-commits" || fail 'install.sh was not mirrored while the Intel Mac is held'
+grep -q 'v9.9.9 is on the releases page with 8 assets' "$root/intel-hold-output" \
+  || fail "the release does not carry every platform but the Intel Mac: $(grep 'releases page' "$root/intel-hold-output")"
+grep -qx 'macOS Intel is held back: this release ships no macOS Intel build, so macOS Intel installs and updates stay on nodecode 9.9.9 (heldmac01).' "$root/gh-state/notes" \
+  || fail "the notes do not name the release the Intel Mac keeps: $(cat "$root/gh-state/notes")"
+NODECODE_PUBLISH_SKIP_MACOS_INTEL=1 PUBLISH_TEST_MACOS_INTEL_FAIL=1 NODECODE_PUBLISH_CHANNEL=nightly publish fresh-intel-hold-nightly intel-hold-nightly \
+  || { cat "$root/intel-hold-nightly-errors" >&2; fail 'the nightly holding the Intel Mac back failed'; }
+for platform in x86_64-linux arm64-darwin x86_64-windows; do
+  grep -qx "nightly-$platform" "$root/intel-hold-nightly-scp" || fail "nightly-$platform did not move while the Intel Mac is held"
+done
+! grep -q x86_64-darwin "$root/intel-hold-nightly-scp" || fail "a nightly holding the Intel Mac shipped: $(grep x86_64-darwin "$root/intel-hold-nightly-scp" | tr '\n' ' ')"
+# Both Macs held at once are two platforms, each named for what it is.
+printf 'heldarm01\n' > "$intel_host/dl/stable-arm64-darwin"
+NODECODE_PUBLISH_SKIP_MACOS=1 NODECODE_PUBLISH_SKIP_MACOS_INTEL=1 PUBLISH_TEST_MACOS_FAIL=1 PUBLISH_TEST_MACOS_INTEL_FAIL=1 \
+  PUBLISH_TEST_HOST="$intel_host" publish fresh-macs-hold macs-hold \
+  || { cat "$root/macs-hold-errors" >&2; fail 'the publish holding both Macs back failed'; }
+! grep -q darwin "$root/macs-hold-scp" || fail "a publish holding both Macs shipped: $(grep darwin "$root/macs-hold-scp" | tr '\n' ' ')"
+grep -qx 'macOS (Apple Silicon) is held back: this release ships no macOS (Apple Silicon) build, so macOS (Apple Silicon) installs and updates stay on nodecode 9.9.9 (heldarm01).' "$root/gh-state/notes" \
+  || fail "the notes do not name the release the Apple Silicon Mac keeps: $(cat "$root/gh-state/notes")"
+grep -qx 'macOS Intel is held back: this release ships no macOS Intel build, so macOS Intel installs and updates stay on nodecode 9.9.9 (heldmac01).' "$root/gh-state/notes" \
+  || fail "the notes do not name the release the Intel Mac keeps beside the Apple Silicon one: $(cat "$root/gh-state/notes")"
+grep -q 'v9.9.9 is on the releases page with 6 assets' "$root/macs-hold-output" \
+  || fail "the release does not carry Linux and Windows alone: $(grep 'releases page' "$root/macs-hold-output")"
+cp "$sandbox/tools/install/install.sh" "$sandbox/tools/install/install.ps1" "$sandbox/site-remote/web/public/"
+printf '%s\n' 'publish-test: holding the Intel Mac back ships no x86_64-darwin archive or pointer, and the notes name what it keeps'
 
 # --- holding Windows back -----------------------------------------------------
 # NODECODE_PUBLISH_SKIP_WINDOWS holds Windows on the release it runs, until its
 # builds are signed: the publish says so, boots no sandbox, and ships no
 # Windows archive or pointer -- stable or nightly, a nightly the release
-# carries included -- while Linux and the Mac move as ever. install.ps1 stays
+# carries included -- while Linux and both Macs move as ever. install.ps1 stays
 # the one the site serves, install.sh is mirrored alone, the releases page
 # carries no Windows asset, and its notes name the release Windows keeps.
 hold_host="$root/hold-host"
@@ -450,7 +561,7 @@ if grep -qiE 'windows|\.ps1' "$root/hold-scp"; then
   fail "a publish holding Windows shipped: $(grep -iE 'windows|\.ps1' "$root/hold-scp" | tr '\n' ' ')"
 fi
 [ ! -e "$sandbox/fresh-hold/nodecode-latest999-x86_64-windows.zip" ] || fail 'a publish holding Windows booted the sandbox'
-for platform in x86_64-linux arm64-darwin; do
+for platform in x86_64-linux arm64-darwin x86_64-darwin; do
   grep -q "stable-$platform points at latest999" "$root/hold-output" \
     || fail "stable-$platform does not name latest999 while Windows is held"
 done
@@ -462,13 +573,13 @@ grep -q -- '--path web/public/install.sh' "$root/hold-commits" || fail 'install.
 grep -q 'install.sh is live at' "$root/hold-output" || fail 'install.sh was not proved while Windows is held'
 ! grep -q 'install.ps1 is live at' "$root/hold-output" || fail 'install.ps1 was proved as if it moved'
 grep -q 'install.ps1 stays as it was' "$root/hold-output" || fail 'the kept install.ps1 was not said'
-grep -q 'v9.9.9 is on the releases page with 4 assets' "$root/hold-output" \
-  || fail "the release does not carry Linux and the Mac alone: $(grep 'releases page' "$root/hold-output")"
+grep -q 'v9.9.9 is on the releases page with 6 assets' "$root/hold-output" \
+  || fail "the release does not carry Linux and the Macs alone: $(grep 'releases page' "$root/hold-output")"
 grep -qx 'Windows is held back: this release ships no Windows build, so Windows installs and updates stay on nodecode 9.9.9 (heldwin01).' "$root/gh-state/notes" \
   || fail "the notes do not name the release Windows keeps: $(cat "$root/gh-state/notes")"
 NODECODE_PUBLISH_SKIP_WINDOWS=1 PUBLISH_TEST_WINDOWS_FAIL=1 NODECODE_PUBLISH_CHANNEL=nightly publish fresh-hold-nightly hold-nightly \
   || { cat "$root/hold-nightly-errors" >&2; fail 'the nightly holding Windows back failed'; }
-for platform in x86_64-linux arm64-darwin; do
+for platform in x86_64-linux arm64-darwin x86_64-darwin; do
   grep -qx "nightly-$platform" "$root/hold-nightly-scp" || fail "nightly-$platform did not move while Windows is held"
 done
 ! grep -qi windows "$root/hold-nightly-scp" || fail "a nightly holding Windows shipped: $(grep -i windows "$root/hold-nightly-scp" | tr '\n' ' ')"
@@ -483,7 +594,7 @@ printf '%s\n' 'publish-test: holding Windows back ships no Windows archive, poin
 # it.
 NODECODE_PUBLISH_CHANNEL=nightly publish fresh-nightly nightly \
   || { cat "$root/nightly-errors" >&2; fail 'the nightly failed'; }
-for platform in x86_64-linux arm64-darwin x86_64-windows; do
+for platform in x86_64-linux arm64-darwin x86_64-darwin x86_64-windows; do
   grep -qx "nightly-$platform" "$root/nightly-scp" || fail "nightly-$platform was never shipped"
   grep -q "nightly-$platform points at latest999" "$root/nightly-output" || fail "nightly-$platform does not name latest999"
   grep -q "nodecode-latest999-$platform\..* edge sha256" "$root/nightly-output" || fail "no edge proof for the nightly $platform"
@@ -557,7 +668,7 @@ grep -q 'nightly-x86_64-linux points at latest999' "$root/follow-output" || fail
 grep -q 'nightly-x86_64-windows names newerbbbb, which latest999 does not carry: it stays' "$root/follow-output" \
   || fail "the nightly that stays was not said: $(cat "$root/follow-output")"
 ! grep -qx 'nightly-arm64-darwin' "$root/follow-scp" || fail 'a nightly already naming the release was written again'
-for platform in x86_64-linux arm64-darwin x86_64-windows; do
+for platform in x86_64-linux arm64-darwin x86_64-darwin x86_64-windows; do
   grep -qx "stable-$platform" "$root/follow-scp" || fail "stable-$platform was never shipped beside the nightly"
 done
 [ "$(grep -n '^nightly-x86_64-linux$' "$root/follow-scp" | cut -d: -f1)" -gt "$(grep -n '^nodecode-' "$root/follow-scp" | tail -n 1 | cut -d: -f1)" ] \
@@ -610,3 +721,14 @@ grep -q '^buildbox | .*podman' "$root/pw-ssh" \
 [ ! -e "$root/pw-out/nodecode-$(git rev-parse --short=9 HEAD)-x86_64-windows.zip" ] \
   || fail 'a rigless build host still left a zip'
 printf '%s\n' 'publish-test: the Windows arm needs its build host and never runs podman here'
+
+# --- Bunny Storage upload + pointer purge without web restart -----------------
+: > "$root/bunny-put"
+: > "$root/bunny-purge"
+PUBLISH_TEST_NO_BUILD=1   BUNNY_DL_STORAGE_KEY=test-storage-key   BUNNY_API_KEY=test-api-key   PUBLISH_TEST_BUNNY_PUT="$root/bunny-put"   PUBLISH_TEST_BUNNY_PURGE="$root/bunny-purge"   publish dist bunny   || { cat "$root/bunny-errors" >&2; fail 'Bunny Storage publish failed'; }
+grep -q 'https://storage.bunnycdn.com/nodecode-dl/dl/nodecode-latest999-x86_64-linux.tar.gz ' "$root/bunny-put"   || fail 'Linux tarball was not uploaded to Bunny Storage'
+grep -q 'https://storage.bunnycdn.com/nodecode-dl/dl/nodecode-latest999-x86_64-linux.tar.gz.sha256 ' "$root/bunny-put"   || fail 'Linux sidecar was not uploaded to Bunny Storage'
+! grep -q 'changes-' "$root/bunny-put"   || fail 'changes list should stay on origin, not Bunny Storage'
+grep -q 'url=https://test.invalid/dl/stable-x86_64-linux' "$root/bunny-purge"   || fail 'stable pointer was not purged at Bunny'
+grep -q 'url=https://test.invalid/install.sh' "$root/bunny-purge"   || fail 'install.sh was not purged at Bunny'
+printf '%s\n' 'publish-test: archives upload to Bunny Storage with checksums, pointers purge, and web never restarts'

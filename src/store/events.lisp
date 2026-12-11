@@ -557,8 +557,102 @@ when given: how the directory's fill reads most of its fields."
           (and kind (format nil "~a.kind in (~{'~a'~^, ~})" alias (alexandria:ensure-list kind)))
           alias oldest))
 
-(defparameter *session-directory-schema*
+;;; The directory follows the log by two triggers, and each session row runs
+;;; exactly one of them. A fact of a kind that moves a column past the row's
+;;; clock (+DIRECTORY-KINDS+) runs the one that keeps every column: the
+;;; trigger that once ran for every row, whose updates each test the kind
+;;; first. Every other row -- a tool call or its result, a usage line, a
+;;; capture, a request: the bulk of a busy log -- runs the other, its clock's
+;;; upsert alone, where it ran nine updates that each found the kind wrong.
+;;; Not one trigger per kind: SQLite runs every trigger of the table for every
+;;; row and tests its WHEN inside it, so each one more costs every row its
+;;; frame, and nine of them cost more than the one trigger did. The kinds are
+;;; tested as a run of equalities: an IN list builds a table at each run.
+;;;
+;;; The clock's trigger writes only what a second run leaves as it was, so
+;;; a store an older build opens again -- which replaces the trigger it
+;;; knows by name, this one's first -- keeps it beside the older trigger,
+;;; and the two write each row's clock twice, the same.
+
+(defparameter +directory-kinds+
+  (list* +kind-session-created+ +kind-session-moved+ +kind-session-title+
+         +kind-input-committed+ +kind-assistant-completed+ +kind-session-waits+
+         +kind-head-moved+ +turn-lifecycle-kinds+)
+  "The kinds of fact that move a directory column past the row's clock: each
+kind one of the directory's updates tests for.")
+
+(defun directory-kind-sql (kinds)
+  "SQL true when NEW's kind is one of KINDS, as a run of equalities."
+  (format nil "(~{new.kind = '~a'~^ or ~})" kinds))
+
+(defparameter +session-directory-triggers+
   (list
+   ;; In order: the row exists before a kind's own update reaches it.
+   (cons "session_directory_follows_the_log"
+         (format nil "create trigger if not exists session_directory_follows_the_log
+      after insert on events when new.session_id is not null and ~a
+      begin
+        insert into session_directory (session_id, updated_at)
+          values (new.session_id, new.occurred_at)
+          on conflict (session_id) do update set updated_at = excluded.updated_at;
+        update session_directory
+           set created_at = new.occurred_at,
+               cwd = coalesce(json_extract(new.payload, '$.cwd'), ''),
+               parent = json_extract(new.payload, '$.parent'),
+               anchor_turn_id = json_extract(new.payload, '$.anchor-turn-id')
+         where session_id = new.session_id
+           and new.kind = '~a' and new.aggregate_type = 'session';
+        update session_directory
+           set cwd = coalesce(json_extract(new.payload, '$.cwd'), '')
+         where session_id = new.session_id
+           and new.kind = '~a' and new.aggregate_type = 'session';
+        update session_directory set title = ~a
+         where session_id = new.session_id and new.kind = '~a';
+        update session_directory
+           set prompt = coalesce(prompt, ~a), message_count = message_count + 1
+         where session_id = new.session_id and new.kind = '~a';
+        update session_directory set message_count = message_count + 1
+         where session_id = new.session_id and new.kind = '~a';
+        update session_directory set source = ~a
+         where session_id = new.session_id and new.kind = '~a' and source is null;
+        update session_directory set turn_id = new.turn_id, turn_kind = new.kind
+         where session_id = new.session_id and ~a;
+        update session_directory
+           set waits = coalesce(json_extract(new.payload, '$.question'), ''),
+               waits_turn = new.turn_id
+         where session_id = new.session_id and new.kind = '~a';
+        update session_directory set prompt = null
+         where session_id = new.session_id and ~a;
+      end"
+                 (directory-kind-sql +directory-kinds+)
+                 +kind-session-created+ +kind-session-moved+
+                 (directory-text-sql "new.payload" "$.title") +kind-session-title+
+                 (directory-prompt-sql "new.payload") +kind-input-committed+
+                 +kind-assistant-completed+
+                 (directory-text-sql "new.invocation_json" "$.source.kind") +kind-turn-started+
+                 (directory-kind-sql +turn-lifecycle-kinds+) +kind-session-waits+
+                 (directory-retract-to-root-sql "new")))
+   (cons "session_directory_follows_the_clock"
+         (format nil "create trigger if not exists session_directory_follows_the_clock
+      after insert on events when new.session_id is not null and not ~a
+      begin
+        insert into session_directory (session_id, updated_at)
+          values (new.session_id, new.occurred_at)
+          on conflict (session_id) do update set updated_at = excluded.updated_at;
+      end"
+                 (directory-kind-sql +directory-kinds+))))
+  "The two triggers that keep the directory, as (NAME . SQL): the one a fact
+of +DIRECTORY-KINDS+ runs, then the one every other session row runs.")
+
+(defparameter +legacy-directory-trigger-sha256+
+  "sha256:b59e03e8e402c27c334e7acc7c9dd4cd2ec39344ac1b6bd24c57b2abc227195d"
+  "The digest, from its `after insert' on, of the one trigger that kept the
+directory through 0.1.17 under the name the first of
++SESSION-DIRECTORY-TRIGGERS+ has now: a store carrying it keeps its rows,
+which these triggers go on keeping column for column.")
+
+(defparameter *session-directory-schema*
+  (list*
    ;; CREATED_AT is the session.created row's clock, NULL until it lands;
    ;; UPDATED_AT the newest row's; TITLE the newest session.title's name;
    ;; PROMPT the first committed prompt's line that says something
@@ -586,50 +680,7 @@ when given: how the directory's fill reads most of its fields."
       turn_kind text,
       waits text,
       waits_turn text) without rowid"
-   ;; In order: the row exists before a kind's own update reaches it.
-   (format nil "create trigger if not exists session_directory_follows_the_log
-      after insert on events when new.session_id is not null
-      begin
-        insert into session_directory (session_id, updated_at)
-          values (new.session_id, new.occurred_at)
-          on conflict (session_id) do update set updated_at = excluded.updated_at;
-        update session_directory
-           set created_at = new.occurred_at,
-               cwd = coalesce(json_extract(new.payload, '$.cwd'), ''),
-               parent = json_extract(new.payload, '$.parent'),
-               anchor_turn_id = json_extract(new.payload, '$.anchor-turn-id')
-         where session_id = new.session_id
-           and new.kind = '~a' and new.aggregate_type = 'session';
-        update session_directory
-           set cwd = coalesce(json_extract(new.payload, '$.cwd'), '')
-         where session_id = new.session_id
-           and new.kind = '~a' and new.aggregate_type = 'session';
-        update session_directory set title = ~a
-         where session_id = new.session_id and new.kind = '~a';
-        update session_directory
-           set prompt = coalesce(prompt, ~a), message_count = message_count + 1
-         where session_id = new.session_id and new.kind = '~a';
-        update session_directory set message_count = message_count + 1
-         where session_id = new.session_id and new.kind = '~a';
-        update session_directory set source = ~a
-         where session_id = new.session_id and new.kind = '~a' and source is null;
-        update session_directory set turn_id = new.turn_id, turn_kind = new.kind
-         where session_id = new.session_id and new.kind in (~{'~a'~^, ~});
-        update session_directory
-           set waits = coalesce(json_extract(new.payload, '$.question'), ''),
-               waits_turn = new.turn_id
-         where session_id = new.session_id and new.kind = '~a';
-        update session_directory set prompt = null
-         where session_id = new.session_id and ~a;
-      end"
-           +kind-session-created+ +kind-session-moved+
-           (directory-text-sql "new.payload" "$.title") +kind-session-title+
-           (directory-prompt-sql "new.payload") +kind-input-committed+
-           +kind-assistant-completed+
-           (directory-text-sql "new.invocation_json" "$.source.kind") +kind-turn-started+
-           +turn-lifecycle-kinds+ +kind-session-waits+
-           (directory-retract-to-root-sql "new"))
-   ;; The fill: every field as the trigger would have left it. The empty
+   ;; The fill: every field as the triggers would have left it. The empty
    ;; directory is asked once, before the walk, so an open whose directory
    ;; stands reads one page of it.
    (format nil "insert or ignore into session_directory
@@ -665,11 +716,23 @@ when given: how the directory's fill reads most of its fields."
            (directory-newest-sql "w" "coalesce(json_extract(w.payload, '$.question'), '')"
                                  :kind +kind-session-waits+)
            (directory-newest-sql "w" "w.turn_id" :kind +kind-session-waits+)
-           +kind-session-created+))
-  "The directory's table, the trigger that keeps it, and its fill from the log.")
+           +kind-session-created+)
+   ;; The triggers that keep it from then on. No trigger reads the
+   ;; directory's own inserts, so they stand as well after the fill.
+   (mapcar #'cdr +session-directory-triggers+))
+  "The directory's table, its fill from the log, and the triggers that keep it.")
 
 (defparameter *events-schema*
-  `("pragma journal_mode = wal"
+  `(;; First, before any table: SQLite turns auto_vacuum on only in an empty
+    ;; file (or through a VACUUM, which no open runs), so a new store keeps
+    ;; it and an older one reads on as it was. The pages a delete frees go
+    ;; back through RECLAIM-STORE-PAGES (sessions.lisp).
+    "pragma auto_vacuum = incremental"
+    "pragma journal_mode = wal"
+    ;; The log file is reused from its start after each checkpoint, never
+    ;; shrunk: one burst left it at its high-water mark for good. Past this
+    ;; bound a checkpoint that resets it truncates it.
+    "pragma journal_size_limit = 67108864"
     "pragma synchronous = normal"
     ;; One SQLITE_BUSY must never be terminal: without a timeout a single
     ;; cross-process collision (a trial child, an attach probe) fails the
@@ -733,20 +796,21 @@ from events_by_kind across every session's rows of that kind — 80 ms against
 ;; the projections it kept go with it. A log that predates the open turns
 ;; derives them here, once: a statement in the schema would ask the log again
 ;; at every open, and an empty set is the ordinary answer. A directory kept
-;; by a trigger other than the one the schema writes goes, with that trigger,
-;; and the schema's fill derives it again from the log: the schema creates a
-;; trigger only where none stands, so a directory from before a column it
-;; keeps now (SOURCE) or before its prompt rule changed would never learn
-;; either. SQLite keeps a trigger's text as written from its name on.
+;; by triggers other than the ones the schema writes goes, with them, and the
+;; schema's fill derives it again from the log: the schema creates a trigger
+;; only where none stands, so a directory from before a column it keeps now
+;; (SOURCE) or before its prompt rule changed would never learn either.
+;; SQLite keeps a trigger's text as written from its name on. The one
+;; trigger that kept it through 0.1.17 is the exception: its rows are the
+;; rows the split triggers keep, so it goes alone and the directory stays
+;; (+LEGACY-DIRECTORY-TRIGGER-SHA256+), beside any of ours an older build
+;; left standing.
 (pushnew (lambda (handle)
            (flet ((definition (type name)
                     (sqlite:execute-single
                      handle "select sql from sqlite_master where type = ? and name = ?"
                      type name)))
-             (let* ((sql (definition "table" "events"))
-                    (trigger (definition "trigger" "session_directory_follows_the_log"))
-                    (ours (find "session_directory_follows_the_log" *session-directory-schema*
-                                :test #'search)))
+             (let* ((sql (definition "table" "events")))
                (cond ((null sql))
                      ((notevery (lambda (column) (search column sql))
                                 '("log_position" "aggregate_type" "contract_hash"
@@ -757,10 +821,29 @@ from events_by_kind across every session's rows of that kind — 80 ms against
                      ((null (definition "table" "open_turns"))
                       (sqlite:execute-non-query handle +open-turns-table+)
                       (sqlite:execute-non-query handle +open-turns-fill+)))
-               (unless (and trigger (search (subseq ours (search "after insert" ours)) trigger))
-                 (sqlite:execute-non-query
-                  handle "drop trigger if exists session_directory_follows_the_log")
-                 (sqlite:execute-non-query handle "drop table if exists session_directory"))
+               (let ((standing (sql-rows handle "select name, sql from sqlite_master
+                                                  where type = 'trigger' and tbl_name = 'events'
+                                                    and substr(name, 1, 26) = 'session_directory_follows_'"))
+                     (legacy "session_directory_follows_the_log"))
+                 (flet ((tail (text) (subseq text (or (search "after insert" text) 0)))
+                        (drop (name)
+                          (sqlite:execute-non-query
+                           handle (format nil "drop trigger if exists \"~a\"" name))))
+                   (flet ((ours-p (row &aux (ours (assoc (first row) +session-directory-triggers+
+                                                         :test #'string=)))
+                            (and ours (string= (tail (second row)) (tail (cdr ours)))))
+                          (legacy-p (row)
+                            (and (string= (first row) legacy)
+                                 (equal +legacy-directory-trigger-sha256+
+                                        (sha256-text (tail (second row)))))))
+                     (cond ((and (= (length standing) (length +session-directory-triggers+))
+                                 (every #'ours-p standing)))
+                           ((and (some #'legacy-p standing)
+                                 (every (lambda (row) (or (legacy-p row) (ours-p row))) standing))
+                            (drop legacy))
+                           (t (dolist (row standing) (drop (first row)))
+                              (sqlite:execute-non-query
+                               handle "drop table if exists session_directory"))))))
                ;; LOG_POSITION is the table's INTEGER PRIMARY KEY, the rowid
                ;; itself: an index on it was one more b-tree every append
                ;; wrote and no read needed.
@@ -1090,13 +1173,12 @@ facts that waited on it, in order."
 ;;; zip and MATERIALIZE-EVENT's initargs are all derived from this one table,
 ;;; so a column cannot be added to the schema and forgotten in a reader.
 
-(defparameter +insert-event-sql+
+(defparameter +insert-event-no-returning-sql+
   (let ((columns (mapcar #'first (rest +event-row-columns+))))
     (flet ((parameter (column)
              (1+ (position column columns :test #'string=))))
       (format nil "insert into events (~{~a~^, ~}) values (~{~a~^, ~})
-                   on conflict (event_id) do nothing
-                   returning log_position, aggregate_sequence"
+                   on conflict (event_id) do nothing"
               columns
               (loop for column in columns
                     for n from 1
@@ -1113,10 +1195,29 @@ facts that waited on it, in order."
                                         n (parameter "aggregate_type")
                                         (parameter "aggregate_id"))
                                 (format nil "?~d" n))))))
+  "INSERT-EVENT-ROW's statement for SQLite older than 3.35 (e.g. macOS 10.15-11),
+which lacks the RETURNING clause.")
+
+(defparameter +insert-event-sql+
+  (format nil "~a~%                   returning log_position, aggregate_sequence"
+          +insert-event-no-returning-sql+)
   "INSERT-EVENT-ROW's statement: every envelope column but LOG_POSITION,
 which is the store's own. An unstated AGGREGATE_SEQUENCE is the aggregate's
 next, read inside the statement; an EVENT_ID already in the log writes
 nothing and returns no row.")
+
+(defparameter *sqlite-returning-p* :auto
+  "Whether INSERT-EVENT-ROW uses SQLite's RETURNING clause (3.35.0+).
+:AUTO queries sqlite3_libversion_number at run time; tests may bind NIL to
+exercise the pre-3.35 path on newer SQLite.")
+
+(defun sqlite-returning-p ()
+  "True when the loaded libsqlite3 supports INSERT ... RETURNING (3.35.0+)."
+  (if (eq *sqlite-returning-p* :auto)
+      (>= (cffi:foreign-funcall
+           ("sqlite3_libversion_number" :library sqlite-ffi::sqlite3-lib) :int)
+          3035000)
+      (not (null *sqlite-returning-p*))))
 
 (defun insert-event-row (handle &rest columns)
   "Write one envelope row inside the caller's transaction: COLUMNS are the
@@ -1132,7 +1233,17 @@ the aggregate's next."
   ;; write instead of landing, and a consumer draining the memory holds the
   ;; very object PAGE-EVENTS would have built from the row.
   (destructuring-bind (&optional position sequence)
-      (first (apply #'sqlite:execute-to-list handle +insert-event-sql+ columns))
+      (if (sqlite-returning-p)
+          (first (apply #'sqlite:execute-to-list handle +insert-event-sql+ columns))
+          (progn
+            (apply #'sqlite:execute-non-query handle +insert-event-no-returning-sql+ columns)
+            (when (plusp (sqlite:execute-single handle "select changes()"))
+              (first (sqlite:execute-to-list
+                      handle
+                      "select log_position, aggregate_sequence from events where event_id = ?1"
+                      (nth (load-time-value
+                            (1- (position :event-id +event-row-columns+ :key #'second)))
+                           columns))))))
     (when position
       (let* ((columns (copy-list columns))
              ;; the payload text's length, the measure the ring's budget is in

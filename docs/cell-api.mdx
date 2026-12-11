@@ -19,7 +19,7 @@ The shortest way to a cell is to ask the agent for it: [Cells reference](cells-r
 | `(leave-cell)` | Ends the session's work on the cell. What it keeps goes to the layer again. |
 | `(move-to-cell "NAME" 'fn '*var* ...)` | Moves definitions the layer already keeps into the cell, one file each. They load from it at the next start. |
 | `(fold-cell "NAME" :drop '(...))` | Folds a cell kept one file per definition into `cell.lisp` and `NAME.lisp`, in load order, in one commit that names what it left out. `:drop` names definitions to leave out. |
-| `(cell-drift "NAME")` | Reads only. `:live-only`: what runs for the cell that no file keeps, gone at the next start. `:not-live`: what a file defines that is not loaded. `:clean t` when both are empty. |
+| `(cell-drift "NAME")` | Reads only. `:live-only`: what runs for the cell that no file keeps, gone at the next start. `:not-live`: what a file defines that is not loaded. `:elsewhere`: the same for the layer's and the kernel's packages, where every session's evals land; listed to read, never counted against the cell. `:clean t` when `:live-only` and `:not-live` are empty. |
 | `(reload-cell "<you>-NAME")` | Makes the image agree with the folder's files after an edit made outside the session: what changed is evaluated, what was cut leaves. The cell restarts when its `define-cell` changed. |
 
 While a cell is current, its files are its code. A `write-file` or `edit` of `NAME.lisp` makes what changed live and commits it, and a definition cut from the file leaves the image. An `eval` there defines live and keeps nothing: its receipt names the file to write. Memories and skills are kept as before. `NAME.lisp` reads in `(in-package #:<you>-NAME)`. That package uses the kernel and the evolved package's exports, so `define-cell`, `notice` and `on-stop` read bare. One `define-cell` in the file declares what the cell adds, here in `tokyo-time.lisp`:
@@ -196,11 +196,14 @@ A command runs where the cell runs, which may not be where the person sits. EFFE
 | `(:draft TEXT)` | Replaces the composer's draft with TEXT. |
 | `(:draft TEXT :how :insert)` | Inserts TEXT at the caret. |
 | `(:draft TEXT :how :append)` | Adds TEXT at the end of the draft. |
+| `(:dismiss t)` | Closes the current picker and retires its inherited picker stack, without changing the draft, caret or selection. Only true requests dismissal. |
 | `(:open SESSION-ID :prompt TEXT)` | Opens the session in a new tab of the terminal the shell runs in, as `nodecode resume SESSION-ID -- TEXT`: tmux, zellij, GNU screen, WezTerm, kitty with remote control, Windows Terminal or Ghostty. `:prompt` is optional. |
 
-The shell does them in order, then shows TEXT as usual. A row's `:run` line can answer effects too, so Space on a row can copy it. After a row's line, the list opens again, unless the answer set the draft: then it stays closed, because the composer is where the person goes next. A shell passes over an effect it does not know. A malformed effect, one that is not a plist with keyword keys, signals and names it.
+The shell does them in order, then shows TEXT as usual. A draft comes in as a paste does: each control as its Control Picture, its blanks kept. A row's `:run` line can answer effects too, so Space on a row can copy it. After a row's line, the list opens again, unless the answer set the draft or explicitly dismissed the picker: then it stays closed. Dismissal does not run the picker's cancel callback. If the same answer carries a new dialog, it opens as a new root; Esc cannot return to the retired stack. A shell passes over an effect it does not know. A malformed effect, one that is not a plist with keyword keys, signals and names it.
 
-`nle:*slash-effects*` holds the effects the caller performs while RUN runs: `(:clipboard :draft)` from a shell, with `:open` when it runs in a terminal it can open a tab in, `nil` from the web page, rooms, `nodecode rpc` and `(nle:slash LINE)` from eval, which show TEXT alone. `(nle:slash LINE :effects '(:clipboard))` names them from eval. Word TEXT by it, so it never claims a copy that did not happen:
+`nle:*slash-effects*` holds the effects the caller performs while RUN runs: `(:clipboard :draft :dismiss)` from a shell, with `:open` when it runs in a terminal it can open a tab in, `nil` from the web page, rooms, `nodecode rpc` and `(nle:slash LINE)` from eval, which show TEXT alone. `(nle:slash LINE :effects '(:clipboard))` names them from eval. Word TEXT by it, so it never claims a copy that did not happen:
+
+A cell should emit `(:dismiss t)` only when `:dismiss` is present in `nle:*slash-effects*`. Older shells and gateways do not advertise it; their existing picker behavior remains unchanged. False, absent or wrong-typed dismissal values have no effect.
 
 `nle:*slash-effects*` is bound while RUN runs, so read it there: a thread RUN starts does not see it.
 
@@ -427,12 +430,14 @@ A status row is one line a cell keeps in every shell, over the footer: a usage m
 
 The row is one line: line breaks become spaces, and a row wider than the window is clipped with `…`. Rows live in the organism, so a restart starts with none. A shell from before status rows draws none and keeps working.
 
+A row the cell's start or its stop set goes from every shell when the cell stops, or when its start fails halfway, even if `on-stop` forgets it. A row set from a thread or worker is no cell's, because a thread can be shared, so clear that one in `on-stop`. A clear made in `on-stop` leaves a row another cell has set under the same key since.
+
 ### A row for one session, and a row that does something
 
 | Keyword | The row |
 | --- | --- |
 | `:session-id ID` | Stands only in the shells showing session ID. A shell that moves to that session draws it from then on. |
-| `:draft TEXT` | Offers TEXT: Tab on an empty composer puts it there, for the person to send or change. |
+| `:draft TEXT` | Offers TEXT: Tab on an empty composer puts it there, as a paste comes in, for the person to send or change. |
 | `:run LINE` | Offers a slash line instead: Tab on an empty composer runs it as if typed, the way a chord in `keybinds.json` runs one. Its answer's effects work, so `(:draft TEXT)` can come back from the gateway. |
 | `:verb WORD` | The word beside the key, `tab accept` by default for a draft and `tab run` for a line. |
 
@@ -447,9 +452,9 @@ The key hint shows on the row's right while the composer is empty, which is when
 
 <Mistakes>
 <Mistake>
-<What>Setting a row at start and never clearing it</What>
-<Why>It stays in every shell after the cell is turned off or restarts.</Why>
-<Instead>Clear it in `on-stop`, next to where you set it.</Instead>
+<What>Setting a row from a worker and never clearing it</What>
+<Why>A row a thread sets belongs to no cell, so it stays in every shell after the cell is turned off or restarts.</Why>
+<Instead>Clear it in `on-stop`, next to where you start the worker.</Instead>
 </Mistake>
 <Mistake>
 <What>Putting a state the model should know into a row</What>

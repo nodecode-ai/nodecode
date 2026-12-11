@@ -11,7 +11,7 @@ summary: "The eval tool, its helpers, and how a definition is kept, held, skippe
 | Argument | Type | Does |
 | --- | --- | --- |
 | `form` | string, required | One or more forms, evaluated in order. |
-| `yield_time_ms` | integer | Milliseconds to wait before the form continues in the background. Default 10000. Maximum 600000. |
+| `yield_time_ms` | integer | Milliseconds to wait before the form continues in the background. Default 30000. Maximum 600000. |
 | `strings` | object of strings | Named literal texts. Read one inside the form with `($ "name")`. |
 
 A multi-line cell may leave parens open. Its indentation closes them. A one-line cell must close its own.
@@ -82,12 +82,34 @@ The harness reads the exit for the model. It does so in the same turn, or in a n
 | --- | --- |
 | `(list-evals)` | Lists this image's background evals. |
 | `(eval-status N)` | Returns the output since the last look. Adds the value and exit code once exited. |
-| `(eval-await N)` | Waits for new output or the exit. Waits at most the calling cell's `yield_time_ms`. |
+| `(eval-await N)` | Waits for new output or the exit. Waits at most the calling cell's `yield_time_ms` when the wait is the whole cell, and at most 4 minutes inside a longer form. |
 | `(eval-await N :until-exit t)` | Waits for the exit only. |
 | `(eval-interrupt N)` | Aborts the eval. |
 | `(eval-interrupt N :force t)` | Terminates its thread. Use when the form traps the abort. |
+| `(eval-await (list N M))` | Waits for every listed eval to exit, in one call. Returns one result per eval, in the order given. |
+| `(eval-await (list N M) :any t)` | Waits for the first new output or exit among them. Add `:until-exit t` to wait for the first exit only. |
+| `(eval-await-all (list N M))` | The same as `(eval-await (list N M))`. |
+| `(eval-await-any (list N M))` | The same as `(eval-await (list N M) :any t)`. |
+
+A listed wait reads each eval it returns, so an exit it returned does not wake the session again. An id that names no eval returns `:status :unknown` and does not hold up the wait.
+
+When several background evals of one session exit close together, one turn wakes for all of them. While another of the session's background evals still runs, the wake waits for it, at most 2 seconds. An eval that exits with none still running wakes the session at once.
 
 Background output is live only. The exit result is stored in the log.
+
+### Wait for a condition
+
+`(eval-wait-until "cmd")` runs `cmd` through `sh` until it exits 0. One call replaces a loop of `(sh "sleep 10; check")` calls, and no model round runs between the checks.
+
+| Key | Default | Does |
+| --- | --- | --- |
+| `:interval-ms` | 2000 | Milliseconds between checks. Held between 100 and 60000. |
+| `:timeout-ms` | 240000 | Milliseconds before it gives up. At most one day. |
+| `:directory` | The session's folder | Where `cmd` runs, as for `sh`. |
+
+It returns `(:status S :attempts N :elapsed-ms MS :exit-code C :output TEXT)`. `S` is `:matched` when `cmd` exited 0, `:timeout` when the time ran out, or `:interrupted` when the turn was cancelled. `C` and `TEXT` are the last check's exit status and output.
+
+A wait still running after `yield_time_ms` continues in the background like any form. The harness reads its result to the model once the condition holds or the time runs out. `(eval-interrupt N)` stops it at once, a check in progress included.
 
 {/* source: src/organism/scribe.lisp */}
 ## Kept definitions

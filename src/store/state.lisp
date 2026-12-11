@@ -4,11 +4,23 @@
 ;;;;
 ;;;; The src/db/session_state.zig distillation: an event-sourced KV with a
 ;;;; materialized fold, scoped by (session, ws, key). The event log is
-;;;; append-only — a delete is an event whose value_json is NULL — and the
+;;;; append-only (a delete is an event whose value_json is NULL), and the
 ;;;; fold row's VER is the id of the last event that wrote it, so VER doubles
 ;;;; as the CAS token (monotonic, globally unique). FOLD-SESSION-STATE-TO-
 ;;;; WATERMARK rewinds the fold to any gateway log position, which is what
 ;;;; makes the KV checkpoint-compatible.
+;;;;
+;;;; A write kept without history (:HISTORY NIL) is the fold row alone: no
+;;;; event, VER one past the row's own (or past the newest event the key ever
+;;;; had), and UPDATED_LOG_SEQ 0, which no watermark is below, so a rewind
+;;;; leaves it standing. It is for operational keys -- a heartbeat, a job
+;;;; table, a cursor -- rewritten many times a turn, whose history no rewind
+;;;; wants: every event row is kept until a delete takes its session, and one
+;;;; such key once grew the event table to 16 GB beside a 14 MB fold. VER
+;;;; never moves back across the two kinds of write: an event-backed write
+;;;; after a historyless one takes the larger of its event id and one past
+;;;; the row's VER. PRUNE-SESSION-STATE-EVENTS takes the superseded history
+;;;; of named keys out of a store that kept it.
 ;;;;
 ;;;; Deliberate deviation from Zig, documented at its seam:
 ;;;;   - The 256KiB value bound is ENFORCED. Zig declares max_value_bytes and
@@ -118,11 +130,13 @@ seam and re-checked as a floor at read time.")
 the fold can be rewound to any checkpoint anchor."
   (events :session-id session-id :as :value :columns '("coalesce(max(log_position), 0)")))
 
-(defun %state-put-locked (handle session-id ws key value-json)
-  "Append one event and refresh the fold row inside the caller's transaction."
+(defun %state-put-locked (handle session-id ws key value-json &key (history t))
+  "Write KEY's new VALUE-JSON (NIL a tombstone) inside the caller's
+transaction: with HISTORY one event appended and the fold row refreshed from
+it, without it the fold row alone."
   ;; Returns the new VER. The key quota binds only when a non-delete write
   ;; would mint a NEW key: overwrites and deletes always pass (the putLocked
-  ;; rule).
+  ;; rule), whichever kind of write it is.
   (when (and value-json
              (eql 1 (sqlite:execute-single
                      handle
@@ -130,40 +144,67 @@ the fold can be rewound to any checkpoint anchor."
                         from session_state where session_id = ? and ws = ?"
                      +max-state-keys-per-ws+ key session-id ws)))
     (error 'session-state-quota-exceeded))
-  (let ((log-seq (session-log-watermark session-id))
-        (now (iso-now)))
-    (sqlite:execute-non-query
+  (let ((now (iso-now)))
+    (if history
+        (let ((log-seq (session-log-watermark session-id)))
+          (sqlite:execute-non-query
+           handle
+           "insert into session_state_events (session_id, ws, key, value_json, log_seq, occurred_at)
+            values (?, ?, ?, ?, ?, ?)"
+           session-id ws key value-json log-seq now)
+          ;; The event's id, unless a historyless write left the row's VER
+          ;; at or past it: VER never moves back.
+          (sqlite:execute-non-query
+           handle
+           "insert into session_state (session_id, ws, key, ver, value_json, updated_log_seq, updated_at)
+            values (?, ?, ?, ?, ?, ?, ?)
+            on conflict (session_id, ws, key) do update set
+              ver = max(excluded.ver, session_state.ver + 1),
+              value_json = excluded.value_json,
+              updated_log_seq = excluded.updated_log_seq,
+              updated_at = excluded.updated_at"
+           session-id ws key (sqlite:last-insert-rowid handle) value-json log-seq now))
+        ;; A new row starts past every event the key ever had, so a VER a
+        ;; reader holds from before a rewind dropped the row is never
+        ;; handed out again.
+        (sqlite:execute-non-query
+         handle
+         "insert into session_state (session_id, ws, key, ver, value_json, updated_log_seq, updated_at)
+          values (?, ?, ?,
+                  1 + coalesce((select max(id) from session_state_events
+                                 where session_id = ?1 and ws = ?2 and key = ?3), 0),
+                  ?, 0, ?)
+          on conflict (session_id, ws, key) do update set
+            ver = session_state.ver + 1,
+            value_json = excluded.value_json,
+            updated_log_seq = 0,
+            updated_at = excluded.updated_at"
+         session-id ws key value-json now))
+    (sqlite:execute-single
      handle
-     "insert into session_state_events (session_id, ws, key, value_json, log_seq, occurred_at)
-      values (?, ?, ?, ?, ?, ?)"
-     session-id ws key value-json log-seq now)
-    (let ((ver (sqlite:last-insert-rowid handle)))
-      (sqlite:execute-non-query
-       handle
-       "insert into session_state (session_id, ws, key, ver, value_json, updated_log_seq, updated_at)
-        values (?, ?, ?, ?, ?, ?, ?)
-        on conflict (session_id, ws, key) do update set
-          ver = excluded.ver,
-          value_json = excluded.value_json,
-          updated_log_seq = excluded.updated_log_seq,
-          updated_at = excluded.updated_at"
-       session-id ws key ver value-json log-seq now)
-      ver)))
+     "select ver from session_state where session_id = ? and ws = ? and key = ?"
+     session-id ws key)))
 
-(defun session-state-put (session-id key value-json &key (ws "main"))
-  "Store VALUE-JSON (pre-serialized JSON text, stored verbatim — the nc.state
+(defun session-state-put (session-id key value-json &key (ws "main") (history t))
+  "Store VALUE-JSON (pre-serialized JSON text, stored verbatim: the nc.state
 contract does not validate it) under KEY. Returns the new VER."
+  ;; HISTORY NIL keeps no event of the write: the fold row is rewritten in
+  ;; place, and a rewind leaves it as it stands (the header above). For a key
+  ;; rewritten on a clock, whose old values no checkpoint needs.
   (check-strings session-id key value-json)
   (when (> (length value-json) +max-state-value-bytes+)
     (error 'state-value-too-large))
   (with-store-transaction (handle)
-     (%state-put-locked handle session-id ws key value-json)))
+     (%state-put-locked handle session-id ws key value-json :history history)))
 
-(defun session-state-delete (session-id key &key (ws "main"))
-  "Append a delete event (NULL value) and tombstone the fold row."
+(defun session-state-delete (session-id key &key (ws "main") (history t))
+  "Append a delete event (NULL value) and tombstone the fold row; with
+HISTORY NIL tombstone the fold row alone."
+  ;; A historyless delete keeps the tombstone, never drops the row: the row
+  ;; carries VER, and a put after it goes on from there.
   (check-strings session-id key)
   (with-store-transaction (handle)
-     (%state-put-locked handle session-id ws key nil))
+     (%state-put-locked handle session-id ws key nil :history history))
   nil)
 
 ;;; --- read path ---------------------------------------------------------------
@@ -213,6 +254,51 @@ navigation writer commits it atomically with the head move)."
                    where session_id = ? and ws = ? and key = ?"
                      session-id ws key)))
        (length stale)))
+
+;;; --- pruning superseded history ---------------------------------------------
+;;; A key written with history keeps one event row per write. For a key whose
+;;; old values no rewind needs, the rows behind its newest are dead weight a
+;;; prune takes out, a bounded batch a call: the newest event stays, and so
+;;; does the one the fold row's VER names (a rewind may have left it older),
+;;; so the fold and an export stand on rows that are there. What a prune
+;;; takes, a rewind cannot bring back: rewound past the newest event, the key
+;;; reads as absent rather than as its older value.
+
+(defparameter +state-prune-batch+ 5000
+  "The most event rows one PRUNE-SESSION-STATE-EVENTS call deletes: one short
+transaction on a live store, however much history is behind it.")
+
+(defun prune-session-state-events (session-id keys &key (ws "main") (limit +state-prune-batch+))
+  "Delete the superseded history of SESSION-ID's KEYS (a key, or a list of
+them) in WS: every event row of each but its newest and the one its fold row's
+VER names, oldest first, LIMIT at most."
+  ;; => (values DELETED MORE-P), MORE-P true when the batch was full and a
+  ;; next call may find more. Runs in a transaction of its own; the pages it
+  ;; freed are handed back after it (RECLAIM-STORE-PAGES).
+  (let ((keys (alexandria:ensure-list keys)))
+    (check-strings session-id ws)
+    (check-type limit (integer 1))
+    (unless (and keys (every #'stringp keys))
+      (error 'type-error :datum keys :expected-type '(or string (cons string list))))
+    (let ((deleted
+            (with-store-transaction (handle)
+              (apply #'sqlite:execute-non-query handle
+                     (format nil "delete from session_state_events where id in (
+                                    select e.id from session_state_events e
+                                     where e.session_id = ? and e.ws = ? and e.key in ~a
+                                       and e.id < (select max(n.id) from session_state_events n
+                                                    where n.session_id = e.session_id
+                                                      and n.ws = e.ws and n.key = e.key)
+                                       and e.id is not (select s.ver from session_state s
+                                                         where s.session_id = e.session_id
+                                                           and s.ws = e.ws and s.key = e.key)
+                                     order by e.id limit ?)"
+                             (in-list keys))
+                     session-id ws (append keys (list limit)))
+              (sqlite:execute-single handle "select changes()"))))
+      (when (plusp deleted)
+        (reclaim-store-pages))
+      (values deleted (= deleted limit)))))
 
 ;;; --- harness sections (session_state.zig:396-459, workspace_lane.zig:638) ----
 
@@ -343,6 +429,21 @@ TOKENS as over its context window."
       ceiling_tokens = max(excluded.ceiling_tokens,
                            coalesce(floor_tokens, 0)),
       updated_at = excluded.updated_at"))
+
+(defun retract-context-window-floor (provider-id model-id)
+  "Withdraw the floor recorded for (PROVIDER-ID, MODEL-ID): evidence against
+it outweighed it (OBSERVE-CONTEXT-WINDOW-REJECTION)."
+  ;; No-op without an open store, or without a row. => NIL.
+  (check-strings provider-id model-id)
+  (when (store-open-p)
+    (with-store-transaction (handle)
+      (sqlite:execute-non-query
+       handle
+       "update context_window_observations
+           set floor_tokens = null, updated_at = ?
+         where provider_id = ? and model_id = ?"
+       (iso-now) provider-id model-id)))
+  nil)
 
 (defun context-window-observation (provider-id model-id)
   "(values FLOOR CEILING) for (PROVIDER-ID, MODEL-ID) — either may be NIL,

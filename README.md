@@ -214,10 +214,10 @@ In `~/.nodecode/`: the config, your keys, every session, the cells and what the 
 <br>
 
 - Linux x86_64 with glibc 2.34 or newer: Ubuntu 22.04+, Debian 12+, RHEL 9+, Fedora 35+, Arch.
-- macOS 15+ on Apple Silicon, with Homebrew `openssl@3` and `zstd`.
+- macOS 11+ on Apple Silicon and macOS 10.15+ on Intel. No Homebrew needed: the build carries its own OpenSSL 3 and CA certificates.
 - Windows x86_64, with Git for Windows. No background gateway: run `nodecode serve` instead.
 
-No builds yet for arm64 Linux or Intel Macs. See [Current support](https://nodecode.ai/docs/support).
+No builds yet for arm64 Linux. See [Current support](https://nodecode.ai/docs/support).
 
 </details>
 
@@ -226,6 +226,20 @@ No builds yet for arm64 Linux or Intel Macs. See [Current support](https://nodec
 <br>
 
 An installed build updates itself by default; `nodecode update` moves to the latest release now, and `nodecode --version` names the build you run. To uninstall on Linux or macOS, run `nodecode gateway off`, then delete `~/.local/share/nodecode/` and `~/.local/bin/nodecode`. On Windows, delete `%LOCALAPPDATA%\Programs\nodecode\` and its user PATH entry. Delete `~/.nodecode/` only to remove your sessions, keys and definitions too. See [Updates](https://nodecode.ai/docs/updates).
+
+</details>
+
+<details>
+<summary><b>Packages, SDKs and editor plugins</b></summary>
+<br>
+
+- **Docker:** [Docker Hub (`foresightlabs/nodecode`)](https://hub.docker.com/r/foresightlabs/nodecode)
+- **Snapcraft:** [snapcraft.io/nodecode](https://snapcraft.io/nodecode) (`snap install nodecode`)
+- **Arch Linux (AUR):** [`nodecode-bin` on AUR](https://aur.archlinux.org/packages/nodecode-bin) (`yay -S nodecode-bin`)
+- **Vim / Neovim:** [`nodecode.vim` on vim.org](https://www.vim.org/scripts/script.php?script_id=6233) ([GitHub](https://github.com/nodecode-ai/nodecode-vim))
+- **Go SDK:** [`nodecode-go` on pkg.go.dev](https://pkg.go.dev/github.com/nodecode-ai/nodecode-go) ([GitHub](https://github.com/nodecode-ai/nodecode-go))
+- **Java / Kotlin SDK:** [`ai.nodecode:nodecode-java` on Maven Central](https://central.sonatype.com/artifact/ai.nodecode/nodecode-java) ([GitHub](https://github.com/nodecode-ai/nodecode-java))
+- **Community listings:** [CLiki](https://www.cliki.net/Nodecode) and [models.dev](https://models.dev/providers)
 
 </details>
 
@@ -242,7 +256,7 @@ just release     # pull the shipped cells, dump ./nodecode
 ./nodecode
 ```
 
-`just check` runs lint, the line-count ceiling, build and test. A source build doesn't update itself: pull and run `just release` again. To work on Nodecode itself, start with [docs/README.md](docs/README.md).
+`just check` runs lint, the docs check, build and test. A source build doesn't update itself: pull and run `just release` again. To work on Nodecode itself, start with [docs/README.md](docs/README.md).
 
 </details>
 
@@ -256,4 +270,4 @@ Run `/doctor`: it lists what is missing and prints a fix for each problem. To as
 
 <br>
 
-<sub>MIT; see [LICENSE](LICENSE). [NOTICE](NOTICE) carries the attribution for cl-tuition, which the terminal core builds on. The emblems are drawn in cells from other people's footage: the nautilus from video S2 of Barord et al., PLOS ONE 9(6): e100799, 2014, under CC BY 4.0, and John McCarthy from The Computer Chronicles, 1984, © Stewart Cheifet Productions. Every source is listed on [nodecode.ai/credits](https://nodecode.ai/credits).</sub>
+<sub>MIT; see [LICENSE](LICENSE). [NOTICE](NOTICE) carries the attribution for cl-tuition, which the terminal core builds on. The emblems are drawn in cells from other people's footage: the nautilus from video S2 of Barord et al., PLOS ONE 9(6): e100799, 2014, under CC BY 4.0, and John McCarthy from The Computer Chronicles, 1984, © Stewart Cheifet Productions. Every source is listed on [nodecode.ai/credits](https://nodecode.ai/credits). Also packaged on [Docker Hub](https://hub.docker.com/r/foresightlabs/nodecode), [Snapcraft](https://snapcraft.io/nodecode), [AUR](https://aur.archlinux.org/packages/nodecode-bin) and [vim.org](https://www.vim.org/scripts/script.php?script_id=6233), with official SDKs on [pkg.go.dev](https://pkg.go.dev/github.com/nodecode-ai/nodecode-go) and [Maven Central](https://central.sonatype.com/artifact/ai.nodecode/nodecode-java), listed on [CLiki](https://www.cliki.net/Nodecode) and archived on [Zenodo](https://zenodo.org/records/24610519) (`10.5281/zenodo.24610519`).</sub>

@@ -3,7 +3,7 @@
 #
 # release-check.sh releases a tag only when nodecode.asd declares its
 # version and main carries its commit. release-publish.sh's rehearsal takes
-# the three archives only with their sidecars and nothing else beside them,
+# the four archives only with their sidecars and nothing else beside them,
 # packs the Windows tar.zst, reaches the publish host only through a config of
 # its own run, and leaves no credential behind. No network and no real host:
 # ssh and gh are fakes, the site repository a local one.
@@ -51,14 +51,190 @@ grep -qF "[ \"\$minor\" -lt ${pack_floor#*.} ]" "$repo/tools/install/install.sh"
   || fail "install.sh's gate compares against another minor than ${pack_floor#*.}"
 say "README.txt, install.sh and pack.sh name one glibc floor, $pack_floor"
 
-# --- every script release.yml runs by path is executable in git ------------------
+# --- one macOS floor per Mac -----------------------------------------------------
+# A Mac build starts on its floor and later -- macOS 11 on Apple Silicon, 10.15
+# on Intel. sbcl/build.sh builds the SBCL runtime and openssl/build.sh the
+# OpenSSL the release carries for that floor, pack.sh and mac-build.sh refuse
+# a binary needing more, install.sh refuses a Mac below it, and README.txt
+# tells the reader: every one of them names the same two numbers.
+# floor_in FILE ARM VAR: what VAR is set to in FILE's `case' arm ARM.
+floor_in() {
+  awk -v arm="$2)" -v var="$3" '$1 == arm { on = 1 }
+    on { for (i = 1; i <= NF; i++) if (index($i, var "=") == 1) { print substr($i, length(var) + 2); exit } }
+    on && /;;/ { on = 0 }' "$1"
+}
+major_minor() { case "$1" in *.*) echo "$1" ;; ?*) echo "$1.0" ;; esac; }
+for cpu in arm64 x86_64; do
+  case "$cpu" in arm64) build_arm='*' ;; *) build_arm=x86_64 ;; esac
+  floors=''
+  for spec in "tools/release/pack.sh $cpu floor" "tools/release/mac-build.sh $cpu floor" \
+              "tools/build/sbcl/build.sh $build_arm floor" "tools/build/openssl/build.sh $cpu floor" \
+              "tools/install/install.sh $cpu macos_floor"; do
+    read -r file arm var <<<"$spec"
+    value="$(floor_in "$repo/$file" "$arm" "$var")"
+    [ -n "$value" ] || fail "$file names no macOS floor for $cpu"
+    floors="$floors $(major_minor "$value")"
+  done
+  # shellcheck disable=SC2086 # one word per file
+  set -- $floors
+  for f; do [ "$f" = "$1" ] || fail "the $cpu macOS floor is not one number:$floors (pack.sh, mac-build.sh, sbcl/build.sh, openssl/build.sh, install.sh)"; done
+  floor="$1"
+  readme_floor="${floor%.0}"
+  case "$cpu" in
+    arm64) grep -qF "Apple Silicon, macOS $readme_floor or newer" "$repo/tools/release/README.alpha.txt" ;;
+    x86_64) grep -qF "Intel, macOS $readme_floor or newer" "$repo/tools/release/README.alpha.txt" ;;
+  esac || fail "README.alpha.txt does not name the $cpu floor, macOS $readme_floor"
+  say "the $cpu Mac build starts on macOS $floor, in every file that says so"
+done
+
+# The OpenSSL a Mac release carries: the image is built against the prefix
+# mac-build.sh exports, pack.sh refuses a Mac build without it and copies what
+# tools/build/openssl/build.sh installs into lib/, and install.sh asks a Mac
+# for no Homebrew library.
+setting=NODECODE_BUILD_MAC_OPENSSL
+grep -qF "\"$setting\"" "$repo/src/lib/openssl.lisp" || fail "src/lib/openssl.lisp does not read $setting"
+grep -q "^export $setting=" "$repo/tools/release/mac-build.sh" || fail "mac-build.sh does not export $setting"
+grep -qF "\${$setting:-}" "$repo/tools/release/pack.sh" || fail "pack.sh does not read $setting"
+for file in lib/libcrypto.3.dylib lib/libssl.3.dylib cert.pem; do
+  grep -qF "$file" "$repo/tools/release/pack.sh" || fail "pack.sh does not carry $file"
+done
+if grep -n -E '(^|[^[:alnum:]])brew (re)?install|opt/(openssl@3|zstd)' "$repo/tools/install/install.sh"; then
+  fail 'install.sh still asks a Mac for a Homebrew library'
+fi
+# shellcheck disable=SC2016 # literal text in mac-build.sh
+grep -qF 'sandbox-exec -p "$bare_mac" /bin/sh "$sys/tools/install/install.sh"' "$repo/tools/release/mac-build.sh" \
+  || fail 'mac-build.sh does not run install.sh inside the Homebrew-hidden sandbox'
+say "a Mac release carries the OpenSSL the image was built against, install.sh asks for no Homebrew library, and mac-build.sh gates install.sh with Homebrew hidden"
+
+# The deployment target clang is handed is that floor as major.minor: 11.0 on
+# Apple Silicon, 10.15 on Intel (a floor that names its minor is one already;
+# a bare major gains .0). build.sh's and pack.sh's own Darwin blocks, run with
+# a fake uname. (Their text is matched and run as it is written: its $ is
+# meant literally, so the quotes below are single.)
+# shellcheck disable=SC2016
+darwin_block() { awk -v start="$2" '$0 == start { on = 1 } on { print } on && /^fi$/ { exit }' "$1"; }
+# shellcheck disable=SC2016
+sbcl_block="$(darwin_block "$repo/tools/build/sbcl/build.sh" 'if [ "$(uname -s)" = Darwin ]; then')"
+# shellcheck disable=SC2016
+pack_block="$(darwin_block "$repo/tools/release/pack.sh" 'if [ "$os" = darwin ]; then')"
+[ -n "$sbcl_block" ] && [ -n "$pack_block" ] || fail 'build.sh or pack.sh has no Darwin block that sets the floor'
+mkdir -p "$root/uname-bin"
+# shellcheck disable=SC2016
+printf '#!/bin/sh\ncase "$1" in -s) echo Darwin ;; -m) echo "$RELEASE_TEST_CPU" ;; esac\n' > "$root/uname-bin/uname"
+chmod 0755 "$root/uname-bin/uname"
+# shellcheck disable=SC2016
+for want in 'sbcl arm64 - 11 11.0' 'sbcl x86_64 - 10.15 10.15' 'sbcl arm64 14 14 14.0' 'sbcl x86_64 10.13 10.13 10.13' \
+            'pack arm64 - 11 11.0' 'pack x86_64 - 10.15 10.15'; do
+  read -r script cpu preset min target <<<"$want"
+  if [ "$script" = sbcl ]; then
+    got="$(env -i PATH="$root/uname-bin:/usr/bin:/bin" RELEASE_TEST_CPU="$cpu" \
+      sh -c "[ -z \"\$1\" ] || SBCL_MACOSX_VERSION_MIN=\$1; $sbcl_block"'
+      printf "%s %s\n" "$SBCL_MACOSX_VERSION_MIN" "$MACOSX_DEPLOYMENT_TARGET"' sh "${preset#-}")"
+  else
+    got="$(env -i PATH="$root/uname-bin:/usr/bin:/bin" bash -c "os=darwin arch=$cpu; $pack_block"'
+      printf "%s %s\n" "$floor" "$MACOSX_DEPLOYMENT_TARGET"')"
+  fi
+  [ "$got" = "$min $target" ] || fail "$script on $cpu (SBCL_MACOSX_VERSION_MIN $preset): floor and target are '$got', not '$min $target'"
+done
+say 'build.sh and pack.sh hand clang 11.0 on Apple Silicon and 10.15 on Intel'
+
+# minos is read as major.minor: the major alone took an Intel floor of 10.15
+# for 10, and would pass a binary that needs 10.16 or refuse 10.15 itself.
+# pack.sh and mac-build.sh hold the same reading, word for word.
+minos_fn="$(sed -n '/^minos_within() {$/,/^}$/p' "$repo/tools/release/pack.sh")"
+[ -n "$minos_fn" ] || fail 'pack.sh defines no minos_within'
+[ "$minos_fn" = "$(sed -n '/^minos_within() {$/,/^}$/p' "$repo/tools/release/mac-build.sh")" ] \
+  || fail 'pack.sh and mac-build.sh read a minos two ways'
+eval "$minos_fn"
+for pair in '10.15 10.15' '11.0 11' '11 11' '10.14 10.15' '10.15.7 10.15' '10.15 11' '9.0 10.15'; do
+  read -r m f <<<"$pair"
+  minos_within "$m" "$f" || fail "minos $m is refused under a floor of $f"
+done
+for pair in '11.0 10.15' '10.16 10.15' '12.0 11' '15.0 11' '26.0 11' 'x 11' '11.x 11'; do
+  read -r m f <<<"$pair"
+  if minos_within "$m" "$f"; then fail "minos $m passes a floor of $f"; fi
+done
+if minos_within '' 11; then fail 'a minos vtool never printed passes the floor'; fi
+say 'a minos is held to its floor as major.minor: 10.15 within 10.15 and 11.0 within 11, 11.0 on Intel and 12.0 on arm64 not'
+
+# --- pack-macos.sh: which Mac an arm asks, and what that Mac must be -------------
+# A call with REV and OUT alone is the Apple Silicon arm it always was; --arch
+# x86_64 (or NODECODE_MACOS_ARCH) is the Intel Mac's, its host the setting of
+# its own. A Mac that answers as the other kind is refused before anything is
+# sent. The fake ssh answers uname as told and refuses everything after it,
+# so a Mac that passes stops at the lock.
+mkdir -p "$root/mac-bin" "$root/mac-out"
+cat > "$root/mac-bin/ssh" <<'EOF'
+#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  case "$1" in -o) shift 2 ;; -*) shift ;; *) break ;; esac
+done
+printf '%s | %s\n' "$1" "$2" >> "$RELEASE_TEST_MAC_SSH"
+[ "$2" = 'uname -sm' ] || exit 1
+printf '%s\n' "$RELEASE_TEST_UNAME"
+EOF
+chmod 0755 "$root/mac-bin/ssh"
+: > "$root/no-publish-config"
+mac_pack() { # NAME VAR=VALUE... -- ARG...
+  local name="$1"; shift
+  local vars=()
+  while [ "$1" != -- ]; do vars+=("$1"); shift; done
+  shift
+  : > "$root/mac-ssh-$name"
+  env -u NODECODE_MACOS_HOST -u NODECODE_MACOS_INTEL_HOST -u NODECODE_MACOS_ARCH -u NODECODE_MACOS_BUILD_DIR PATH="$root/mac-bin:$PATH" \
+    NODECODE_PUBLISH_CONFIG="$root/no-publish-config" RELEASE_TEST_MAC_SSH="$root/mac-ssh-$name" "${vars[@]}" \
+    bash "$repo/tools/release/pack-macos.sh" "$@" > "$root/mac-out-$name" 2>&1
+}
+if mac_pack arm NODECODE_MACOS_HOST=arm-mac NODECODE_MACOS_INTEL_HOST=intel-mac RELEASE_TEST_UNAME='Darwin x86_64' -- HEAD "$root/mac-out"; then
+  fail 'the Apple Silicon arm took an Intel Mac'
+fi
+grep -q 'pack-macos: arm-mac is Darwin x86_64, not an Apple Silicon Mac' "$root/mac-out-arm" || fail "the Intel Mac was not refused by name: $(cat "$root/mac-out-arm")"
+[ "$(cat "$root/mac-ssh-arm")" = 'arm-mac | uname -sm' ] || fail "the Apple Silicon arm asked more than its Mac's uname: $(cat "$root/mac-ssh-arm")"
+for how in '--arch x86_64' '--arch=x86_64' 'NODECODE_MACOS_ARCH=x86_64 --'; do
+  # shellcheck disable=SC2086 # HOW is its words
+  case "$how" in
+    --arch*) set -- NODECODE_MACOS_HOST=arm-mac NODECODE_MACOS_INTEL_HOST=intel-mac -- $how ;;
+    *) set -- NODECODE_MACOS_HOST=arm-mac NODECODE_MACOS_INTEL_HOST=intel-mac $how ;;
+  esac
+  if mac_pack intel-wrong RELEASE_TEST_UNAME='Darwin arm64' "$@" HEAD "$root/mac-out"; then fail "the Intel arm ($how) took an Apple Silicon Mac"; fi
+  grep -q 'pack-macos: intel-mac is Darwin arm64, not an Intel Mac' "$root/mac-out-intel-wrong" \
+    || fail "the Apple Silicon Mac was not refused by name ($how): $(cat "$root/mac-out-intel-wrong")"
+  if mac_pack intel RELEASE_TEST_UNAME='Darwin x86_64' "$@" HEAD "$root/mac-out"; then fail "the Intel arm ($how) went past a lock it never took"; fi
+  grep -q 'pack-macos: taking /Users/Shared/nodecode-build/.lock on intel-mac failed' "$root/mac-out-intel" \
+    || fail "the Intel arm ($how) did not reach the Intel Mac's lock: $(cat "$root/mac-out-intel")"
+  ! grep -q arm-mac "$root/mac-ssh-intel" || fail "the Intel arm ($how) asked the Apple Silicon Mac: $(cat "$root/mac-ssh-intel")"
+done
+if mac_pack intel-unset NODECODE_MACOS_HOST=arm-mac RELEASE_TEST_UNAME='Darwin x86_64' -- --arch x86_64 HEAD "$root/mac-out"; then
+  fail 'the Intel arm ran with no NODECODE_MACOS_INTEL_HOST'
+fi
+grep -q 'NODECODE_MACOS_INTEL_HOST is not set' "$root/mac-out-intel-unset" || fail "the missing Intel host was not named: $(cat "$root/mac-out-intel-unset")"
+[ ! -s "$root/mac-ssh-intel-unset" ] || fail "the Intel arm with no host reached one: $(cat "$root/mac-ssh-intel-unset")"
+rc=0; mac_pack ppc NODECODE_MACOS_HOST=arm-mac -- --arch ppc HEAD "$root/mac-out" || rc=$?
+{ [ "$rc" = 2 ] && grep -q "the arch is arm64 or x86_64, not 'ppc'" "$root/mac-out-ppc"; } || fail "an unknown arch was not refused (rc $rc): $(cat "$root/mac-out-ppc")"
+[ -z "$(ls -A "$root/mac-out")" ] || fail "a refused Mac arm left files behind: $(ls -A "$root/mac-out")"
+say 'pack-macos.sh asks NODECODE_MACOS_HOST for Apple Silicon by default and NODECODE_MACOS_INTEL_HOST for --arch x86_64, and refuses the other kind of Mac'
+
+# --- every script a workflow runs by path is executable in git -----------------
 # 2522703 rewrote release-publish.sh 0644 and the next run's Publish answered
-# `Permission denied' (exit 126) before a line of it ran.
-while read -r script; do
+# `Permission denied' (exit 126) before a line of it ran. CI's jobs run theirs
+# the same way (tools/ci/ci-macos-intel.sh among them), and so do the scripts
+# that run one another by path: ci-macos-intel.sh runs ci-macos.sh, which runs
+# pack-macos.sh; `just tarball' runs pack.sh; release-publish.sh runs
+# publish.sh and pack-windows-zst.sh.
+for workflow in release.yml ci.yml; do
+  scripts="$(grep -o -E '(^|[ "])tools/[a-z0-9/-]+\.sh' "$repo/.github/workflows/$workflow" | tr -d ' "' | sort -u)"
+  [ -n "$scripts" ] || fail "$workflow runs no script by path, which this check no longer reads"
+  for script in $scripts; do
+    script_mode="$(git -C "$repo" ls-files -s -- "$script" | cut -d' ' -f1)"
+    [ "$script_mode" = 100755 ] || fail "$script is ${script_mode:-not} in git; $workflow runs it by path"
+  done
+done
+for script in tools/ci/ci-macos.sh tools/ci/ci-macos-intel.sh tools/release/pack-macos.sh \
+              tools/release/pack.sh tools/release/publish.sh tools/release/pack-windows-zst.sh; do
   script_mode="$(git -C "$repo" ls-files -s -- "$script" | cut -d' ' -f1)"
-  [ "$script_mode" = 100755 ] || fail "$script is $script_mode in git; release.yml runs it by path"
-done < <(grep -o -E '(^|[ "])tools/[a-z0-9/-]+\.sh' "$repo/.github/workflows/release.yml" | tr -d ' "' | sort -u)
-say 'every script release.yml runs by path is executable in git'
+  [ "$script_mode" = 100755 ] || fail "$script is ${script_mode:-not} in git; it is run by path"
+done
+say 'every script a workflow or another script runs by path is executable in git'
 
 # --- release-check.sh -----------------------------------------------------------
 # No real host is ever read: a pointer read goes to the .invalid host, or to
@@ -142,6 +318,7 @@ make_dist() {
   mkdir -p "$dist"
   printf 'linux tarball\n' > "$dist/nodecode-$label-x86_64-linux.tar.gz"
   printf 'mac tarball\n' > "$dist/nodecode-$label-arm64-darwin.tar.gz"
+  printf 'intel mac tarball\n' > "$dist/nodecode-$label-x86_64-darwin.tar.gz"
   python3 - "$dist/nodecode-$label-x86_64-windows.zip" <<'PY'
 import sys, zipfile
 with zipfile.ZipFile(sys.argv[1], 'w') as z:
@@ -164,7 +341,8 @@ rehearse() {
 
 make_dist
 rehearse || fail "the rehearsal failed: $(cat "$root/rehearse-out")"
-grep -q "^release-rehearsal-ok $label" "$root/rehearse-out" || fail 'the rehearsal did not say it passed'
+grep -q "^release-rehearsal-ok $label: all four archives" "$root/rehearse-out" || fail "the rehearsal did not say it passed: $(cat "$root/rehearse-out")"
+grep -q "^release: nodecode-$label-x86_64-darwin.tar.gz " "$root/rehearse-out" || fail 'the rehearsal did not check the Intel Mac tarball'
 [ -s "$dist/nodecode-$label-x86_64-windows.tar.zst" ] && [ -s "$dist/nodecode-$label-x86_64-windows.tar.zst.sha256" ] \
   || fail 'the Windows tar.zst and its sidecar were not packed beside the zip'
 grep -q "^-F .*/ssh_config pubhost test -d 'dl'" "$root/ssh" || fail "the host was not reached through the run's config: $(cat "$root/ssh")"
@@ -178,6 +356,16 @@ make_dist
 rm "$dist/nodecode-$label-arm64-darwin.tar.gz.sha256"
 if rehearse; then fail 'an archive without its sidecar was taken'; fi
 grep -q "nodecode-$label-arm64-darwin.tar.gz or its sidecar did not arrive" "$root/rehearse-out" || fail "the missing sidecar was not named: $(cat "$root/rehearse-out")"
+# The Intel Mac's tarball arrives like every other, held or not: a held
+# platform's job still builds it, and only publish.sh leaves it out.
+make_dist
+rm "$dist/nodecode-$label-x86_64-darwin.tar.gz.sha256"
+if rehearse; then fail 'an Intel Mac archive without its sidecar was taken'; fi
+grep -q "nodecode-$label-x86_64-darwin.tar.gz or its sidecar did not arrive" "$root/rehearse-out" || fail "the missing Intel sidecar was not named: $(cat "$root/rehearse-out")"
+make_dist
+rm "$dist/nodecode-$label-x86_64-darwin.tar.gz" "$dist/nodecode-$label-x86_64-darwin.tar.gz.sha256"
+if rehearse NODECODE_PUBLISH_SKIP_MACOS_INTEL=1; then fail 'a held Intel Mac stood in for its archive'; fi
+grep -q "nodecode-$label-x86_64-darwin.tar.gz or its sidecar did not arrive" "$root/rehearse-out" || fail "the missing Intel archive was not named: $(cat "$root/rehearse-out")"
 make_dist
 printf 'other\n' > "$dist/nodecode-$label-x86_64-linux.tar.gz"
 if rehearse; then fail 'an archive that disagrees with its sidecar was taken'; fi
@@ -276,7 +464,7 @@ say "a nightly builds main's newest green commit"
 nightly NODECODE_RELEASE_GREEN_TREES= || fail "a night with no green commit failed: $(cat "$root/check-out")"
 grep -qx 'skip=true' "$root/gh-output" || fail 'a night with no green commit was not skipped'
 grep -q "none of main's newest 50 commits has a green CI run" "$root/check-out" || fail "the red night was not said: $(cat "$root/check-out")"
-for platform in x86_64-linux arm64-darwin x86_64-windows; do
+for platform in x86_64-linux arm64-darwin x86_64-darwin x86_64-windows; do
   git -C "$work" rev-parse --short=9 "$second" > "$root/pointers/nightly-$platform"
 done
 nightly NODECODE_RELEASE_GREEN_TREES="$(tree_of "$second")" || fail 'the nightly check failed'
@@ -295,6 +483,15 @@ nightly NODECODE_PUBLISH_SKIP_WINDOWS=1 NODECODE_RELEASE_GREEN_TREES="$(tree_of 
 grep -qx 'skip=true' "$root/gh-output" || fail "a night with nothing new but a held Windows was built: $(cat "$root/check-out")"
 grep -q 'NODECODE_PUBLISH_SKIP_WINDOWS is set: nightly-x86_64-windows is held where it is, and not asked' "$root/check-out" \
   || fail "the held Windows was not said: $(cat "$root/check-out")"
+# The Intel Mac is asked like any platform, and held back it is not.
+printf 'heldmac01\n' > "$root/pointers/nightly-x86_64-darwin"
+nightly NODECODE_PUBLISH_SKIP_WINDOWS=1 NODECODE_RELEASE_GREEN_TREES="$(tree_of "$second")" || fail 'the nightly check holding Windows failed'
+grep -qx 'skip=false' "$root/gh-output" || fail 'a nightly the Intel Mac never got was skipped'
+nightly NODECODE_PUBLISH_SKIP_WINDOWS=1 NODECODE_PUBLISH_SKIP_MACOS_INTEL=1 NODECODE_RELEASE_GREEN_TREES="$(tree_of "$second")" \
+  || fail 'the nightly check holding Windows and the Intel Mac failed'
+grep -qx 'skip=true' "$root/gh-output" || fail "a night with nothing new but a held Intel Mac was built: $(cat "$root/check-out")"
+grep -q 'NODECODE_PUBLISH_SKIP_MACOS_INTEL is set: nightly-x86_64-darwin is held where it is, and not asked' "$root/check-out" \
+  || fail "the held Intel Mac was not said: $(cat "$root/check-out")"
 if check NODECODE_RELEASE_MODE=weekly; then fail 'an unknown mode was taken'; fi
 say 'a night with no green commit, or nothing new on every platform it ships, builds nothing'
 

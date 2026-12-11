@@ -355,8 +355,9 @@ So /models offers Cyber v1 twice: free (badged FREE), and paid from the plan or 
 provider models, and each configured provider's fetched listing
 (PROVIDER-MODELS-CACHE-ENTRY), merged and — when any provider is connected (CONNECTED-PROVIDER-IDS) —
 retained to the connected set (the Zig gateway_models_catalog pipeline:
-mergeConfiguredProviderModels fills a known row's missing context budget and
-appends unknown models; retainConfiguredProviders drops unconfigured lanes),
+mergeConfiguredProviderModels appends unknown models; retainConfiguredProviders
+drops unconfigured lanes), each row sized as a turn on it is (a configured
+window, then the listing's, then the catalog's),
 nodecode.ai's own (+OWN-PROVIDER+) first, then newest first (NEWER-MODEL-P)."
   ;; => plists (:provider :model :name :ctx), newest first, then one
   ;; (:provider :placeholder REASON) per provider whose listing failed.
@@ -381,15 +382,16 @@ nodecode.ai's own (+OWN-PROVIDER+) first, then newest first (NEWER-MODEL-P)."
            (by-pair (make-hash-table :test #'equal))
            (rows '())
            (placeholders '()))
-      (flet ((fold (provider model-id display ctx)
-               "Fold one (PROVIDER MODEL-ID) in: a known row only gains a
-missing context budget and a missing name; an unknown pair joins ROWS.
-DISPLAY is the model name when nonblank; provider names never fill it."
+      (flet ((fold (provider model-id display ctx &optional outranks)
+               "Fold one (PROVIDER MODEL-ID) in: a known row gains a missing
+name, and a missing context budget or, when OUTRANKS, CTX over the one it
+had; an unknown pair joins ROWS. DISPLAY is the model name when nonblank;
+provider names never fill it."
                (let* ((key (list (string-downcase provider) (string-downcase model-id)))
                       (name (and (stringp display) (plusp (length (nlk:trimmed display))) display))
                       (hit (gethash key by-pair)))
                  (if hit
-                     (setf (getf hit :ctx) (or (getf hit :ctx) ctx)
+                     (setf (getf hit :ctx) (if (and outranks ctx) ctx (or (getf hit :ctx) ctx))
                            (getf hit :name) (or (getf hit :name) name))
                      (setf (gethash key by-pair)
                            (car (push (list :provider provider :model model-id
@@ -411,13 +413,10 @@ DISPLAY is the model name when nonblank; provider names never fill it."
                                       (catalog-model-name entry)
                                       (let ((value (catalog-model-context entry)))
                                         (and value (plusp value) value))))))
-        (dolist (configured configured-models)
-          (fold
-           ;; Configured rows carry a codename, not a model display name.
-           (getf configured :provider-id)
-           (getf configured :model-id)
-           nil
-           (getf configured :context-window)))
+        ;; A row shows the window a turn on it budgets against
+        ;; (RESOLVE-MODEL-CAPABILITY): the operator's, then the provider's own
+        ;; listing, then the catalog's. So a listing's window outranks the
+        ;; catalog's, and the configured rows fold last, over both.
         (dolist (provider listable)
           (when-let (entry (provider-models-cache-entry provider))
             (dolist (model (getf entry :models))
@@ -426,10 +425,19 @@ DISPLAY is the model name when nonblank; provider names never fill it."
               (when (let ((kind (getf model :kind))) (or (null kind) (string-equal kind "chat")))
                 (fold provider (getf model :id)
                       (getf model :display)
-                      (getf model :context-window))))
+                      (getf model :context-window)
+                      t)))
             (when (and (getf entry :error) (null (getf entry :models)))
               (push (list :provider provider :placeholder (getf entry :error))
                     placeholders))))
+        (dolist (configured configured-models)
+          (fold
+           ;; Configured rows carry a codename, not a model display name.
+           (getf configured :provider-id)
+           (getf configured :model-id)
+           nil
+           (getf configured :context-window)
+           t))
         ;; A row no source above named or sized -- a relay's bare id
         ;; (claude-code, cline) that its own namespace never carries -- takes
         ;; the name most catalog namespaces give that id (the first in
@@ -1337,21 +1345,27 @@ replaced."
 (defun gateway-live-facts (state)
   "What the organism serving STATE's store says of itself — its build,
 when it started, the lines on its standing board — as the plist
-NLK:GATEWAY-REPORT reads, or NIL when it does not answer."
+NLK:GATEWAY-REPORT reads; (:UNANSWERED SECONDS) when it did not answer in
+SECONDS, NIL when it answered with a refusal."
   ;; One GET of the identity route under this home's operator token, bounded
   ;; in seconds: a state printed on a wedged gateway must cost the operator a
-  ;; moment, not half a minute.
+  ;; moment, not half a minute. A refusal is an answer -- the organism runs --
+  ;; and leaves the line as it was; no answer at all is what the line says:
+  ;; a frozen gateway read `serving' (2026-12-02).
   (when-let (port (nlk:gateway-state-owner-port state))
-    (ignore-errors
-     (let ((identity (gateway-http-session-request
-                      port :get "/api/gateway/identity" nil
-                      (gateway-configured-operator-token)
-                      :connect-timeout 2 :read-timeout 3)))
-       (list :version (json-value identity :string "version")
-             :binary (json-value identity :string "build")
-             :started-at (json-value identity :integer "started_at")
-             :notices (loop for notice across (json-array identity "notices")
-                            when (stringp notice) collect notice))))))
+    (let ((seconds 3))
+      (handler-case
+          (let ((identity (gateway-http-session-request
+                           port :get "/api/gateway/identity" nil
+                           (gateway-configured-operator-token)
+                           :connect-timeout 2 :read-timeout seconds)))
+            (list :version (json-value identity :string "version")
+                  :binary (json-value identity :string "build")
+                  :started-at (json-value identity :integer "started_at")
+                  :notices (loop for notice across (json-array identity "notices")
+                                 when (stringp notice) collect notice)))
+        (gateway-http-error () nil)
+        (error () (list :unanswered seconds))))))
 
 ;;; --- /context gathering -----------------------------------------------------
 ;;; The one place the shells and the headless surface turn live state plus
@@ -1766,7 +1780,8 @@ rests, both screens."
 
 (defun footer-identity (model)
   "The footer's provider/model identity => (values PROVIDER MODEL-ID STATE),
-STATE one of :CONFIGURED, :UNCONFIGURED (nothing chose the target) or
+STATE one of :CONFIGURED, :UNCONFIGURED (nothing chose the target),
+:FAILED (gateway connection failed before any target landed), or
 :PENDING (this shell has not learned its target yet). The gateway footer
 mirrors the turn binding (RUN's session-selection overlay)."
   ;; STATE is :UNCONFIGURED when nothing chose the target
@@ -1786,7 +1801,7 @@ mirrors the turn binding (RUN's session-selection overlay)."
   ;; this shell's target, and neither the process globals nor a stale answer
   ;; may stand in for it.
   (if (eq model.model-facts :unresolved)
-      (values nil nil :pending)
+      (values nil nil (if (eq model.sync-lifecycle :failed) :failed :pending))
       (let ((facts (gateway-model-facts model)))
         (values (getf facts :provider) (getf facts :model)
                 (if (getf facts :unconfigured) :unconfigured :configured)))))

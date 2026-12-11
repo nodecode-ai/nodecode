@@ -1060,6 +1060,48 @@ its dispatch keeping each frame for LINK-COMMANDS."
     (press model :tab)
     (is (equal "run the tests" (composer-value model)) "mid-turn")))
 
+(deftest status-row-draft-comes-in-pictured-with-its-blanks ()
+  ;; A row's draft is often a model's text: Tab puts it in the composer the
+  ;; way a paste comes in, each control as its Control Picture, so the box
+  ;; paints and the model is sent only what the person saw; its blanks stay,
+  ;; so a draft that starts with one is still a prompt on Enter.
+  (with-frame-model (model 100 30 :session-id "here")
+    (setf (nle::status-rows-shown model)
+          `((:text "next" :draft ,(format nil "~a[31mred~a]8;;https://example.com~a\\x"
+                                          #\Escape #\Escape #\Escape))))
+    (press model :tab)
+    (is (not (find #\Escape (composer-value model))) "no ESC in the composer")
+    (is (search (format nil "~a[31mred" (code-char #x241B)) (composer-value model)) "its picture"))
+  (with-frame-model (model 100 30 :session-id "here")
+    (let ((sent '()))
+      (with-stubbed-fdefinition (nle::start-composer-turn (m text) (push text sent))
+        (setf (nle::status-rows-shown model) '((:text "next" :draft " !important")))
+        (press model :tab)
+        (is (equal " !important" (composer-value model)) "its leading blank")
+        (press model :enter)
+        (is (null (nle::chat-model-dialog model)) "no command view")
+        (is (= 1 (length sent)) "sent as a prompt")))))
+
+(deftest command-draft-effect-comes-in-pictured-with-its-blanks ()
+  ;; A command's answer may set, insert or append a draft (:draft TEXT
+  ;; :how ...), often a model's text: it comes in as a paste and a row's draft
+  ;; do, each control as its Control Picture, its blanks kept.
+  (flet ((answer (how)
+           ;; The draft is ESC [31m, then " red ", as JSON carries it.
+           (nle::decode-json
+            (format nil "{\"effects\":[{\"draft\":\"\\u001b[31m red \",\"how\":\"~a\"}]}"
+                    how)))
+         (pictured (text) (format nil "~a[31m~a" (code-char #x241B) text)))
+    (dolist (how '("set" "insert" "append"))
+      (with-frame-model (model 100 30 :session-id "here")
+        (nle::editor-insert (nle::chat-model-editor model) "ab")
+        (nle::perform-answer-effects model (answer how))
+        (let ((value (composer-value model)))
+          ;; how names which way the draft went in; the box must hold no ESC
+          ;; and the draft's own blanks.
+          (is (not (find #\Escape value)) how)
+          (is (search (pictured " red ") value) how))))))
+
 (deftest status-row-run-line-is-run-by-tab-as-a-bound-chord-runs-it ()
   ;; A row that offers a slash line runs it on the key, the way a chord
   ;; keybinds.json binds runs its line; a row of another session offers
@@ -2462,6 +2504,31 @@ facts, so the elapse reads between them."
       ;; Under the answer.
       (is (< (position "answered" rows :key #'nle::transcript-row-text :test #'equal)
              (position line rows))))))
+
+(deftest a-round-that-fell-back-keeps-a-line-naming-both-models (with-temp-store ())
+  ;; The footer names the session's own model and the finish divider rests
+  ;; hidden: a round the failover chain moved answered as if the picked model
+  ;; had. The fact reaches a shell, live and replayed, and the turn keeps one
+  ;; line on it where it moved, above the answer the next model gave.
+  (is (not (nlk:event-kind-replay-suppressed-p nlk::+kind-provider-fallback+)))
+  (ensure-durable-session "fallback-rest")
+  (with-durable-turn (turn "fallback-rest" :input "q" :complete t)
+    (nlk:record-provider-fallback turn :from-provider "anthropic" :from-model "claude-opus"
+                                       :to-provider "deepseek" :to-model "deepseek-flash"
+                                       :reason "refusal")
+    (nlk:record-assistant-message turn (nlk:json-object "role" "assistant" "content" "answered")))
+  (let* ((rows (nle::transcript-rows (nle::fold-log :session-id "fallback-rest")))
+         (line (find-if (lambda (row) (search "Fell back" (nle::transcript-row-text row))) rows)))
+    (is-present line "the turn keeps its fallback line"
+      (is (equal "• Fell back from claude-opus to deepseek-flash (refusal)"
+                 (nle::transcript-row-text line)))
+      (is (not (nle::redundant-finish-divider-p line)) "it shows where the divider hides")
+      (is (< (position line rows) (position "answered" rows :key #'nle::transcript-row-text :test #'equal)) "above the answer the next model gave")))
+  ;; One model name on two providers names the providers, or it would read as
+  ;; a model falling back to itself.
+  (is (equal "• Fell back from openrouter/glm-5 to zai/glm-5 (outage)"
+             (nle::fallback-line-text "openrouter" "glm-5" "zai" "glm-5" "outage"))))
+
 (deftest context-eviction-folds-divider-and-dims (with-temp-store ())
   ;; S2: /evict must leave transcript evidence — the Zig context divider
   ;; rests at the boundary and the evicted region above it renders dim.
@@ -5098,6 +5165,26 @@ and the DELIVERY its handler declares."
                  (";; stdio severed: pid" "the log stamps which run's bytes follow")))
               (t (is (equal (first before) (first inside)))
                  (is (equal (second before) (second inside)))))))))
+
+#-win32
+(deftest severed-stdio-creates-missing-log-directory ()
+  ;; First launch paints before the organism creates the home folder: severance
+  ;; ensures the log's parent exists once a controlling terminal is present.
+  (labels ((identity-of (stat) (cons (sb-posix:stat-dev stat) (sb-posix:stat-ino stat)))
+           (fd-identity (fd) (identity-of (sb-posix:fstat fd))))
+    (let ((tty-p (ignore-errors (sb-posix:close (sb-posix:open "/dev/tty" sb-posix:o-rdwr)) t)))
+      (with-temp-directory (dir "sever-fresh")
+        (let ((log (merge-pathnames "first-launch/history.db.stdio.log" dir))
+              (before (fd-identity 2))
+              (inside nil))
+          (nle::call-with-severed-stdio
+           log (lambda () (setf inside (fd-identity 2))))
+          (is (equal before (fd-identity 2)) "fd 2 is restored on unwind")
+          (cond (tty-p
+                 (is (probe-file log) "creates the missing log folder and file")
+                 (is (equal (identity-of (sb-posix:stat (uiop:native-namestring log))) inside) "severs fd 2 onto the new log"))
+                (t (is (null (probe-file log)) "without a controlling terminal, creates nothing")
+                   (is (equal before inside) "and leaves fd 2 alone"))))))))
 
 #-win32
 (deftest an-exec-inside-severed-stdio-hands-its-successor-the-terminal ()

@@ -228,12 +228,9 @@ from the ones COLLECT-DURING-WAIT hid inside provider wait."
            ;; the composer, or its slash line runs as a bound chord's does.
            ((and (model-key-matches-p model :accept-suggestion key mod)
                  (when-let (row (status-row-action model))
-                   (if-let (draft (getf row :draft))
-                     (progn (editor-insert (chat-model-editor model) draft)
-                            (reset-history-navigation model)
-                            t)
-                     (return-from update
-                       (values model (run-bound-slash-line model (getf row :run))))))))
+                   (if (getf row :draft)
+                     (progn (take-status-row model row) t)
+                     (return-from update (values model (take-status-row model row)))))))
 
            ;; Prompt history recall: Up at the end of the text walks older
            ;; prompts, Down walks back toward the stashed draft. Each helper
@@ -709,7 +706,8 @@ Segments are the one authority for text, color, clipping and target ranges."
   (multiple-value-bind (raw-provider raw-model state) (footer-identity model)
     (let* ((provider (json-value raw-provider :text))
            (model-id (json-value raw-model :text))
-           (placeholder (cond ((eq state :pending) "setting up…")
+           (placeholder (cond ((eq state :failed) "disconnected")
+                              ((eq state :pending) "setting up…")
                               ((and (chat-model-setup-walk model) (chat-model-dialog model)
                                     (or (eq state :unconfigured) (not (or provider model-id))))
                                "setting up…")
@@ -789,8 +787,13 @@ composer is empty: the first drawn row that has one, else NIL."
   "Do what ROW, a status row with an action, says: put its :DRAFT in the
 composer, or run its :RUN line as if typed. => the command to run after the
 update, or NIL."
+  ;; A row's draft is often a model's text: it comes in pictured as a paste
+  ;; does (keys.lisp PICTURED-TEXT), a control never raw in the box or the
+  ;; turn, but with its blanks, so ` !important' stays a prompt.
   (if-let (draft (getf row :draft))
-    (progn (editor-insert (chat-model-editor model) draft) nil)
+    (progn (editor-insert (chat-model-editor model) (pictured-text draft))
+           (reset-history-navigation model)
+           nil)
     (run-bound-slash-line model (getf row :run))))
 
 (defun status-row-hint-segs (model row)
@@ -1001,7 +1004,9 @@ before its verb: Enter runs its line with the text, Esc puts it away."
          (hint (or hint (and status (not under))))
          ;; Ghost text: the top suggestion's remainder, dim, after the
          ;; cursor (the caret sits at the end whenever a ghost exists).
-         (ghost (composer-ghost-remainder model)))
+         (ghost (composer-ghost-remainder model))
+         ;; The tokens a cell's lane opens, per visible row (composer-lanes.lisp).
+         (lane-spans (and typed (composer-visible-lane-spans model))))
     (labels ((row (cols &rest segs)
                ;; The one composer row painter: SEGS laid down left to right
                ;; over the box fill, then the fill out to COLS — the docked
@@ -1026,7 +1031,18 @@ before its verb: Enter runs its line with the text, Esc puts it away."
                                             (make-string (composer-text-indent height)
                                                          :initial-element #\Space)
                                             line)
-                         :tone run-tone)))
+                         :tone run-tone))
+             (typed-run (line index)
+               ;; A typed row: one run, or cut where a lane's tokens paint.
+               (let ((spans (nth index lane-spans))
+                     (first t))
+                 (if (null spans)
+                     (list (run line))
+                     (lane-span-segs line spans
+                                     (lambda (text span-tone)
+                                       (if (shiftf first nil)
+                                           (run text (or span-tone tone))
+                                           (make-seg :text text :tone (or span-tone tone)))))))))
       (if (shell-footer-p height)
           (bind ((side (concatenate 'string (blank-frame-row 1 bg)
                                     (if steering
@@ -1059,9 +1075,10 @@ before its verb: Enter runs its line with the text, Esc puts it away."
                                                      ;; cut to the room the row leaves.
                                                      ((and ghost
                                                            (= index (1- visible-count)))
-                                                      (list (run line) (make-seg :text ghost :tone :muted
-                                                                                 :dim t)))
-                                                     (t (list (run line)))))
+                                                      (append (typed-run line index)
+                                                              (list (make-seg :text ghost :tone :muted
+                                                                              :dim t))))
+                                                     (t (typed-run line index))))
                                  ;; a held status under the draft
                                  (mapcar (lambda (line) (list (run line hint-tone))) under)
                                  (list (pad below "below")))
@@ -1079,7 +1096,9 @@ before its verb: Enter runs its line with the text, Esc puts it away."
                                                 (keyed (composer-box-width width) segs keys))
                                                (t (apply #'row (composer-box-width width) segs)))
                                          right))))
-          (list (row width (run (first ta-lines) (if hint hint-tone tone))))))))
+          (list (if hint
+                        (row width (run (first ta-lines) hint-tone))
+                        (apply #'row width (typed-run (first ta-lines) 0))))))))
 
 ;;; --- the frame guard --------------------------------------------------------
 ;;; The renderer boundary's check of the display authority's contract

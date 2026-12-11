@@ -181,7 +181,16 @@ a live owner of its store, else NIL."
 (defun json-object-file (path)
   "The JSONC file at PATH as a hash table, or NIL: absent, unreadable, or
 not an object."
-  (let ((object (ignore-errors (nlk:decode-json (normalize-jsonc (read-text path))))))
+  ;; Strict JSON files (manifests, markers, listings) decode straight from raw
+  ;; octets with no UTF-8 round-trip or JSONC scan; files with comments or
+  ;; trailing commas fall back to NORMALIZE-JSONC.
+  (let* ((octets (file-octets path))
+         (object (and octets
+                      (handler-case (nlk:decode-json octets)
+                        (json-refusal ()
+                          (ignore-errors
+                            (nlk:decode-json (normalize-jsonc (utf-8-text octets)))))
+                        (error () nil)))))
     (and (hash-table-p object) object)))
 
 (defun read-manifest (home)

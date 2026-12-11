@@ -1,0 +1,51 @@
+---
+title: Claude Code with Cyber v1
+rail: Claude Code
+summary: "Running Claude Code natively on Cyber v1 over Anthropic /v1/messages: the five environment variables, prompt cache math, and zero proxy setup."
+---
+
+[Claude Code](https://code.claude.com/docs) speaks Anthropic Messages (`/v1/messages`). Cyber v1 implements `/v1/messages` natively at `https://api.nodecode.ai`, so Claude Code calls an [abliterated DeepSeek V4.1 Flash](https://nodecode.ai/abliterated) model directly with no translation proxy, full thinking blocks, and native tool calls.
+
+## Point Claude Code at Cyber v1
+
+Create an API key on [nodecode.ai/account/keys](https://nodecode.ai/account/keys) and export the five environment variables before launching `claude`:
+
+```sh
+export ANTHROPIC_BASE_URL="https://api.nodecode.ai"
+export ANTHROPIC_AUTH_TOKEN="sk-nc-..."
+export ANTHROPIC_MODEL="nodecode-cyber-v1"
+export ANTHROPIC_DEFAULT_SONNET_MODEL="nodecode-cyber-v1"
+export ANTHROPIC_DEFAULT_HAIKU_MODEL="nodecode-cyber-v1"
+export ANTHROPIC_DEFAULT_OPUS_MODEL="nodecode-cyber-v1"
+
+claude
+```
+
+`ANTHROPIC_BASE_URL` takes the apex without `/v1` because Claude Code appends `/v1/messages` itself. Setting the Sonnet, Haiku, and Opus defaults keeps subagents and background compaction routed to `nodecode-cyber-v1` instead of trying to reach Anthropic directly.
+
+## Persisting the configuration
+
+To keep the settings across shells without overwriting your normal Anthropic credentials, add a shell alias or store them in `~/.claude/settings.json`:
+
+```json
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://api.nodecode.ai",
+    "ANTHROPIC_AUTH_TOKEN": "sk-nc-...",
+    "ANTHROPIC_MODEL": "nodecode-cyber-v1",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "nodecode-cyber-v1",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "nodecode-cyber-v1",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "nodecode-cyber-v1"
+  }
+}
+```
+
+## Prompt caching and cost
+
+Long Claude Code sessions re-read 90% to 97% of the same repository and tool prefix on every turn. Cyber v1 bills [cached input at $0.009 per 1M tokens](pricing.mdx#what-a-call-costs) ($0.33 uncached input, $1.32 output, and 50% off every token Sat-Sun Europe/Amsterdam time) with a 1,048,576-token context window.
+
+See the measured 45-request session breakdown in [Claude Code with DeepSeek](https://nodecode.ai/research/claude-code-deepseek) and our [uncensored LLM API comparison](https://nodecode.ai/uncensored-llm-api).
+
+## Privacy
+
+Prompts and tool outputs run in volatile memory only under Foresight Labs (Netherlands, EU) with per-organization HMAC `cache_salt` isolation and 30-minute idle KV cache expiry. Full invariants are documented on [nodecode.ai/zero-data-retention](https://nodecode.ai/zero-data-retention).

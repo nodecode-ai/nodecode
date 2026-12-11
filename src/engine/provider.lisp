@@ -541,8 +541,8 @@ calls and answers in text alone."
   "The fields of a catalog provider any reader asks for; the rest are dropped.")
 
 (defparameter *catalog-model-fields*
-  '("name" "limit" "limits" "modalities" "reasoning" "reasoning_options" "release_date" "tool_call"
-    "cost")
+  '("name" "family" "limit" "limits" "modalities" "reasoning" "reasoning_options" "release_date"
+    "tool_call" "cost")
   "The fields of a models.dev model that DECODE-MODELS-CATALOG reads.")
 
 (defun catalog-member-p (path)
@@ -555,9 +555,19 @@ catalog keeps: a provider's *CATALOG-PROVIDER-FIELDS*, a model's
            (member (first path) *catalog-model-fields* :test #'string=)))
     (t t)))
 
-(defun decode-models-catalog (octets &aux (shared (make-hash-table :test 'equal)))
+;;; The family models.dev files a model under ("deepseek-flash",
+;;; "claude-opus") is a fact CATALOG-MODEL has no slot for, and a running image
+;;; cannot grow a structure a slot: each decoded catalog hangs its own table of
+;;; them beside its root, so they go when that catalog does.
+(nlk:define-side-table catalog-families (:weakness :key :synchronized t)
+  "For a decoded models.dev root, an EQ table from each CATALOG-MODEL it holds
+to the family models.dev files it under (MODELS-CATALOG-FAMILY).")
+
+(defun decode-models-catalog (octets &aux (shared (make-hash-table :test 'equal))
+                                          (families (make-hash-table :test 'eq)))
   "The models.dev catalog in OCTETS, each provider kept to
-*CATALOG-PROVIDER-FIELDS* and each of its models a CATALOG-MODEL."
+*CATALOG-PROVIDER-FIELDS* and each of its models a CATALOG-MODEL, its
+families in CATALOG-FAMILIES."
   ;; Decoded through KEEP and REVIVE (DECODE-JSON): the fields no reader asks
   ;; for are passed over, and each model is its CATALOG-MODEL the moment its
   ;; object closes. If decoded whole and compacted after, the document would
@@ -568,24 +578,32 @@ catalog keeps: a provider's *CATALOG-PROVIDER-FIELDS*, a model's
     ;; Prices read as doubles on whichever thread refreshes the catalog: only
     ;; the launch thread binds the format, and a single-float 0.003 is off in
     ;; its eighth digit.
-    (let ((*read-default-float-format* 'double-float))
-     (nlk:decode-json
-     octets
-     :keep #'catalog-member-p
-     :revive (lambda (path entry)
-               (if (and (= 3 (length path)) (string= (second path) "models") (hash-table-p entry))
-                   (make-catalog-model
-                    (json-value entry :text "name")
-                    (catalog-limit entry "context" "input" "context_input")
-                    (catalog-limit entry "output")
-                    (shared (json-value entry :array "modalities" "input"))
-                    (shared (json-value entry :array "modalities" "output"))
-                    (shared (catalog-effort-levels entry))
-                    (json-value entry :boolean "reasoning")
-                    (json-value entry :text "release_date")
-                    (json-value entry :boolean "tool_call")
-                    (shared (catalog-price entry)))
-                   entry))))))
+    (let* ((*read-default-float-format* 'double-float)
+           (root
+             (nlk:decode-json
+              octets
+              :keep #'catalog-member-p
+              :revive (lambda (path entry)
+                        (if (and (= 3 (length path)) (string= (second path) "models") (hash-table-p entry))
+                            (let ((model (make-catalog-model
+                                          (json-value entry :text "name")
+                                          (catalog-limit entry "context" "input" "context_input")
+                                          (catalog-limit entry "output")
+                                          (shared (json-value entry :array "modalities" "input"))
+                                          (shared (json-value entry :array "modalities" "output"))
+                                          (shared (catalog-effort-levels entry))
+                                          (json-value entry :boolean "reasoning")
+                                          (json-value entry :text "release_date")
+                                          (json-value entry :boolean "tool_call")
+                                          (shared (catalog-price entry))))
+                                  (family (json-value entry :text "family")))
+                              (when family
+                                (setf (gethash model families) (shared family)))
+                              model)
+                            entry)))))
+      (when (hash-table-p root)
+        (setf (catalog-families root) families))
+      root)))
 
 (defun models-catalog-table ()
   "The parsed models.dev root object, memoized on (path, size, mtime); NIL
@@ -733,6 +751,16 @@ namespace carries one, else the first namespace in provider-id order."
   (let ((rows (models-catalog-rows (or model-id ""))))
     (or (cdr (find provider rows :key #'car :test #'equal))
         (cdr (first rows)))))
+
+(defun models-catalog-family (model-id &optional provider &aux (root (models-catalog-table)))
+  "The family models.dev files MODEL-ID under (\"deepseek-flash\"), read from
+the row MODELS-CATALOG-ENTRY lands on for PROVIDER; NIL where no row is, or
+the row names none."
+  ;; A model a seller renames keeps its family: nodecode-cyber-v1 is filed
+  ;; under deepseek-flash, though its id spells no DeepSeek.
+  (let ((families (and (hash-table-p root) (catalog-families root)))
+        (entry (models-catalog-entry model-id provider)))
+    (and families entry (values (gethash entry families)))))
 
 (defun catalog-limit (entry &rest keys)
   "The first of KEYS ENTRY carries as an integer, within limit then limits —
@@ -974,12 +1002,18 @@ from PROVIDER's own cached listing -- NIL where no source answers."
      ;; window it never had, because the learned floor can only ratchet to
      ;; what the eviction trigger sends. NIL disables the trigger; the
      ;; provider's own rejection teaches the ceiling (CONTEXT-WINDOW-BELIEF).
-     ;; The provider's own listing comes last: a model it ships today, which
-     ;; no catalog carries yet, still has its window (Anthropic's
-     ;; max_input_tokens).
+     ;; The provider's own listing outranks the catalog: it is the endpoint
+     ;; naming the window it serves (vLLM's max_model_len, Anthropic's
+     ;; max_input_tokens), where models.dev is a third party's snapshot and,
+     ;; for a provider it has no namespace for, another seller's row
+     ;; (MODELS-CATALOG-ENTRY). A vLLM serving gpt-oss-120b at 131072 was
+     ;; sized by the first reseller's 40000 and evicted at 34k (#647). A
+     ;; listing past its TTL still speaks for this base_url, which no catalog
+     ;; row does; the catalog sizes what the listing does not, a model it
+     ;; does not list or lists with no window.
      :context-tokens (or operator
-                         (and entry (catalog-model-context entry))
-                         (listed-context-window model-id provider))
+                         (listed-context-window model-id provider)
+                         (and entry (catalog-model-context entry)))
      :context-tokens-operator-p (and operator t)
      :output-limit (or (getf override :output-limit)
                        (and entry (catalog-model-output entry)))
@@ -1046,31 +1080,76 @@ measured, ceilings are estimates)."
    config.context-tokens
    config.context-tokens-operator-p))
 
+(defun observe-context-window-rejection (config estimate)
+  "Record the server's context rejection of a request estimated at ESTIMATE
+tokens under CONFIG as a ceiling, retracting first a floor that claims more
+than the model's declared window and that this rejection falls beneath."
+  ;; A floor is proof only as far as the usage it was read from counted one
+  ;; request: a lane that reports a whole inner loop's usage as one round's
+  ;; writes a floor no request ever reached (agy's summed turn wrote 2.5M for
+  ;; a 1M model), and the floor outranks every ceiling, so it would stand for
+  ;; good. A floor over the declared window that the server itself then
+  ;; refuses a smaller request against has the catalog and the server both
+  ;; against it, and the rejection takes its place. A floor inside the
+  ;; declared window keeps outranking estimate-grade ceilings, as it did, and
+  ;; an operator window or an unknown one leaves the floor alone.
+  (when (nlk:store-open-p)
+    (let ((provider config.provider) (model config.model) (declared config.context-tokens))
+      (when (and (stringp provider) (stringp model)
+                 (integerp declared) (not config.context-tokens-operator-p))
+        (let ((floor (nlk:context-window-observation provider model)))
+          (when (and floor (> floor declared) (< estimate floor))
+            (nlk:retract-context-window-floor provider model))))
+      (nlk:observe-context-window-ceiling provider model estimate))))
+
 ;;; --- the measured prompt -----------------------------------------------------
 ;;; ESTIMATE-JSON-TOKENS is chars/4, and characters are not what the server
 ;;; counts. Every round the server processes reports the prompt as it counted
-;;; it (the usage on the stream's completion: input + cached), and that count
-;;; is what the eviction trigger and the output cap ride: the newest round's
-;;; measured prompt over the chars/4 estimate of that same request is the
-;;; ratio every estimate of the next request is scaled by, so a request that
-;;; has not changed estimates at exactly what the server counted, and only
-;;; what was added since is sized from characters. The newest measurement
-;;; replaces the last, unsmoothed and unbounded: a reasoning item replayed by
-;;; reference is invisible to characters and grows the true ratio every round.
-;;; DeepSeek's encrypted_content is a ~38-character handle the server expands
-;;; to the reasoning it stands for; the EWMA clamped at 3.0 that stood here
-;;; held the trigger at three times the characters. In-image only,
-;;; deliberately: the ratio is measured again every round, and durable state
-;;; should carry the window (a fact), not the estimator's error (a parameter).
+;;; it (the usage on the stream's completion: input + cached + written to the
+;;; cache, the three disjoint), and that count is what the eviction trigger
+;;; and the output cap ride: a round's measured prompt over the chars/4
+;;; estimate of that same request is the ratio every estimate of the next
+;;; request is scaled by, so a request that has not changed estimates at about
+;;; what the server counted, and only what was added since is sized from
+;;; characters.
+;;;
+;;; One round is evidence, not the truth. A lane that reports a whole inner
+;;; loop's usage as one round's measured 168x its estimate, and a cache-write
+;;; round read without its written share measured 0.013x (input 2, read 2012,
+;;; written 150000): taken whole, either one sized every later request of the
+;;; model wrong by two orders of magnitude, the first refusing them before
+;;; they were sent (PROVIDER-NO-OUTPUT-ROOM), the second evicting nothing
+;;; until the server refused them. So each observation is clamped into
+;;; *CONTEXT-ESTIMATE-RATIO-BOUNDS* -- no tokenizer the lanes reach counts
+;;; under half or over four times chars/4 (Claude 1.19x p50, 1.62x p99;
+;;; Gemini 1.98x) -- and blended into the standing ratio by
+;;; *CONTEXT-ESTIMATE-BLEND*, so one odd round moves the ratio part of the way
+;;; and the next ordinary rounds pull it back. A model's first observation is
+;;; taken whole (clamped): there is nothing to blend it with, and a denser
+;;; tokenizer is matched from its first answer. A reasoning item replayed by
+;;; reference (DeepSeek's ~38-character encrypted_content, which the server
+;;; expands to the reasoning it stands for) grows the true ratio round by
+;;; round, and the blend follows it a round behind, up to the upper bound;
+;;; past it the window's own rejection takes over (the overflow arm in
+;;; CALL-PROVIDER, and the ceiling it records). In-image only, deliberately:
+;;; the ratio is measured again every round, and durable state should carry
+;;; the window (a fact), not the estimator's error (a parameter).
 
-;;; Every touch below is one GETHASH or one SETF of one entry -- never a
-;;; read-modify-write -- so the table's own synchronization is the whole mutual
-;;; exclusion this needs, and the turn threads that measure share it with the
-;;; render thread that reads without a lock of their own.
+(defparameter *context-estimate-ratio-bounds* '(0.5d0 . 4.0d0)
+  "The least and the most one round's measured/estimated ratio is believed:
+an observation outside them counts as the nearer bound.")
+
+(defparameter *context-estimate-blend* 0.5d0
+  "The weight a round's clamped ratio carries against the standing one.")
+
+;;; A read is one GETHASH, so the render thread reads without a lock of its
+;;; own; the blend reads the standing ratio and writes the new one under the
+;;; table's lock, so two turn threads measuring the same model at once never
+;;; lose one of the two rounds.
 (defvar *context-estimate-calibration*
   (make-hash-table :test #'equal :synchronized t)
-  "\"provider/model\" -> the newest round's measured prompt tokens over its
-estimated tokens.")
+  "\"provider/model\" -> the measured/estimated prompt ratio, the rounds'
+clamped observations blended.")
 
 (defun context-estimate-ratio (provider model)
   "The measured/estimated ratio for (PROVIDER, MODEL), 1.0 until observed."
@@ -1079,13 +1158,31 @@ estimated tokens.")
       1.0d0))
 
 (defun observe-context-estimate (provider model estimated measured)
-  "Take one round's MEASURED prompt tokens, the server's own count, over its
-ESTIMATED count as the (PROVIDER, MODEL) ratio, replacing the last."
+  "Fold one round's MEASURED prompt tokens, the server's own count, over its
+ESTIMATED count into the (PROVIDER, MODEL) ratio: clamped into
+*CONTEXT-ESTIMATE-RATIO-BOUNDS*, taken whole as the model's first, else
+blended into the standing ratio by *CONTEXT-ESTIMATE-BLEND*. => the ratio
+now standing, or NIL when the counts measure nothing."
   (when (and (stringp provider) (stringp model)
              (integerp estimated) (plusp estimated)
              (integerp measured) (plusp measured))
-    (setf (gethash (format nil "~a/~a" provider model) *context-estimate-calibration*)
-          (/ (float measured 1.0d0) estimated))))
+    (let* ((table *context-estimate-calibration*)
+           (key (format nil "~a/~a" provider model))
+           (bounds *context-estimate-ratio-bounds*)
+           (observed (max (car bounds) (min (cdr bounds) (/ (float measured 1.0d0) estimated))))
+           (weight *context-estimate-blend*))
+      (sb-ext:with-locked-hash-table (table)
+        (let ((standing (gethash key table)))
+          (setf (gethash key table)
+                (if standing
+                    (+ (* weight observed) (* (- 1 weight) standing))
+                    observed)))))))
+
+(defun forget-context-estimate (provider model)
+  "Drop the (PROVIDER, MODEL) ratio: its estimates read chars/4 again until a
+round the server answers measures it anew."
+  (when (and (stringp provider) (stringp model))
+    (remhash (format nil "~a/~a" provider model) *context-estimate-calibration*)))
 
 ;;; Under it the request cannot answer — every token of the window is prompt —
 ;;; and the only reply it can produce is a finish_reason=length with nothing
@@ -1225,6 +1322,27 @@ outranks the capability-derived shrink-to-fit; NIL when neither source knows."
      (round (* (compiled-context-estimated-tokens context)
                (context-estimate-ratio config.provider config.model))))))
 
+(defun forget-calibration-filling-window (context &aux (config context.provider-config)
+                                                        (ratio (context-estimate-ratio
+                                                                config.provider config.model)))
+  "When CONTEXT's request leaves an answer room at its own chars/4 estimate,
+so only the measured ratio scaling it up fills the window, forget that ratio
+and => it; else NIL."
+  ;; The ratio is measured again only after a round the server answered, and a
+  ;; round refused before it is sent is never answered: a ratio that fills the
+  ;; window on its own would refuse every later request of the model, in every
+  ;; session, until the image restarts.
+  (when (and (null config.max-completion-tokens)
+             (> ratio 1)
+             (multiple-value-bind (cap shrunk-p)
+                 (agent-max-output-tokens config.output-limit
+                                          (effective-context-budget config)
+                                          (compiled-context-estimated-tokens context))
+               (or (not shrunk-p)
+                   (and (integerp cap) (>= cap +min-usable-output-tokens+)))))
+    (forget-context-estimate config.provider config.model)
+    ratio))
+
 ;;; --- conditions ---------------------------------------------------------
 
 ;;; A bound on what is kept, never on what is parsed: an SSE event larger than
@@ -1347,6 +1465,33 @@ field -- else DETAIL itself."
   ;; and goes to the failover chain, or stands.
   (:documentation "The endpoint refused the connection: nothing listens at
 its address."))
+
+(define-error provider-path-down (provider-error) ((answered-before-p :initform nil))
+  (:default-initargs :scope :request)
+  ;; The name did not resolve or no route led to the host: the request never
+  ;; left this machine's network. A host that answered this image before
+  ;; exists, so losing it is an outage of the path -- the image's uplink or
+  ;; its resolver -- that a turn waits out (WAITS-OUT-LOST-PATH-P), however
+  ;; long its run so far; one that never answered may be a typo in base_url
+  ;; and spends the request budget like any transport failure.
+  (:documentation "The request never reached its host: the name did not
+resolve, or no route led there. ANSWERED-BEFORE-P is true when that address
+answered this image before (ADDRESS-ANSWERED-P)."))
+
+(defvar *answered-addresses* (make-hash-table :test 'equal :synchronized t)
+  "Each `host:port' a provider request reached in this image's life, as a key:
+an answer, or an HTTP status refusing one. A host that answered exists, so a
+later failure to resolve or route to it is the path going down, never a
+mistyped address (PROVIDER-PATH-DOWN).")
+
+(defun note-address-answered (url &aux (address (url-address url)))
+  "Remember that URL's host answered a provider request."
+  (when address
+    (setf (gethash address *answered-addresses*) t)))
+
+(defun address-answered-p (url &aux (address (url-address url)))
+  "True when URL's host answered a provider request in this image before."
+  (and address (gethash address *answered-addresses*) t))
 
 (define-error provider-slow-start (provider-error) ()
   ;; No status: with nowhere to go it is retried like any stall. With the
@@ -2405,6 +2550,41 @@ own, while that target admits it, else the default (*REASONING-EFFORT*)."
            (member status '(408 409 425 429))
            (and (integerp status) (>= status 500)))))
 
+(defparameter *lost-path-patience* 600
+  "Seconds a round waits for a lost network path to come back, counted from
+its first failure to reach the host, once the request budget is spent: the
+path to a host that answered this image before (PROVIDER-PATH-DOWN).")
+
+(defparameter *lost-path-retry-seconds* 15
+  "Seconds between the attempts that wait out a lost network path: each costs
+one name lookup and announces one retry.")
+
+;;; The request budget is sized for one request's blip: four retries, about
+;;; 3 s of backoff. When the machine itself loses its uplink or its resolver,
+;;; every running turn spent it inside the first minute and failed, a fork
+;;; fifty minutes into its work among them, 40 s before the network came back
+;;; (2026-11-27, visebox's five-minute outage). A host that answered before
+;;; exists, so its name failing to resolve is the path, not the address.
+
+(defun lost-path-age (since)
+  "Seconds since SINCE, the internal real time a round first failed to reach its host."
+  (/ (- (get-internal-real-time) since) internal-time-units-per-second))
+
+(defun waits-out-lost-path-p (condition since)
+  "True when CONDITION lost the path to a host that answered this image before,
+and SINCE, the internal real time the round first failed to reach it, is still
+within *LOST-PATH-PATIENCE*: the round keeps trying past its request budget."
+  (and (typep condition 'provider-path-down)
+       (provider-path-down-answered-before-p condition)
+       since
+       (< (lost-path-age since) *lost-path-patience*)))
+
+(defun lost-path-retry-delay (since)
+  "Seconds before the next attempt at a lost path: *LOST-PATH-RETRY-SECONDS*,
+jittered +/-10%, never past the patience SINCE has left."
+  (max 0 (min (- *lost-path-patience* (lost-path-age since))
+              (* *lost-path-retry-seconds* (+ 1 (/ (- (random 2001) 1000) 10000.0))))))
+
 (defun relearned-request (condition config)
   "What CONDITION taught CONFIG's lane about asking its model, a phrase, once
 the lane kept the lesson: the same round sent again is then another request.
@@ -2421,9 +2601,11 @@ NIL when the failure taught nothing."
   '((sb-sys:deadline-timeout "timeout") (usocket:timeout-error "timeout")
     (usocket:connection-refused-error "connection refused")
     (usocket:connection-reset-error "connection reset" t)
-    (usocket:host-unreachable-error "host unreachable") (usocket:ns-error "host not found")
+    (usocket:host-unreachable-error "host unreachable")
+    (usocket:ns-try-again-error "temporary DNS failure" t) (nlk:name-not-resolved "name not resolved" t)
+    (usocket:ns-error "host not found")
     (usocket:network-unreachable-error "network unreachable")
-    (cl+ssl::ssl-error-verify "tls certificate rejected")
+    (cl+ssl::ssl-error-verify "tls certificate rejected") (nlk:tls-refused "tls handshake refused")
     (cl+ssl::ssl-error-syscall "connection reset" t) (cl+ssl::ssl-error "tls failure" t))
   "(CLASS LABEL TRANSIENT-P) for each failure below HTTP a request can meet, a
 class before its superclass: what TRANSPORT-FAILURE-LABEL calls it and whether
@@ -2502,7 +2684,9 @@ or `unknown' when that is empty."
 failed: a reset, or a TLS session that died under the request."
   ;; A refusal and an unknown or unreachable host answer the same way twice; a
   ;; rejected certificate is a fact about the endpoint; a timeout has already
-  ;; spent the budget a retry would spend again.
+  ;; spent the budget a retry would spend again. A name lookup that failed for
+  ;; now (EAI_AGAIN: the resolver timed out or answered SERVFAIL) is the
+  ;; resolver's own word that the next one may not.
   (third (transport-failure-row condition)))
 
 (defun retry-scope-name (scope)
@@ -4768,12 +4952,42 @@ when the file is read anew or written, so a memo that answers from the
 listing (RESOLVE-MODEL-CAPABILITY) keys on it without touching the file."
   *provider-models-memo*)
 
+(defvar *provider-models-rows-memo* nil
+  "(IDENTITY . TABLE): memo of parsed listing rows and id->context-window index
+per (PROVIDER . BASE-URL), invalidated whenever *PROVIDER-MODELS-MEMO* moves.")
+
+(defun provider-models-parsed-rows (provider base-url entry)
+  "Return (VALUES MODELS CONTEXT-INDEX) for ENTRY, memoized on the cache
+identity so per-model lookups in LISTED-CONTEXT-WINDOW are O(1)."
+  (let* ((identity (provider-models-identity))
+         (memo *provider-models-rows-memo*)
+         (table (if (and memo (eq (car memo) identity))
+                    (cdr memo)
+                    (let ((fresh (make-hash-table :test #'equal :synchronized t)))
+                      (setf *provider-models-rows-memo* (cons identity fresh))
+                      fresh)))
+         (key (cons provider base-url))
+         (cached (gethash key table)))
+    (if cached
+        (values (car cached) (cdr cached))
+        (let* ((models (listing-rows-from-json (json-value entry :array "models")))
+               (index (make-hash-table :test #'equal :size (max 1 (length models)))))
+          (dolist (row models)
+            (when-let (window (getf row :context-window))
+              (setf (gethash (getf row :id) index) window)))
+          (setf (gethash key table) (cons models index))
+          (values models index)))))
+
 (defun listed-context-window (model-id provider)
   "The window PROVIDER's own cached listing gives MODEL-ID, or NIL."
-  (and (stringp model-id) (stringp provider)
-       (getf (find model-id (getf (provider-models-cache-entry provider) :models)
-                   :key (lambda (row) (getf row :id)) :test #'equal)
-             :context-window)))
+  (when (and (stringp model-id) (stringp provider))
+    (when-let (entry (provider-models-cache-entry provider))
+      (let ((index (getf entry :context-index)))
+        (if (hash-table-p index)
+            (gethash model-id index)
+            (getf (find model-id (getf entry :models)
+                        :key (lambda (row) (getf row :id)) :test #'equal)
+                  :context-window))))))
 
 (defun provider-models-cache-entry (provider)
   "The cached listing for PROVIDER as a plist (:models :error :fetched-at
@@ -4781,26 +4995,29 @@ listing (RESOLVE-MODEL-CAPABILITY) keys on it without touching the file."
 different base_url than the one configured now."
   ;; MODELS are row plists
   ;; (:id :display :context-window); an entry can carry both rows and an error,
-  ;; the rows a failed refresh kept. FRESH-P is NIL once the TTL has lapsed —
-  ;; the listing TTL, or the shorter failure TTL when an error is recorded — and
+  ;; the rows a failed refresh kept. FRESH-P is NIL once the TTL has lapsed -
+  ;; the listing TTL, or the shorter failure TTL when an error is recorded - and
   ;; the rows still show, the picker just refetches behind them.
-  (let ((entry (json-value (provider-models-cache) :object provider)))
-    (when (and entry
-               (equal (json-value entry :text "base_url") (provider-listing-base provider)))
+  (let* ((entry (json-value (provider-models-cache) :object provider))
+         (base-url (and entry (json-value entry :text "base_url"))))
+    (when (and entry (equal base-url (provider-listing-base provider)))
       (let ((fetched-at (json-value entry :integer "fetched_at"))
             (error (json-value entry :text "error")))
-        (list :models (listing-rows-from-json (json-value entry :array "models"))
-              :error error
-              :fetched-at fetched-at
-              :fresh-p (and fetched-at
-                            (< (- (get-universal-time) fetched-at)
-                               (min (if error
-                                        *provider-models-failure-ttl-seconds*
-                                        *provider-models-ttl-seconds*)
-                                    ;; a machine of the operator's own is asked again sooner
-                                    (if (local-endpoint-p (json-value entry :text "base_url"))
-                                        *local-provider-models-ttl-seconds*
-                                        most-positive-fixnum)))))))))
+        (multiple-value-bind (models index)
+            (provider-models-parsed-rows provider base-url entry)
+          (list :models models
+                :context-index index
+                :error error
+                :fetched-at fetched-at
+                :fresh-p (and fetched-at
+                              (< (- (get-universal-time) fetched-at)
+                                 (min (if error
+                                          *provider-models-failure-ttl-seconds*
+                                          *provider-models-ttl-seconds*)
+                                      ;; a machine of the operator's own is asked again sooner
+                                      (if (local-endpoint-p base-url)
+                                          *local-provider-models-ttl-seconds*
+                                          most-positive-fixnum))))))))))
 
 (defun local-runtime-answering-p (id &aux (entry (provider-models-cache-entry id)))
   "Whether the last listing asked of ID, a local runtime, answered: an entry
@@ -5282,13 +5499,16 @@ FIELDS -- a format control over ARGUMENTS -- after the timing."
 cancellable wait: Esc interrupts the thread parked on connect/headers instead
 of waiting for bytes off the socket."
   ;; The cancel unwind passes through untouched; a status failure carries
-  ;; REQUEST-JSON as evidence, a refusal names ADDRESS, and every other
-  ;; transport failure classifies by its class (a host's, by ADDRESS too).
+  ;; REQUEST-JSON as evidence, a refusal names ADDRESS, a host not found or
+  ;; not reached says whether ADDRESS answered before (PROVIDER-PATH-DOWN),
+  ;; and every other transport failure classifies by its class (a host's, by
+  ;; ADDRESS too). Every head that arrives marks ADDRESS answered.
   (alexandria:with-gensyms (c e body headers)
     `(handler-case
          (nlk:with-cancellable-wait (*current-durable-turn*)
            (with-phase-note ("post-headers" "req-bytes=~d" (length ,request-json))
-             ,@post-form))
+             (multiple-value-prog1 (nlk:with-winhttp-failures-named (,address) ,@post-form)
+               (note-address-answered ,address))))
        (nlk:turn-cancelled-condition (,c) (error ,c))
        ;; with its Retry-After; the bounded body, its Content-Type and the request ride as evidence
        (dex:http-request-failed (,e)
@@ -5315,6 +5535,7 @@ of waiting for bytes off the socket."
          ;; would be worse than a partial body.
          (let ((,body (nlk:body-text (dex:response-body ,e) +max-provider-evidence-bytes+))
                (,headers (ignore-errors (dex:response-headers ,e))))
+           (note-address-answered ,address)
            (error 'provider-error
                   :status (dex:response-status ,e)
                   :detail (subseq ,body 0 (min 400 (length ,body)))
@@ -5332,6 +5553,10 @@ of waiting for bytes off the socket."
          (error 'provider-connection-refused
                 :detail (format nil "~a — is the server running?"
                                 (transport-failure-label ,e ,address))))
+       ((or usocket:ns-error usocket:host-unreachable-error usocket:network-unreachable-error) (,e)
+         (error 'provider-path-down
+                :detail (transport-failure-label ,e ,address)
+                :answered-before-p (address-answered-p ,address)))
        (error (,e)
          (error 'provider-error :scope :request
                 :detail (transport-failure-label ,e ,address))))))
@@ -5541,6 +5766,7 @@ functions below."
                               limit (if content-cut-p left seconds)))
                       ;; A read error mid-body is truncation; a cancel unwinds as itself.
                       (let ((line (handler-case (nlk:with-cancellable-wait (*current-durable-turn*)
+                                                  (nlk::note-cancel-stream stream)
                                                   (if buffer
                                                       (read-octet-line stream buffer limit)
                                                       (with-read-deadline (limit)

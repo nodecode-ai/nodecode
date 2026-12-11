@@ -100,12 +100,19 @@ in the EVOLVED package, loaded from source at every boot."))
   (refusal nil)
   ;; the text this boot compiled the folder from, FOLDER-CONTENT-KEY's answer
   ;; when its load began; NIL for a folder whose fasls no key directs
-  (content-key nil))
+  (content-key nil)
+  ;; providers declared by the folder's primary .asd at load time, or :UNKNOWN
+  (declared-providers :unknown))
 
 (access (cell cell) (layer cell))
 
 (defvar *cells* '()
   "Every folder the last LOAD-CELLS saw, in load order.")
+
+(defvar *loaded-hub-pins* (make-hash-table :test 'equal :synchronized t)
+  "Cell folder name -> the HUB-PIN (GIT COMMIT PATH) this image loaded it at
+when it was a hub clone: lets a live organism detect a loaded hub cell whose
+folder on disk moved on.")
 
 (defvar *cell-load-lock* (bt2:make-recursive-lock :name "cell-load")
   "Held while a folder loads, by LOAD-CELLS and LOAD-CELL alike, and while
@@ -155,24 +162,77 @@ is NIL. => the entry, or NIL when cleared."
 
 (defvar *status-rows* '()
   "((KEY TEXT OPTIONS) ...) in first-posting order, OPTIONS the row's plist
-of :SESSION-ID, :DRAFT, :RUN and :VERB (NLE:STATUS-ROW).")
+of :SESSION-ID, :DRAFT, :RUN and :VERB (NLE:STATUS-ROW), and :CELL, the
+token of the cell that set it, when one did.")
 
-(defun note-status-row (key text &optional options)
+(defvar *cell-at-work* nil
+  "The token, (NAME . LIVE), of the cell whose start or stop this thread is
+running, or NIL: bound around a cell's start and its stop (NLE::%START-CELLS,
+NLE::%STOP-CELLS), on that thread only.")
+
+(defun row-cell-may-clear-p (row cell)
+  "Whether a clear made under CELL may take ROW: always outside a cell, and
+under one unless ROW is another cell's."
+  (let ((owner (getf (third row) :cell)))
+    (or (null cell) (null owner) (eq owner cell))))
+
+(defun note-status-row (key text &optional options &aux (cell *cell-at-work*))
   "Make TEXT, with OPTIONS, the status row under KEY, or clear KEY when TEXT
-is NIL. => the entry, or NIL when cleared."
+is NIL. A row set under a cell's start or stop (*CELL-AT-WORK*) is that
+cell's; a clear made there leaves a row another cell has set since; and one
+set under a start that has ended changes nothing. => the entry, or NIL when
+cleared or refused."
   (check-type key string)
   (check-type text (or null string))
   (check-type options list)
   (bt2:with-lock-held (*notices-lock*)
-    (setf *status-rows* (if text
-                            (put-in-place *status-rows* key (list text options) #'string=)
-                            (remove key *status-rows* :key #'first :test #'string=)))
-    (and text (list key text options))))
+    (unless (and cell (not (cdr cell)))
+      (if text
+          (setf *status-rows* (put-in-place *status-rows* key
+                                            (list text (if cell (list* :cell cell options) options))
+                                            #'string=))
+          (let ((row (find key *status-rows* :key #'first :test #'string=)))
+            (when (and row (row-cell-may-clear-p row cell))
+              (setf *status-rows* (remove row *status-rows*)))))
+      (and text (list key text options)))))
 
 (defun status-rows ()
   "A copy of the status rows: ((KEY TEXT OPTIONS) ...)."
   (bt2:with-lock-held (*notices-lock*)
     (copy-list *status-rows*)))
+
+;;; A row set from a cell's own start or stop is that cell's. Each start runs
+;;; under a token of its own, *CELL-AT-WORK*, bound on the starting thread
+;;; and again around the stop, and a row set under it carries it as its
+;;; :CELL. When the start fails, or the stop has run, the token ends and its
+;;; rows go from every shell, whatever ON-STOP cleared or forgot. Threads do
+;;; not carry the token -- a worker may be the organism's, shared, started
+;;; lazily from inside some cell's start -- so a row a cell's thread sets is
+;;; no cell's, as a row set from an eval is, and ON-STOP clearing it stays
+;;; the way to take it out.
+
+(defvar *cells-at-work* (make-hash-table :test 'equal :synchronized t)
+  "Folder name -> the token, (NAME . LIVE), of its start that has not ended.")
+
+(defun begin-cell-at-work (name &aux (token (cons name t)))
+  "A fresh token for the start of folder NAME, to bind as *CELL-AT-WORK*
+around it and its stop. => the token."
+  (setf (gethash name *cells-at-work*) token))
+
+(defun cell-at-work (name)
+  "The token of folder NAME's start that has not ended, or NIL."
+  (values (gethash name *cells-at-work*)))
+
+(defun end-cell-at-work (name &aux (token (gethash name *cells-at-work*)))
+  "End the token of folder NAME's start: its status rows go, and none is set
+under it again. => true when a row went."
+  (when token
+    (remhash name *cells-at-work*)
+    (bt2:with-lock-held (*notices-lock*)
+      (setf (cdr token) nil)
+      (let ((kept (remove token *status-rows* :key (lambda (row) (getf (third row) :cell)))))
+        (prog1 (/= (length kept) (length *status-rows*))
+          (setf *status-rows* kept))))))
 
 ;;; --- the log of what was said -----------------------------------------------
 ;;; THE BOARD STANDS; THE LOG REMEMBERS. A notice WITHOUT a key (gateway.lisp
@@ -256,36 +316,68 @@ its own folder to RESTART-CELLS, whatever name it was installed under."
 (defun definition-objects (symbol &aux (fn (and (fboundp symbol) (unadvised-function symbol))))
   "SYMBOL's definitions as a snapshot records them, (:FUNCTION F :SETF S :METHODS N), each
 NIL when absent: the function under any advice, the setf function, a generic's method count."
-  (list :function fn
-        :setf (and (fboundp `(setf ,symbol)) (unadvised-function `(setf ,symbol)))
-        :methods (and (typep fn 'generic-function) (length (sb-mop:generic-function-methods fn)))))
+  (let ((probe (list 'setf symbol)))
+    (declare (dynamic-extent probe))
+    (list :function fn
+          :setf (and (fboundp probe) (unadvised-function (list 'setf symbol)))
+          :methods (and (typep fn 'generic-function) (length (sb-mop:generic-function-methods fn))))))
 
-(defun definition-snapshot (&aux (table (make-hash-table :test 'equal))
-                                 (package (find-package '#:nodecode.evolved)))
+(defun definition-snapshot (&aux (table (make-hash-table :test 'equal :size 8192))
+                                 (package (find-package '#:nodecode.evolved))
+                                 (setf-probe (list 'setf nil)))
   "EVOLVED's definitions right now: a table of (KIND . SYMBOL) -> object,
 KIND one of :function (the fdefinition under any advice), :setf (the setf
-function), :value (the symbol's value), :methods (a generic function's
-method count)."
+function), :value (the symbol's value), :variable (where the variable was
+last defined), :methods (a generic function's method count)."
   ;; Only symbols EVOLVED itself owns are snapshotted: inherited kernel names
   ;; are locked, and a folder that touches one fails its load outright.
+  (declare (dynamic-extent setf-probe))
   (do-symbols (symbol package)
     (when (eq (symbol-package symbol) package)
-      (loop for (kind object) on (definition-objects symbol) by #'cddr
-            when object do (setf (gethash (cons kind symbol) table) object))
+      (when (fboundp symbol)
+        (let ((fn (unadvised-function symbol)))
+          (when fn
+            (setf (gethash (cons :function symbol) table) fn)
+            (when (typep fn 'generic-function)
+              (setf (gethash (cons :methods symbol) table)
+                    (length (sb-mop:generic-function-methods fn)))))))
+      (setf (second setf-probe) symbol)
+      (when (fboundp setf-probe)
+        (let ((sfn (unadvised-function (list 'setf symbol))))
+          (when sfn
+            (setf (gethash (cons :setf symbol) table) sfn))))
       (when (boundp symbol)
-        (setf (gethash (cons :value symbol) table) (symbol-value symbol)))))
+        (setf (gethash (cons :value symbol) table) (symbol-value symbol))
+        ;; Every DEFVAR and DEFPARAMETER evaluated installs a fresh location,
+        ;; a SETF none: SNAPSHOT-DELTA tells a definition from a write by it.
+        (let ((location (sb-int:info :source-location :variable symbol)))
+          (when location
+            (setf (gethash (cons :variable symbol) table) location))))))
   table)
 
 (defun snapshot-delta (before after &aux (new '()) (changed '()))
   "=> (values NEW CHANGED): keys present only in AFTER, and keys whose object
-differs between the two — a method count that grew, anything else not EQ."
-  (maphash (lambda (key object)
-             (multiple-value-bind (old present) (gethash key before)
-               (cond ((not present) (push key new))
-                     ((eq (car key) :methods)
-                      (when (> object old) (push key changed)))
-                     ((not (eq object old)) (push key changed)))))
-           after)
+differs between the two — a method count that grew, a variable a definition
+set, anything else not EQ. :VARIABLE keys are never in either."
+  ;; A variable's value moves whenever any thread writes it -- the models
+  ;; catalog's probe stamp, a snippet's flag -- so its value counts only when
+  ;; a definition of it ran between the two snapshots, its :VARIABLE location
+  ;; no longer the same. Without that a cell's load was recorded as overriding
+  ;; whatever shared state another thread set while it loaded.
+  (let ((site (cons :variable nil)))
+    (declare (dynamic-extent site))
+    (flet ((defined-between-p (symbol)
+             (setf (cdr site) symbol)
+             (not (eq (gethash site before) (gethash site after)))))
+      (maphash (lambda (key object)
+                 (multiple-value-bind (old present) (gethash key before)
+                   (cond ((eq (car key) :variable))
+                         ((and (eq (car key) :value) (not (defined-between-p (cdr key)))))
+                         ((not present) (push key new))
+                         ((eq (car key) :methods)
+                          (when (> object old) (push key changed)))
+                         ((not (eq object old)) (push key changed)))))
+               after)))
   (values (sort new #'string< :key (lambda (key) (symbol-name (cdr key))))
           (sort changed #'string< :key (lambda (key) (symbol-name (cdr key))))))
 
@@ -530,7 +622,10 @@ what stands there."
          (exported (sb-ext:name-conflict-datum condition))
          (exporter (and (symbolp exported) (symbol-package exported)))
          (local (remove exported (sb-ext:name-conflict-symbols condition))))
-    (when (and (eq 'export (sb-ext:name-conflict-function condition)) exporter local)
+    ;; The reader is read through SB-IMPL, which names it on every SBCL: up
+    ;; to 2.6.10 it inherits SB-EXT's export, and since 2.6.11, which no
+    ;; longer exports it, it is SB-IMPL's own.
+    (when (and (eq 'export (sb-impl::name-conflict-function condition)) exporter local)
       (flet ((stray-p (symbol)
                (and (eq (symbol-package symbol) package)
                     (null (symbol-definition-kind symbol)))))
@@ -1363,19 +1458,25 @@ code is read (OWN-CELL-DIRECTORY), which it keeps (CELL-FOLDER-SOURCE)."
   (setf (gethash folder *cell-folder-sources*) source)
   folder)
 
+(defun systems-served-providers (systems &aux (primary (first systems)))
+  "The providers declared on the primary system of SYSTEMS."
+  (loop for serves in (and primary (declared-system-serves primary))
+        for provider = (cdr (assoc "provider" serves :test #'string=))
+        when (and (stringp provider) (plusp (length provider)))
+          collect provider))
+
 (defun folder-served-providers (directory)
   "The providers the cell folder DIRECTORY says it serves: its .asd's serves
 lines, read as data, the folder never loaded."
-  (let* ((folder (and directory (ignore-errors (make-cell-folder directory))))
-         (primary (and folder (first (cell-folder-systems folder)))))
-    (loop for serves in (and primary (declared-system-serves primary))
-          for provider = (cdr (assoc "provider" serves :test #'string=))
-          when (and (stringp provider) (plusp (length provider)))
-            collect provider)))
+  (let ((folder (and directory (ignore-errors (make-cell-folder directory)))))
+    (and folder (systems-served-providers (cell-folder-systems folder)))))
 
 (defun cell-served-providers (cell)
   "The providers CELL's folder says it serves: its .asd's serves lines."
-  (folder-served-providers (cell-path cell)))
+  (let ((cached (cell-declared-providers cell)))
+    (if (eq cached :unknown)
+        (folder-served-providers (cell-path cell))
+        cached)))
 
 (defun starting-cells-serving (provider)
   "The cells still to start (CELL-START-PENDING-P) whose folders say they
@@ -1582,6 +1683,7 @@ two launches compiling the same file at once each publish a whole fasl."
                (write-file-atomically (missing-names-path fasl)
                                       (with-standard-io-syntax (prin1-to-string missing)))
                (uiop:rename-file-overwriting-target output fasl)
+               (ignore-errors (delete-file (layer-skip-ahead-path fasl)))
                (when *layer-compiled*
                  (setf (gethash (pathname-name source) *layer-compiled*) (pathname-name fasl)))
                (values fasl missing))
@@ -1589,13 +1691,26 @@ two launches compiling the same file at once each publish a whole fasl."
                (when output (ignore-errors (delete-file output)))
                (values nil missing)))))))
 
+(defun layer-skip-ahead-path (fasl)
+  "Marker beside FASL recording that this stamp and file digest was skipped or
+failed in-order, so START-LAYER-COMPILE does not spawn a child to re-attempt it."
+  (make-pathname :type "skip-ahead" :defaults fasl))
+
+(defun mark-layer-skip-ahead (path)
+  "Record that PATH need not trigger an ahead-compiler child for this stamp and text."
+  (when *layer-cache-directory*
+    (ignore-errors
+      (let ((marker (layer-skip-ahead-path (layer-fasl-path path))))
+        (ensure-directories-exist marker)
+        (write-file-atomically marker "1")))))
+
 (defvar *layer-fasl-paths* nil
   "A table PATH -> its fasl under the layer cache while one layer loads, so
 the text is read and digested once per launch; NIL outside a load.")
 
 (defun layer-fasl-path (path)
   "Where PATH's compiled form lives: <cache>/<stamp>/<folder>/<name>-<twelve
-hex of the text's sha256>.fasl — the text is the key, the stamp directory
+hex of the text's sha256>.fasl - the text is the key, the stamp directory
 this build's alone."
   (values (alexandria:ensure-gethash
            path (or *layer-fasl-paths* (make-hash-table :test 'equal))
@@ -1603,7 +1718,9 @@ this build's alone."
                                     *image-stamp*
                                     (folder-name (uiop:pathname-directory-pathname path))
                                     (pathname-name path)
-                                    (subseq (sha256-text (uiop:read-file-string path)) 7 19))
+                                    (subseq (sha256-text (or (file-octets path)
+                                                             (uiop:read-file-string path)))
+                                            7 19))
                             *layer-cache-directory*))))
 
 ;;; --- compiling a layer ahead, in a child ------------------------------------
@@ -1749,13 +1866,20 @@ and the paths. Signals only what SCAN signals."
                                 (make-layer-child pid process input))))
                        home (get-internal-real-time) '())))))
       (let ((handle (and files (ignore-errors (launch files)))))
-        ;; its stdin closes on every path: a `trial' child that reads no form exits 70
-        (with-cleanup ((ignore-errors (close (layer-child-input (first (first handle))))))
+        ;; its stdin closes on every path: a `trial' child that reads no form exits 70.
+        ;; Guarded as the write below is: on Windows no child launches, HANDLE is
+        ;; always NIL, and SBCL 2.6.10 fails the file on the accessor called on it
+        (with-cleanup ((when handle
+                         (ignore-errors (close (layer-child-input (first (first handle)))))))
           (let ((paths (funcall scan)))
             (ignore-errors
-             (let ((pending (remove-if (lambda (path) (probe-file (layer-fasl-path path))) paths)))
+             (let ((pending (remove-if (lambda (path)
+                                         (let ((fasl (layer-fasl-path path)))
+                                           (or (probe-file fasl)
+                                               (probe-file (layer-skip-ahead-path fasl)))))
+                                       paths)))
                (setf handle (or handle (launch (length pending))))
-               (when handle
+               (when (and handle pending)
                  (setf (fourth handle) pending)
                  ;; one per directory, not one per file: a folder's files share it
                  (mapc #'ensure-directories-exist
@@ -1920,10 +2044,12 @@ when it loaded, the reason it was skipped, as the boot line prints it, or
                                                                  :start start :end end)))))))))
                          (list exact loose prefixes))))))
     (if-let (stale (stale-layer-file path))
-      (destructuring-bind (relative recorded current) (rest stale)
-        (format nil "~:[the shipped source took it over~*~;the shipped definition it overrides ~
-                     ~:[is gone~;changed~]~] (~a)"
-                recorded current relative))
+      (progn
+        (mark-layer-skip-ahead path)
+        (destructuring-bind (relative recorded current) (rest stale)
+          (format nil "~:[the shipped source took it over~*~;the shipped definition it overrides ~
+                       ~:[is gone~;changed~]~] (~a)"
+                  recorded current relative)))
       (multiple-value-bind (fasl missing)
           ;; the fasl compiled from this text before, with its missing names, else a compile now
           (handler-case
@@ -1937,8 +2063,11 @@ when it loaded, the reason it was skipped, as the boot line prints it, or
                                       (list (uiop:safe-read-file-form (missing-names-path fasl)))))))
                 (if (and read-back (listp (first read-back)))
                     (values fasl (first read-back))
-                    (progn (ensure-directories-exist fasl)
-                           (compile-layer-file path fasl))))
+                    (multiple-value-bind (compiled missing)
+                        (progn (ensure-directories-exist fasl)
+                               (compile-layer-file path fasl))
+                      (unless compiled (mark-layer-skip-ahead path))
+                      (values compiled missing))))
             (error () nil))
         ;; a name the compile took for a function or a variable that is a macro
         ;; now: compiled in a child ahead of the layer file defining it
@@ -2063,10 +2192,9 @@ them compiled."
   ;; holds it already, and the load lock keeps a second thread from opening one
   ;; beside. A wait is a boot phase. A NIL cache -- the hermetic posture --
   ;; takes none, and neither does a cache whose folder cannot be made (nothing
-  ;; compiles into it) or Windows, where LOCK-FILE cannot wait.
+  ;; compiles into it).
   (bt2:with-recursive-lock-held (*cell-load-lock*)
     (let* ((path (and *peripheral-cache-directory* (not *compile-lock-held*)
-                      (not (uiop:os-windows-p))
                       (ignore-errors (ensure-directories-exist
                                       (merge-pathnames "compile.lock" *peripheral-cache-directory*)))))
            (lock (and path (ignore-errors
@@ -2220,6 +2348,7 @@ left (BEFORE for the first) against OWNERS. => the records, in load order."
                                                       (sb-posix:getpid) (get-internal-real-time))
                                               (uiop:temporary-directory)))))
                  (*layer-fasl-paths* (make-hash-table :test 'equal))
+                 (source-folder (folder-name (cell-folder-source folder)))
                  (scan (lambda ()
                          ;; a file of several definitions is judged one definition at a time
                          (mapcan #'layer-file-units
@@ -2234,8 +2363,10 @@ left (BEFORE for the first) against OWNERS. => the records, in load order."
                     (start-layer-compile
                      scan
                      ;; no directory for the layer under this stamp: none of its fasls exists
-                     (unless (probe-file (merge-pathnames (format nil "~a/~a/" *image-stamp* folder.name)
-                                                          *layer-cache-directory*))
+                     (unless (or (probe-file (merge-pathnames (format nil "~a/~a/" *image-stamp* folder.name)
+                                                              *layer-cache-directory*))
+                                 (probe-file (merge-pathnames (format nil "~a/~a/" *image-stamp* source-folder)
+                                                              *layer-cache-directory*)))
                        (length declared.files))
                      (mapcar #'cell-folder-source
                              (remove-if (lambda (other)
@@ -2249,7 +2380,8 @@ left (BEFORE for the first) against OWNERS. => the records, in load order."
         (let ((cell (make-cell :name folder.name
                                :path folder.directory
                                :systems (mapcar #'declared-system-name folder.systems)
-                               :content-key (content-key keys folder.name))))
+                               :content-key (content-key keys folder.name)
+                               :declared-providers (systems-served-providers folder.systems))))
           ;; Diagnostics a failing load prints — SBCL's "while evaluating the form
           ;; at line N" context, a compile-time error's body — belong on the record
           ;; beside the condition, not scattered across a boot terminal the TUI is
@@ -2282,6 +2414,10 @@ left (BEFORE for the first) against OWNERS. => the records, in load order."
                          (setf cell.start start)
                          (when (eq cell.kind :library) (setf cell.kind :peripheral)))))))
             (verify-content-key cell folder keys)
+            (when-let (pin (hub-pin folder.name
+                                    (uiop:pathname-parent-directory-pathname
+                                     (uiop:ensure-directory-pathname folder.directory))))
+              (setf (gethash folder.name *loaded-hub-pins*) pin))
             (let ((after (definition-snapshot)))
               ;; fill CELL's lists and advance OWNERS: the next folder is judged against this one
               ;; a changed method count adds methods; a changed definition nobody here owns
@@ -2300,11 +2436,29 @@ left (BEFORE for the first) against OWNERS. => the records, in load order."
               (setf before after)))
           (push cell records))))))
 
+(defvar *whole-load-compile-lock* #+win32 t #-win32 nil
+  "Whether a load of the cell folders holds the compile lock
+(CALL-WITH-COMPILE-LOCK) from its first file to its last, its layers'
+units and fasls with its peripherals: on Windows, where two processes loading
+one layer from the shared caches at once refuse each other its files.")
+
 (defun folder-records (folders owners before)
   "The records of FOLDERS: those LOAD-CELL-FOLDERS loads, from BEFORE against OWNERS, then
 one per knowledge cell: on the report, never loaded -- nothing in it is evaluated (knowledge.lisp)."
+  ;; Windows replaces no file another process holds open, and opens none another
+  ;; is replacing: two serves booting at once on one cache each published a
+  ;; layer's fasl the other had open, and opened one the other was renaming
+  ;; into place -- `being used by another process' -- so a layer file went
+  ;; unloaded in whichever lost that moment, the gateway that went on to serve
+  ;; included. There one process loads from the caches at a time and the next
+  ;; finds the files compiled. POSIX renames under a reader, so two loads share
+  ;; the caches side by side and take the lock around a peripheral's ASDF load
+  ;; alone.
   (append (when-let (loaded (remove-if #'cell-folder-knowledge-p folders))
-            (load-cell-folders loaded owners before))
+            (flet ((load-folders () (load-cell-folders loaded owners before)))
+              (if *whole-load-compile-lock*
+                  (call-with-compile-lock #'load-folders)
+                  (load-folders))))
           (loop for folder in folders
                 when (cell-folder-knowledge-p folder)
                   collect (make-cell :name folder.name :path folder.directory :kind :knowledge
@@ -2323,38 +2477,41 @@ also (CELLS) from now on."
   ;; each loads in name order — dependencies first — under its own error
   ;; boundary.
   (bt2:with-recursive-lock-held (*cell-load-lock*)
-    (let ((folders (mapcar #'make-cell-folder (cell-folders root)))
-          ;; The pristine floor: EVOLVED as the image booted, read before a
-          ;; single layer file has loaded. Held for the life of the image so
-          ;; REVERT can put a definition back with one SETF — no reader, no
-          ;; compiler, no source tree (provisional.lisp). Only the first load
-          ;; of a process sets it; a later reload would be reading a composed
-          ;; image and calling it pristine.
-          (pristine (definition-snapshot)))
-      (setf *cells* '())
-      (unless *pristine-definitions*
-        (setf *pristine-definitions* pristine))
-      (setf *cells* (folder-records folders (make-hash-table :test 'equal) pristine))
-      ;; A cell whose folder is gone is a failure of this load, said out
-      ;; loud, whether or not any folder loaded — the walk above cannot see
-      ;; one at all.
-      (setf *cells*
-            (append *cells*
-                    ;; each failed as a unit, its one line naming where the link still points
-                    (mapcar (lambda (name &aux (path (merge-pathnames name root)))
-                              (make-cell :name name
-                                          :path path
-                                          :state :failed
-                                          :failures
-                                          (list (cons nil
-                                                      (format nil "the installed folder is gone~
-                                                                   ~@[ (the link points at ~a)~]; relink it, ~
-                                                                   or (install-cell ~s) to put the shipped ~
-                                                                   one back"
-                                                              (ignore-errors (symlink-target path))
-                                                              name)))))
-                            (broken-cell-links root))))
-      *cells*)))
+    (with-nursery ((* 64 1024 1024))
+      (let ((*file-definitions-memo* (or *file-definitions-memo* (make-hash-table :test 'equal)))
+            (folders (mapcar #'make-cell-folder (cell-folders root)))
+            ;; The pristine floor: EVOLVED as the image booted, read before a
+            ;; single layer file has loaded. Held for the life of the image so
+            ;; REVERT can put a definition back with one SETF -- no reader, no
+            ;; compiler, no source tree (provisional.lisp). Only the first load
+            ;; of a process sets it; a later reload would be reading a composed
+            ;; image and calling it pristine.
+            (pristine (definition-snapshot)))
+        (setf *cells* '())
+        (clrhash *loaded-hub-pins*)
+        (unless *pristine-definitions*
+          (setf *pristine-definitions* pristine))
+        (setf *cells* (folder-records folders (make-hash-table :test 'equal) pristine))
+        ;; A cell whose folder is gone is a failure of this load, said out
+        ;; loud, whether or not any folder loaded -- the walk above cannot see
+        ;; one at all.
+        (setf *cells*
+              (append *cells*
+                      ;; each failed as a unit, its one line naming where the link still points
+                      (mapcar (lambda (name &aux (path (merge-pathnames name root)))
+                                (make-cell :name name
+                                           :path path
+                                           :state :failed
+                                           :failures
+                                           (list (cons nil
+                                                       (format nil "the installed folder is gone~
+                                                                    ~@[ (the link points at ~a)~]; relink it, ~
+                                                                    or (install-cell ~s) to put the shipped ~
+                                                                    one back"
+                                                               (ignore-errors (symlink-target path))
+                                                               name)))))
+                              (broken-cell-links root))))
+        *cells*))))
 
 (defun layer-revision ()
   "The revision of the organism's definitions for provenance: `<layer>:<short
@@ -2382,8 +2539,7 @@ runs on the shipped source alone."
   "A layer file whose load cost this many milliseconds or more is named on
 the board and in the report: every direct launch pays it again.")
 
-(defun describe-cells (&optional (cells *cells*) (stream *standard-output*)
-                        &aux (skipped '()) (slow '()))
+(defun describe-cells (&optional (cells *cells*) (stream *standard-output*))
   "One line per folder — what loaded, what it overrides, what collided — one
 SKIPPED line per layer file that would not run against this image, with the
 reason, and one FAILED line per failure, naming the layer file when there
@@ -2394,10 +2550,8 @@ the serve log, /cells, and the operator's terminal at boot."
   ;;
   ;; The layer files a build skips, and those whose load cost is
   ;; +SLOW-LAYER-FILE-MS+ or more in a boot, are also two standing notices
-  ;; (`layer' and `layer-slow'), each cleared when it names no file: the board
-  ;; every shell and `gateway status' reads, not only the boot line. A defvar
-  ;; whose initform sleeps, waits on a socket or reads the world would stall
-  ;; every direct launch, and nothing else names the file.
+  ;; (NOTE-LAYER-FILES), posted from every record whichever folders CELLS
+  ;; names: a one-folder report never clears another folder's notice.
   (dolist (cell cells)
     (unless (assoc nil cell.failures)
       (format stream "~&cell ~a: ~(~a~), ~d definition~:p~
@@ -2418,16 +2572,11 @@ the serve log, /cells, and the operator's terminal at boot."
                 ;; the generation the folder stands at, said once, on the layer's line
                 (and (eq cell.kind :layer) (ignore-errors (generation-label)))))
     (loop for (file . reason) in cell.skipped
-          do (format stream "~&cell ~a: SKIPPED ~a: ~a~%" cell.name file reason)
-             (push (format nil "~a/~a (~a)" cell.name file reason) skipped))
+          do (format stream "~&cell ~a: SKIPPED ~a: ~a~%" cell.name file reason))
     (loop for (file . ms) in cell.timings
           when (>= ms +slow-layer-file-ms+)
-            do (format stream "~&cell ~a: SLOW ~a: ~d ms to load~%" cell.name file ms)
-               (push (format nil "~a/~a (~d ms)" cell.name file ms) slow))
+            do (format stream "~&cell ~a: SLOW ~a: ~d ms to load~%" cell.name file ms))
     (dolist (failure cell.failures)
-      (when (car failure)
-        (push (format nil "~a/~a (~a)" cell.name (car failure) (failure-line (cdr failure)))
-              skipped))
       (format stream "~&cell ~a: FAILED ~@[~a: ~]~a~@[ — ~a~]~%"
               cell.name (car failure) (cdr failure)
               ;; a folder from before the rename names `nodecode-lisp': relink shipped, rewrite owned
@@ -2450,11 +2599,31 @@ the serve log, /cells, and the operator's terminal at boot."
                                    path path))
                           (t "this folder predates the rename: its .asd names the system ~
                   `nodecode-lisp', which this image does not provide"))))))))
+  (note-layer-files)
+  (length cells))
+
+(defun note-layer-files (&optional (cells *cells*) &aux (skipped '()) (slow '()))
+  "Post the board's two layer notices from CELLS, every record by default:
+`layer' names each layer file a folder skipped or failed, `layer-slow' each
+whose load cost +SLOW-LAYER-FILE-MS+ or more. A notice that names no file is
+cleared. => NIL"
+  ;; The board every shell and `gateway status' reads, not only the boot
+  ;; line. A defvar whose initform sleeps, waits on a socket or reads the
+  ;; world would stall every direct launch, and nothing else names the file.
+  (dolist (cell cells)
+    (loop for (file . reason) in cell.skipped
+          do (push (format nil "~a/~a (~a)" cell.name file reason) skipped))
+    (loop for (file . ms) in cell.timings
+          when (>= ms +slow-layer-file-ms+)
+            do (push (format nil "~a/~a (~d ms)" cell.name file ms) slow))
+    (loop for (file . text) in cell.failures
+          when file
+            do (push (format nil "~a/~a (~a)" cell.name file (failure-line text)) skipped)))
   (flet ((note (key control rows)
            (note-standing key (and rows (format nil control (length rows) rows)) :warning)))
     (note "layer" "this build did not load ~d layer file~:p: ~{~a~^, ~}" (reverse skipped))
     (note "layer-slow" "~d layer file~:p stalled this launch: ~{~a~^, ~}" (reverse slow)))
-  (length cells))
+  nil)
 
 (defun failure-line (text)
   "A layer file's failure TEXT as one line short enough to name beside it:
@@ -3317,31 +3486,90 @@ installer's. => TARGET."
                                                           root))))
     (subseq (append (marker-lines marker) (list nil nil nil)) 0 3)))
 
+(defparameter *hub-repository-aliases*
+  '(("https://github.com/nodecode-ai/addons" . "https://github.com/nodecode-ai/cells"))
+  "Former repository URLs whose hub clones moved into the paired repository:
+a clone installed before the repository rename stays on the hub's track
+rather than stranding at its old pin.")
+
+(defun hub-repository-matches-p (old-git new-git)
+  "Whether OLD-GIT is NEW-GIT or a former repository URL migrated into NEW-GIT."
+  (or (equal old-git new-git)
+      (and (member (cons old-git new-git) *hub-repository-aliases* :test #'equal) t)))
+
 (defun hub-clone-behind (name entry &optional (root *cells-directory*))
   "The commit the hub install NAME under ROOT stands at when ENTRY, an offer
-from an index, names its repository and folder pinned at another: what the
-clone was made at before that index moved on. NIL for any other folder, and
-for a clone at ENTRY's pin."
+from an index, names its repository (or a migrated predecessor) at another
+commit or subfolder: what the clone was made at before that index moved on.
+NIL for any other folder, and for a clone already at ENTRY's pin."
   (when-let (pin (and entry (offer-git entry) (hub-pin name root)))
     (destructuring-bind (git commit path) pin
-      (and (equal git (offer-git entry))
-           (equal path (offer-path entry))
-           (not (equal commit (offer-commit entry)))
+      (and (hub-repository-matches-p git (offer-git entry))
+           (or (not (equal git (offer-git entry)))
+               (not (equal path (offer-path entry)))
+               (not (equal commit (offer-commit entry))))
            commit))))
 
-(defun move-hub-clone (entry &optional (root *cells-directory*))
+(defun note-hub-cell-loaded (cell &optional (root *cells-directory*))
+  "Record that this image now runs CELL's folder as it stands on disk under
+ROOT: updates *LOADED-HUB-PINS* and, when its fasls carry a content key,
+CELL's CONTENT-KEY."
+  (when cell
+    (let ((pin (hub-pin cell.name root)))
+      (if pin
+          (setf (gethash cell.name *loaded-hub-pins*) pin)
+          (remhash cell.name *loaded-hub-pins*)))
+    (when (and cell.content-key *peripheral-cache-directory* root (uiop:directory-exists-p root))
+      (let* ((folders (mapcar #'make-cell-folder (cell-folders root)))
+             (keys (peripheral-content-keys folders))
+             (current (content-key keys cell.name)))
+        (when current
+          (setf cell.content-key current)))))
+  cell)
+
+(defun stale-loaded-hub-cells (&optional (root *cells-directory*))
+  "Names of loaded hub cells whose folder on disk under ROOT no longer matches
+what this image loaded, in load order: catches both clones tracked in
+*LOADED-HUB-PINS* and clones loaded before this release via CONTENT-KEY."
+  (when (and root (uiop:directory-exists-p root))
+    (let ((keys nil)
+          (keys-computed nil)
+          (stale '()))
+      (dolist (cell *cells* (nreverse stale))
+        (when (and (eq cell.state :loaded) cell.path)
+          (let ((disk-pin (hub-pin cell.name root)))
+            (multiple-value-bind (loaded-pin tracked-p)
+                (gethash cell.name *loaded-hub-pins*)
+              (cond
+                (tracked-p
+                 (unless (equal loaded-pin disk-pin)
+                   (push cell.name stale)))
+                ((and disk-pin cell.content-key *peripheral-cache-directory*)
+                 (unless keys-computed
+                   (setf keys (ignore-errors
+                                (peripheral-content-keys
+                                 (mapcar #'make-cell-folder (cell-folders root))))
+                         keys-computed t))
+                 (let ((current (and keys (content-key keys cell.name))))
+                   (when (and current (not (equal current cell.content-key)))
+                     (push cell.name stale))))))))))))
+
+(defun move-hub-clone (entry &optional (root *cells-directory*) on-replaced)
   "Put ENTRY's folder, cloned at its commit (CLONE-INSTALL), in place of the
 hub install of its name under ROOT: the clone there is set aside while it
 goes in and put back when that fails (REPLACE-HUB-CLONE). => NIL."
-  (replace-hub-clone (offer-name entry) root (lambda (target) (clone-install entry target))))
+  (replace-hub-clone (offer-name entry) root (lambda (target) (clone-install entry target))
+                     :on-replaced on-replaced))
 
-(defun refresh-hub-clones (&key (root *cells-directory*) (shipped (shipped-cells)) hub (apply t))
+(defun refresh-hub-clones (&key (root *cells-directory*) (shipped (shipped-cells)) hub (apply t) on-moved)
   "Move each hub clone under ROOT on to what stands for it now: this image's
 own folder when this image ships one of its name (SHIPPED), else the commit
 Nodecode's own index pins it at in HUB, the hub's entries as HUB-CELLS
 answers them -- or a function answering them, called once and only when a
 clone needs it -- when that entry still names the clone's repository and
-folder and its pin moved. With APPLY NIL nothing moves.
+folder and its pin moved. With APPLY NIL nothing moves. When ON-MOVED is
+given, it is called with (NAME ASIDE TARGET) after each folder is replaced
+and before ASIDE is deleted.
 => (values the names moved -- or that would move -- in folder order,
 ((NAME . TEXT) ...) for the ones that failed)."
   ;; A clone is pinned to the commit its index named the day it was made, and
@@ -3374,19 +3602,24 @@ folder and its pin moved. With APPLY NIL nothing moves.
                               entry)))
               (when (or own next)
                 (when apply
-                  (if own
-                      (replace-hub-clone name root
-                                         (lambda (target)
-                                           (declare (ignore target))
-                                           (install-cell name :root root :offers (list own))))
-                      (move-hub-clone next root)))
+                  (let ((after (when on-moved
+                                 (lambda (aside target)
+                                   (funcall on-moved name aside target)))))
+                    (if own
+                        (replace-hub-clone name root
+                                           (lambda (target)
+                                             (declare (ignore target))
+                                             (install-cell name :root root :offers (list own)))
+                                           :on-replaced after)
+                        (move-hub-clone next root after))))
                 (push name moved)))))))
     (values (nreverse moved) (nreverse failed))))
 
-(defun replace-hub-clone (name root install)
+(defun replace-hub-clone (name root install &key on-replaced)
   "Put the folder INSTALL, called with the target folder, makes in place of
 the hub clone NAME under ROOT: the clone set aside first, and put back when
-INSTALL signals. => NIL."
+INSTALL signals. When ON-REPLACED is given, it is called with (ASIDE TARGET)
+after INSTALL succeeds and before ASIDE is deleted. => NIL."
   (let* ((target (merge-pathnames (format nil "~a/" name) root))
          (home (uiop:pathname-parent-directory-pathname (uiop:ensure-directory-pathname root)))
          (staging (merge-pathnames ".cell-staging/" home))
@@ -3404,8 +3637,11 @@ INSTALL signals. => NIL."
                                    ((probe-file target) (remove-tree target))))
                             (sb-posix:rename (native-path aside) (native-path target)))))
       (funcall install target))
-    (remove-tree aside)
-    (ignore-errors (uiop:delete-empty-directory staging))
+    (unwind-protect
+         (when on-replaced
+           (funcall on-replaced aside target))
+      (remove-tree aside)
+      (ignore-errors (uiop:delete-empty-directory staging)))
     nil))
 
 (defun install-cell (name &key (root *cells-directory*) (offers (shipped-cells)))

@@ -231,6 +231,45 @@ LISTEN-HOST took, both closed on the way out."
             (two (cl+ssl:make-context :verify-location bundle)))
         (is (not (cffi:pointer-eq one two)) "a named location is fresh: its file may change")))))
 
+(defun context-root-count (context)
+  "How many certificates and CRLs CONTEXT's store holds."
+  (cffi:foreign-funcall "OPENSSL_sk_num"
+                        :pointer (cffi:foreign-funcall "X509_STORE_get0_objects"
+                                                       :pointer (cffi:foreign-funcall "SSL_CTX_get_cert_store"
+                                                                                      :pointer context :pointer)
+                                                       :pointer)
+                        :int))
+
+(deftest a-shared-context-takes-the-roots-the-release-carries ()
+  ;; A Mac release opens an OpenSSL of its own, which has no Homebrew
+  ;; cert.pem to read, so it carries Mozilla's roots as lib/cert.pem beside
+  ;; the executable (tools/build/openssl/build.sh). Each shared context loads
+  ;; them on top of the default location; a release that carries none loads
+  ;; nothing more, and a file OpenSSL refuses leaves no error queued for the
+  ;; next call on the thread to read as its own.
+  ;; The bundle is the suite's own one-certificate CA (test/engine), so the
+  ;; test needs no system bundle, which Windows has none of.
+  (let ((bundle (asdf:system-relative-pathname :nodecode "test/engine/loopback-ca.pem")))
+    (with-temp-trees ((release "release"))
+      (is (null (nlk::carried-roots release)) "a release without lib/cert.pem carries no roots")
+      (let ((carried (merge-pathnames "lib/cert.pem" release)))
+        (ensure-directories-exist carried)
+        (uiop:copy-file bundle carried)
+        (is (equal (truename carried) (nlk::carried-roots release)) "lib/cert.pem beside the executable"))
+      (let ((context (cl+ssl::ssl-ctx-new (cl+ssl::tls-method))))
+        (unwind-protect
+             (progn
+               (is (null (nlk::add-carried-roots context nil)) "no bundle, nothing loaded")
+               (is (zerop (context-root-count context)) "an empty store stays empty")
+               (is (eq t (nlk::add-carried-roots context (nlk::carried-roots release))) "the carried bundle loads")
+               (is (= 1 (context-root-count context)) "its root is in the store")
+               (let ((junk (merge-pathnames "junk.pem" release)))
+                 (with-open-file (out junk :direction :output :if-exists :supersede)
+                   (write-string "no certificate here" out))
+                 (is (null (nlk::add-carried-roots context junk)) "a file that is no bundle is refused")
+                 (is (zerop (cffi:foreign-funcall "ERR_peek_error" :unsigned-long)) "and leaves no error queued")))
+          (cl+ssl::ssl-ctx-free context))))))
+
 (deftest http-caller-can-refuse-redirects-without-changing-the-default ()
   (let (limits)
     (with-stubbed-fdefinition (dex:request (url &rest keys)
@@ -239,3 +278,79 @@ LISTEN-HOST took, both closed on the way out."
       (is (= 200 (nth-value 1 (nlk:http :get "http://127.0.0.1/"))))
       (is (= 200 (nth-value 1 (nlk:http :get "http://127.0.0.1/" :max-redirects 0))))
       (is (equal '(0 5) limits) "existing callers follow five; the probe can require the original endpoint"))))
+
+(deftest dial-a-wss-handshake-leaves-cl+ssl-s-check-flag-as-it-found-it ()
+  ;; websocket-driver's client sets cl+ssl's process-wide check flag before
+  ;; each wss handshake. Left set, it is every later stream's :VERIFY default
+  ;; -- on Windows the release feed's, checked then against a context that
+  ;; trusts no root. The peer here takes the connection and hangs up: the
+  ;; handshake fails, after the flag was set.
+  (let ((cl+ssl::*ssl-check-verify-p* :unspecified)
+        (listener (usocket:socket-listen "127.0.0.1" 0 :reuse-address t :element-type '(unsigned-byte 8))))
+    (nlk:with-cleanup ((usocket:socket-close listener))
+      (let ((peer (bt2:make-thread (lambda () (ignore-errors (usocket:socket-close (usocket:socket-accept listener))))
+                                   :name "a wss peer that hangs up")))
+        (is (signals-error error
+              (wsd:start-connection (wsd:make-client (format nil "wss://127.0.0.1:~d/" (usocket:get-local-port listener))))))
+        (bt2:join-thread peer)
+        (is (eq :unspecified cl+ssl::*ssl-check-verify-p*) "and cl+ssl's check flag is as it was")))))
+
+;;; A peer that holds its listening socket and answers nothing -- a frozen
+;;; gateway -- still has the kernel complete the connect, so a handshake
+;;; with no bound of its own read for ever (2026-12-02).
+
+(defun silent-listener ()
+  "A loopback listener that never accepts: the kernel completes each
+connect into its backlog and nothing ever answers. => the listener, its port."
+  (let ((listener (usocket:socket-listen "127.0.0.1" 0 :reuse-address t :backlog 8)))
+    (values listener (usocket:get-local-port listener))))
+
+(deftest a-websocket-handshake-nobody-answers-ends ()
+  (multiple-value-bind (listener port) (silent-listener)
+    (let ((outcome (list :waiting))
+          (started (get-internal-real-time)))
+      (unwind-protect
+           (progn
+             (nlk:spawn "silent handshake"
+               (let ((nlk::*websocket-handshake-seconds* 0.5)
+                     (client (wsd:make-client (format nil "ws://127.0.0.1:~d/" port))))
+                 (setf (car outcome)
+                       (handler-case (progn (wsd:start-connection client) :connected)
+                         (error (condition) condition)))))
+             (nlk:wait-until (lambda () (not (eq (car outcome) :waiting)))
+                             (nlk:deadline-after 5) 0.05)
+             (is (typep (car outcome) 'nlk::websocket-handshake-timeout) "a handshake nobody answers ends in its own error")
+             (is (< (/ (- (get-internal-real-time) started) internal-time-units-per-second) 3) "at its bound, not the caller's patience")
+             (is (search "no answer in 0.5s" (princ-to-string (car outcome))) "and says how long it waited"))
+        ;; a handshake still reading takes the reset of the backlog
+        (usocket:socket-close listener)))))
+
+(deftest a-websocket-handshake-deadline-a-microsecond-early-still-becomes-an-error ()
+  ;; Linux futex waits inside DIAL (%CONDITION-WAIT) can wake and signal
+  ;; SB-SYS:DEADLINE-TIMEOUT a microsecond before GET-INTERNAL-REAL-TIME reaches
+  ;; ENDS. Because SBCL bound a fresh *DEADLINE* for our handshake bound, that
+  ;; signal must still become WEBSOCKET-HANDSHAKE-TIMEOUT rather than escaping
+  ;; as a raw SERIOUS-CONDITION.
+  (let ((nlk::*websocket-handshake-seconds* 10)
+        (client (wsd:make-client "ws://127.0.0.1:1/")))
+    (is (signals-error nlk::websocket-handshake-timeout
+          (nlk::call-with-handshake-bound
+           client (lambda () (error 'sb-sys:deadline-timeout :seconds 10)))))
+    (is (signals-error nlk::websocket-handshake-timeout
+          (sb-sys:with-deadline (:seconds 60)
+            (nlk::call-with-handshake-bound
+             client (lambda () (error 'sb-sys:deadline-timeout :seconds 10))))))))
+
+(deftest a-websocket-handshake-lets-an-earlier-enclosing-deadline-pass-through ()
+  ;; An enclosing deadline that falls before *WEBSOCKET-HANDSHAKE-SECONDS* is
+  ;; the caller's own deadline and must pass through untouched.
+  (let ((nlk::*websocket-handshake-seconds* 10)
+        (client (wsd:make-client "ws://127.0.0.1:1/"))
+        (sem (bt2:make-semaphore :name "enclosing-deadline-test")))
+    (is (eq :enclosing
+            (handler-case
+                (sb-sys:with-deadline (:seconds 0.05)
+                  (nlk::call-with-handshake-bound
+                   client (lambda () (bt2:wait-on-semaphore sem :timeout nil))))
+              (nlk::websocket-handshake-timeout () :handshake)
+              (sb-sys:deadline-timeout () :enclosing))))))

@@ -32,6 +32,18 @@ N; KEYS reach RECORD-EVENT, whose answer this is."
 
 ;;; --- lifecycle and ordering ---------------------------------------------
 
+(deftest the-test-reads-of-a-session-reach-past-its-first-page (with-session-store ("s-1"))
+  ;; The idempotence and ordering helpers read the session's whole log: a
+  ;; fact written past the first page of events is counted, listed and found.
+  (let ((n (+ 50 nlk::*default-page-size*)))
+    (loop for i from 1 to n do (record-probe "s-1" i))
+    (nlk:record-event "s-1" "late" (list :turn (1+ n)))
+    (is (= n (count-session-events "s-1" "probe")) "every probe is counted, past the first page too")
+    (is (= (+ n 2) (length (session-events "s-1")) (length (event-kinds-for "s-1"))) "the created fact, every probe and the late fact")
+    (is (equal "late" (car (last (event-kinds-for "s-1")))) "the newest fact ends the listing")
+    (is (session-event "s-1" :kind "late") "a kind first written past the first page is found")
+    (is (= 1 (length (session-events "s-1" :kind "late"))))))
+
 (deftest events-append-and-read-back-in-seq-order (with-session-store ("s-1"))
   (let ((seqs (loop for n from 1 to 3 collect (record-probe "s-1" n))))
     (is (apply #'< seqs) "seq is monotonic")
@@ -710,3 +722,190 @@ miss when the memory cannot answer."
     (is (null (nlk:events :session-id "missing" :as :rows
                           :columns '("kind" "count(*)") :group-by '(1))))
     (is (signals-error error (nlk:events :as :count :group-by '("kind"))))))
+
+;;; --- the directory's triggers ---------------------------------------------
+;;; The directory follows the log by two triggers, each session row running
+;;; one: the facts that move a column run the one that keeps them all, every
+;;; other row the clock's. Replayed over the same rows they leave each column
+;;; as the one trigger before them did, quoted value for quoted value; an open
+;;; that finds that one trigger keeps the directory it kept, and one that
+;;; finds a trigger it does not know builds it again.
+
+(defun %legacy-directory-trigger ()
+  "The one trigger that kept the directory through 0.1.17, as it was written."
+  (format nil "create trigger if not exists session_directory_follows_the_log
+      after insert on events when new.session_id is not null
+      begin
+        insert into session_directory (session_id, updated_at)
+          values (new.session_id, new.occurred_at)
+          on conflict (session_id) do update set updated_at = excluded.updated_at;
+        update session_directory
+           set created_at = new.occurred_at,
+               cwd = coalesce(json_extract(new.payload, '$.cwd'), ''),
+               parent = json_extract(new.payload, '$.parent'),
+               anchor_turn_id = json_extract(new.payload, '$.anchor-turn-id')
+         where session_id = new.session_id
+           and new.kind = '~a' and new.aggregate_type = 'session';
+        update session_directory
+           set cwd = coalesce(json_extract(new.payload, '$.cwd'), '')
+         where session_id = new.session_id
+           and new.kind = '~a' and new.aggregate_type = 'session';
+        update session_directory set title = ~a
+         where session_id = new.session_id and new.kind = '~a';
+        update session_directory
+           set prompt = coalesce(prompt, ~a), message_count = message_count + 1
+         where session_id = new.session_id and new.kind = '~a';
+        update session_directory set message_count = message_count + 1
+         where session_id = new.session_id and new.kind = '~a';
+        update session_directory set source = ~a
+         where session_id = new.session_id and new.kind = '~a' and source is null;
+        update session_directory set turn_id = new.turn_id, turn_kind = new.kind
+         where session_id = new.session_id and new.kind in (~{'~a'~^, ~});
+        update session_directory
+           set waits = coalesce(json_extract(new.payload, '$.question'), ''),
+               waits_turn = new.turn_id
+         where session_id = new.session_id and new.kind = '~a';
+        update session_directory set prompt = null
+         where session_id = new.session_id and ~a;
+      end"
+          nlk::+kind-session-created+ nlk::+kind-session-moved+
+          (nlk::directory-text-sql "new.payload" "$.title") nlk::+kind-session-title+
+          (nlk::directory-prompt-sql "new.payload") nlk::+kind-input-committed+
+          nlk::+kind-assistant-completed+
+          (nlk::directory-text-sql "new.invocation_json" "$.source.kind") nlk::+kind-turn-started+
+          nlk::+turn-lifecycle-kinds+ nlk::+kind-session-waits+
+          (nlk::directory-retract-to-root-sql "new")))
+
+(defun %directory-trigger-rows ()
+  "Session rows that reach every column the directory keeps, and rows that
+must reach none: (SESSION KIND AGGREGATE PAYLOAD TURN INVOCATION)."
+  (let ((retract nlk::+head-move-reason-retract+))
+    `(("d-1" ,nlk::+kind-session-created+ "session" "{\"cwd\":\"/w\",\"parent\":false}" nil nil)
+      ("d-1" ,nlk::+kind-turn-started+ "turn" "{}" "u-1" "{\"source\":{\"kind\":\"channel\"}}")
+      ("d-1" ,nlk::+kind-input-committed+ "turn" "{\"message\":\"\\n  \\tFix the build\\nthen ship\"}" "u-1" nil)
+      ("d-1" "turn.tool_call_started" "turn" "{\"call-id\":\"c\"}" "u-1" nil)
+      ("d-1" ,nlk::+kind-workspace-captured+ "session" "{\"cwd\":\"/never\"}" nil nil)
+      ("d-1" ,nlk::+kind-assistant-completed+ "turn" "{}" "u-1" nil)
+      ("d-1" ,nlk::+kind-session-waits+ "session" "{\"question\":\"Ship it?\"}" "u-1" nil)
+      ("d-1" ,nlk::+kind-turn-completed+ "turn" "{}" "u-1" nil)
+      ("d-1" ,nlk::+kind-session-title+ "session" "{\"title\":\"Named\"}" nil nil)
+      ("d-1" ,nlk::+kind-session-moved+ "session" "{\"cwd\":\"/w2\"}" nil nil)
+      ("d-1" ,nlk::+kind-head-moved+ "session" ,(format nil "{\"reason\":\"~a\"}" retract) nil nil)
+      ("d-1" ,nlk::+kind-turn-started+ "turn" "{}" "u-2" "{\"source\":{\"kind\":\"cron\"}}")
+      ("d-1" ,nlk::+kind-input-committed+ "turn" "{\"message\":\"second ask\"}" "u-2" nil)
+      ("d-1" ,nlk::+kind-session-title+ "session" "{\"title\":\"\"}" nil nil)
+      ("d-1" ,nlk::+kind-head-moved+ "session"
+       ,(format nil "{\"reason\":\"~a\",\"target-turn-id\":\"u-1\"}" retract) nil nil)
+      ("d-2" ,nlk::+kind-session-created+ "session"
+       "{\"cwd\":\"/x\",\"parent\":\"d-1\",\"anchor-turn-id\":\"u-1\"}" nil nil)
+      ("d-2" ,nlk::+kind-turn-started+ "turn" "{}" "u-3" "{\"source\":{\"kind\":\"team\"}}")
+      ("d-2" ,nlk::+kind-session-waits+ "session" "{}" "u-3" nil)
+      ("d-2" ,nlk::+kind-turn-failed+ "turn" "{}" "u-3" nil)
+      ("d-2" ,nlk::+kind-turn-started+ "turn" "{}" "u-4" "{\"source\":{\"kind\":\"gateway\"}}")
+      ("d-2" ,nlk::+kind-turn-cancelled+ "turn" "{}" "u-4" nil)
+      ("d-3" ,nlk::+kind-session-created+ "turn" "{\"cwd\":\"/not-a-session-fact\"}" nil nil)
+      ("d-3" ,nlk::+kind-session-moved+ "turn" "{\"cwd\":\"/nor-this\"}" nil nil)
+      ("d-3" ,nlk::+kind-input-committed+ "turn" "{\"message\":42}" "u-5" nil)
+      ("d-3" ,nlk::+kind-session-title+ "session" "{\"title\":7}" nil nil)
+      ("d-4" ,nlk::+kind-turn-usage+ "turn" "{}" "u-6" nil)
+      (nil ,nlk::+kind-session-created+ "session" "{\"cwd\":\"/no-session\"}" nil nil))))
+
+(defun %directory-kept-by (triggers &optional (rows (%directory-trigger-rows)))
+  "What TRIGGERS, SQL texts, leave in a scratch directory over ROWS: each
+directory row as SQLite quotes its columns, and each change of SOURCE an
+update trigger on it saw."
+  (sqlite:with-open-database (db ":memory:")
+    (sqlite:execute-non-query db "create table events (log_position integer primary key,
+                                    session_id text, kind text, aggregate_type text, payload text,
+                                    occurred_at text, turn_id text, invocation_json text)")
+    (sqlite:execute-non-query db (first nlk::*session-directory-schema*))
+    (sqlite:execute-non-query db "create table sources (session_id, old, new)")
+    (sqlite:execute-non-query db "create trigger sources_follow after update of source on session_directory
+                                    when new.source is not old.source
+                                    begin insert into sources values (new.session_id, old.source, new.source); end")
+    (dolist (trigger triggers)
+      (sqlite:execute-non-query db trigger))
+    (loop for (session kind aggregate payload turn invocation) in rows
+          for clock from 1
+          do (sqlite:execute-non-query
+              db "insert into events (session_id, kind, aggregate_type, payload, occurred_at, turn_id,
+                                      invocation_json) values (?, ?, ?, ?, ?, ?, ?)"
+              session kind aggregate payload (format nil "2026-11-28T00:00:~2,'0dZ" clock) turn invocation))
+    (list (sqlite:execute-to-list
+           db "select quote(session_id), quote(created_at), quote(cwd), quote(parent),
+                      quote(anchor_turn_id), quote(title), quote(prompt), quote(updated_at),
+                      quote(message_count), quote(source), quote(turn_id), quote(turn_kind),
+                      quote(waits), quote(waits_turn)
+                 from session_directory order by session_id")
+          (sqlite:execute-to-list db "select session_id, old, new from sources order by rowid"))))
+
+(deftest the-split-directory-triggers-keep-the-rows-the-one-trigger-kept ()
+  (let* ((legacy (%legacy-directory-trigger))
+         (ours (mapcar #'cdr nlk::+session-directory-triggers+))
+         (kept (%directory-kept-by (list legacy))))
+    (is (equal nlk::+legacy-directory-trigger-sha256+
+               (nlk::sha256-text (subseq legacy (search "after insert" legacy)))) "the digest the open knows is the one trigger's")
+    (is (= 4 (length (first kept))) "every session row keeps a directory row, a row with no session none")
+    (is (equal '(("d-1" nil "channel") ("d-2" nil "team")) (second kept)) "each first source is seen once")
+    (is (equal kept (%directory-kept-by ours)) "the split triggers keep every column as it did")
+    (is (equal kept (%directory-kept-by (reverse ours))) "whichever of them is asked first")
+    ;; An older build opened again replaces the trigger it knows and keeps
+    ;; the clock's: the two together still count each message once.
+    (is (equal kept (%directory-kept-by (cons legacy (rest ours)))) "beside the one trigger the clock's repeats it, never counts twice")
+    (is (notany (lambda (trigger) (search " in (" trigger)) ours) "no trigger tests a kind with an IN list")
+    ;; The rows are the directory's columns, read back as SQLite holds them.
+    (is (equal '("'d-1'" "'2026-11-28T00:00:01Z'" "'/w2'" "0" "NULL" "NULL" "'second ask'"
+                 "'2026-11-28T00:00:15Z'" "3" "'channel'" "'u-2'" "'turn.started'" "'Ship it?'" "'u-1'")
+               (first (first kept))))))
+
+(deftest an-open-keeps-the-directory-the-one-trigger-kept (with-temp-store ())
+  (seed-completed-turn "dt-a" "hello there" "hi")
+  (seed-completed-turn "dt-b" "another" "yes")
+  (let ((handle (nlk::require-open-store)))
+    (flet ((standing ()
+             (mapcar #'first (sqlite:execute-to-list
+                              handle "select name from sqlite_master
+                                       where type = 'trigger' and name like 'session\\_directory\\_follows\\_%' escape '\\'
+                                       order by name")))
+           (row (id)
+             (first (sqlite:execute-to-list
+                     handle "select title, message_count from session_directory where session_id = ?" id))))
+      (let ((ours (sort (mapcar #'car nlk::+session-directory-triggers+) #'string<)))
+        (is (equal ours (standing)) "a new store stands on the split triggers")
+        ;; The store as 0.1.17 left it, and a mark the log does not hold: an
+        ;; open that kept the rows keeps the mark.
+        (dolist (name ours)
+          (sqlite:execute-non-query handle (format nil "drop trigger ~a" name)))
+        (sqlite:execute-non-query handle (%legacy-directory-trigger))
+        (sqlite:execute-non-query handle "update session_directory set title = 'kept' where session_id = 'dt-a'")
+        (nlk::apply-schema handle)
+        (is (equal ours (standing)) "the open replaces the one trigger with the split ones")
+        (is (equal '("kept" 2) (row "dt-a")) "and keeps the directory it kept")
+        (seed-user-inputs "dt-a" '("one more"))
+        (is (equal '("kept" 3) (row "dt-a")) "which they keep from there")
+        ;; A trigger it does not know: the directory is derived again.
+        (sqlite:execute-non-query handle "drop trigger session_directory_follows_the_clock")
+        (sqlite:execute-non-query handle "create trigger session_directory_follows_the_clock
+                                            after insert on events begin select 1; end")
+        (nlk::apply-schema handle)
+        (is (equal ours (standing)) "an unknown trigger goes with the rest")
+        (is (equal '(nil 3) (row "dt-a")) "and the directory is filled again from the log")
+        (is (equal '(nil 2) (row "dt-b")))))))
+
+(deftest insert-event-row-without-returning (with-session-store ("s-no-ret"))
+  ;; Pre-3.35 SQLite (macOS 10.15 Catalina ships 3.28.0, 11 Big Sur 3.32.3)
+  ;; lacks INSERT ... RETURNING; exercise the changes()+event_id fallback on
+  ;; any SQLite by binding *SQLITE-RETURNING-P* to NIL.
+  (let ((nlk::*sqlite-returning-p* nil))
+    (let* ((p1 (nlk:record-event "s-no-ret" "probe" (list :n 1) :event-id "ev-no-ret-1"))
+           (dup (nlk:record-event "s-no-ret" "probe" (list :n 1) :event-id "ev-no-ret-1"))
+           (p2 (nlk:record-event "s-no-ret" "probe" (list :n 2) :event-id "ev-no-ret-2"))
+           (rows (session-events "s-no-ret" :created nil)))
+      (is (= p1 dup) "dup returns original log position")
+      (is (< p1 p2) "distinct event advances log position")
+      (is (= 2 (length rows)) "duplicate event_id writes no second row")
+      (is (= p1 (nlk:event-log-position (first rows))) "first row matches returned pos")
+      (is (= p2 (nlk:event-log-position (second rows))) "second row matches returned pos")
+      (let ((s1 (nlk:event-aggregate-sequence (first rows)))
+            (s2 (nlk:event-aggregate-sequence (second rows))))
+        (is (= (1+ s1) s2) "aggregate sequence advances cleanly without RETURNING")))))

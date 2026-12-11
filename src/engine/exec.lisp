@@ -26,7 +26,21 @@
 
 (defconstant +exec-max-output-bytes+ (* 1024 1024)
   "Total retained output bytes per process; older bytes drop from the front.")
-(defconstant +exec-default-poll-yield-ms+ 600000)
+;;; The two default waits are set against what a wait costs. A form still
+;;; running when its call's window closes answers "running", and the model
+;;; spends a round reading that and another reading the exit: most forms that
+;;; outlive ten seconds are done inside thirty, so thirty is the call's window.
+;;; A park that outlives Anthropic's five-minute prompt cache sends the next
+;;; round into an expired entry, the whole prompt written again at 1.25x input:
+;;; so a park no caller bounded wakes inside four minutes, and only a window a
+;;; caller names reaches the ten-minute ceiling (CLAMP-EXEC-YIELD).
+(defconstant +exec-default-yield-ms+ 30000
+  "The eval call's yield window when the call names no yield_time_ms.")
+(defconstant +exec-default-poll-yield-ms+ 240000
+  "The window a park no caller bounded honours: under the prompt cache's five
+minutes.")
+(defconstant +exec-max-yield-ms+ 600000
+  "The longest window any park honours, a caller's own included.")
 
 ;;; --- octet and text plumbing ----------------------------------------------
 
@@ -440,7 +454,9 @@ and every EXEC-UPDATE of it carries."
   ;; Who stopped it, once someone did (EXEC-STOP-PROCESS): (:BY BY :REASON
   ;; WHY :AT WHEN :END OFFSET), END how far its output ran then. The first
   ;; stop is the one a card names.
-  (stopped nil))
+  (stopped nil)
+  (wakers-lock (bt2:make-lock :name "exec-wakers"))
+  (wakers nil))
 
 (nlk:access (process exec-process))
 
@@ -515,6 +531,27 @@ envelope and the harness will wake the session with the result."
 
 ;;; --- append / stop / reclaim ------------------------------------------------
 
+(defun call-with-exec-stop-waker (process waker thunk)
+  "Register WAKER on background eval PROCESS while THUNK runs. A stop already
+pending calls WAKER before THUNK. EXEC-STOP-PROCESS calls each registered
+waker outside the waker lock, after PROCESS.STOPPED is set, and never after
+THUNK's extent has ended."
+  (if (or (null process) (not (functionp waker)))
+      (funcall thunk)
+      (let ((entry (nlk::make-waker-entry waker))
+            (run nil))
+        (bt2:with-lock-held ((exec-process-wakers-lock process))
+          (if (exec-process-stopped process)
+              (setf run t)
+              (push entry (exec-process-wakers process))))
+        (when run (nlk::run-waker-entry entry))
+        (unwind-protect (funcall thunk)
+          (bt2:with-lock-held ((exec-process-wakers-lock process))
+            (setf (exec-process-wakers process)
+                  (remove entry (exec-process-wakers process) :count 1)))
+          (bt2:with-lock-held ((nlk::waker-entry-lock entry))
+            (setf (nlk::waker-entry-live entry) nil))))))
+
 (defun exec-stop-process (process &key hard message by reason &aux (thread process.wait-thread))
   "Abort a background evaluation: by default the BACKGROUND-EVAL-INTERRUPT
 condition injected into its thread; with HARD, thread termination
@@ -525,9 +562,16 @@ swallows the soft interrupt condition forces). BY names who stopped it --
   ;; MESSAGE, when given, is the value the soft abort exits with in place of
   ;; the verb's own text. Never under the registry lock (a shutdown holds it
   ;; here): the stop is one slot, set once.
-  (when (and by (null process.stopped) (eq :running process.status))
-    (setf process.stopped (list :by by :reason reason :at (get-internal-real-time)
-                                :end (exec-total-len process))))
+  (let ((wakers nil))
+    (bt2:with-lock-held ((exec-process-wakers-lock process))
+      (when (and by (null process.stopped) (eq :running process.status))
+        (setf process.stopped (list :by by :reason reason :message message
+                                    :at (get-internal-real-time)
+                                    :end (exec-total-len process))))
+      (when (or process.stopped hard)
+        (setf wakers (shiftf (exec-process-wakers process) nil))))
+    (dolist (entry wakers)
+      (nlk::run-waker-entry entry)))
   (if hard
       (when (and thread (bt2:thread-alive-p thread))
         (nlk:terminate-thread-safely thread))
@@ -839,13 +883,44 @@ WAKE-EXEC-SESSION, or — when CURSOR is given — output arrives past it, or it
   ;; guard, since wait-observable state only ever changes under this lock.
   (exec-wait registry (/ yield-ms 1000) 0.025
              (lambda (&aux (process (exec-find-locked registry id)))
-               (or (null process)
-                   (eq :exited process.status)
-                   (and cursor
-                        (or (> (exec-total-len process) cursor)
-                            (> process.shell-total process.shell-model-cursor)))
+               (or (exec-park-ready-locked process cursor)
                    ;; a wake is one-shot: taken as it is read
                    (shiftf process.wake-pending nil)))))
+
+(defun exec-park-ready-locked (process cursor)
+  "Whether a park on PROCESS has what it waits for: PROCESS gone or exited,
+or, when CURSOR is given, output past it or what its (sh ...) child wrote
+that no look has shown the model. The caller holds the registry lock."
+  (or (null process)
+      (eq :exited process.status)
+      (and cursor
+           (or (> (exec-total-len process) cursor)
+               (> process.shell-total process.shell-model-cursor)))))
+
+(defun exec-park-until-many (registry ids yield-ms &key any cursors turn)
+  "EXEC-PARK-UNTIL over IDS in one park: block until YIELD-MS elapses, every
+one of IDS is ready (EXEC-PARK-READY-LOCKED, against its own of CURSORS when
+they are given) or, with ANY, one of them is, a wait on one of them is woken
+via WAKE-EXEC-SESSION, or TURN's cancellation is requested."
+  ;; One lock hold judges every id and parks: the missed-wake guard of
+  ;; EXEC-PARK-UNTIL. The cancel needs no lock of its own, since it is one
+  ;; read of the turn's signal, and the gateway's cancel broadcasts the change
+  ;; (WAKE-EXEC-SESSION), so a cut turn's park wakes inside a tick even when
+  ;; none of IDS is its session's.
+  (exec-wait registry (/ yield-ms 1000) 0.025
+             (lambda (&aux (ready 0) (woken nil))
+               (loop for id in ids
+                     for rest = cursors then (rest rest)
+                     for process = (exec-find-locked registry id)
+                     do (when (exec-park-ready-locked process (first rest))
+                          (incf ready))
+                        ;; every pending wake of the set is taken, so none is
+                        ;; left behind to cut a later park short
+                        (when (and process (shiftf process.wake-pending nil))
+                          (setf woken t)))
+               (or woken
+                   (and turn (nlk:turn-cancellation-requested-p turn))
+                   (if any (plusp ready) (= ready (length ids)))))))
 
 (defun wake-exec-session (registry session-id)
   "Wake every parked wait on SESSION-ID's processes (turn cancellation must
@@ -1120,6 +1195,8 @@ wait thread and must not hold the lock)."
         (bt2:with-lock-held ((exec-registry-lock registry))
           (prog1 registry.processes
             (setf registry.processes '()))))
+  ;; a held wake waits on exits that are gone with them
+  (drop-exit-wake-holds)
   (exec-notify-change registry)
   t)
 
@@ -1127,12 +1204,12 @@ wait thread and must not hold the lock)."
 
 (defun clamp-exec-yield (requested default)
   "The window a park honours: REQUESTED when the call named one, else
-DEFAULT, never past ten minutes, past what the running turn's budget has
-left (meter.lisp BUDGET-REMAINING-MS), nor under 50 ms."
+DEFAULT, never past ten minutes (+EXEC-MAX-YIELD-MS+), past what the running
+turn's budget has left (meter.lisp BUDGET-REMAINING-MS), nor under 50 ms."
   ;; Every park in this file measures against it, so no wait outlasts the
   ;; turn's budget.
-  (max 50 (min 600000
-               (or (budget-remaining-ms) 600000)
+  (max 50 (min +exec-max-yield-ms+
+               (or (budget-remaining-ms) +exec-max-yield-ms+)
                (if (integerp requested) requested default))))
 
 (defun running-shell-metadata (id command)
@@ -1415,19 +1492,23 @@ the last lines its (sh ...) child had written."
 
 ;;; A deliberate park (EVAL-AWAIT) adopts it as the default bound, so an await
 ;;; honors the same yield window the tool schema promises for every other form
-;;; instead of silently parking to the ten-minute default — 10000 when the
-;;; call left yield_time_ms unset, as the schema says. NIL outside a tool
-;;; call — the operators then keep their own defaults.
+;;; instead of silently parking to the poll default (+EXEC-DEFAULT-POLL-YIELD-MS+)
+;;; - +EXEC-DEFAULT-YIELD-MS+ when the call left yield_time_ms unset, as the
+;;; schema says. NIL outside a tool call - the operators then keep their own
+;;; defaults.
 (defvar *exec-tool-yield-ms* nil
   "The executing eval call's effective yield_time_ms, bound around inline
 operator dispatch.")
 
 (defun eval-await (id &key (yield-ms (or *exec-tool-yield-ms*
                                          +exec-default-poll-yield-ms+))
-                        until-exit)
+                        (until-exit nil until-exit-p) any)
   "Park until eval ID prints new output, its (sh ...) child writes, or it
 exits — or, with UNTIL-EXIT, until it exits — then return what EVAL-STATUS
-returns."
+returns. ID may be a list of ids, waited on in one park: until every one of
+them has exited, or with ANY until one of them prints, writes or exits (with
+:UNTIL-EXIT T as well, until one exits); the answer is then EVAL-STATUS's
+plist for each distinct id, in the order given (AWAIT-BACKGROUND-EVALS)."
   ;; The park is server-side wall-clock, wakes the moment there is something
   ;; to report, and wakes on turn cancellation. Park only when a short wait
   ;; beats ending the turn: an exited evaluation is read to the model on its
@@ -1436,6 +1517,14 @@ returns."
   ;; yield_time_ms, that window bounds the park unless :YIELD-MS says
   ;; otherwise.
   (receipt-call "eval-await" id)
+  ;; A list of ids is one park for them all, where a park per id would be a
+  ;; call each, read and answered at a round's price.
+  (when (listp id)
+    (return-from eval-await
+      (await-background-evals (exec-registry-instance) id
+                              (clamp-exec-yield yield-ms +exec-default-poll-yield-ms+)
+                              :any any
+                              :until-exit (if until-exit-p until-exit (not any)))))
   (let* ((registry (exec-registry-instance))
          (process (find-background-eval registry id)))
     ;; an unknown id parks nothing: the snapshot names the ids that do exist
@@ -1445,6 +1534,47 @@ returns."
                        :cursor (unless until-exit
                                  process.model-cursor)))
     (note-background-read (eval-snapshot-plist registry id) process)))
+
+(defun await-background-evals (registry ids yield-ms &key any until-exit)
+  "EVAL-AWAIT's park over IDS, a list, at most YIELD-MS: until every one of
+IDS has exited, or printed, written or exited when UNTIL-EXIT is NIL -- with
+ANY, until one of them has. => EVAL-STATUS's plist for each distinct id of
+IDS, in the order given."
+  ;; An id no evaluation holds parks nothing and answers the :UNKNOWN plist
+  ;; that names the ids that do exist; with none known nothing parks. Each
+  ;; read advances its cursors as EVAL-STATUS does, so an exit read here is
+  ;; observed and owes the session no exit wake. A cut turn wakes the park
+  ;; unless the form it runs in was handed to the background, which runs on
+  ;; past its turn.
+  (let* ((ids (remove-duplicates ids :from-end t))
+         (processes (mapcar (lambda (id) (find-background-eval registry id)) ids))
+         (known (remove nil processes)))
+    (when known
+      (exec-park-until-many registry (mapcar #'exec-process-id known) yield-ms
+                            :any any
+                            :cursors (unless until-exit
+                                       (mapcar #'exec-process-model-cursor known))
+                            :turn (and (not (snippet-backgrounded-p)) *current-durable-turn*)))
+    ;; Several reads are no one job's card: the snippet's result shows them.
+    (let ((*read-is-the-snippet* nil))
+      (loop for id in ids
+            for process in processes
+            collect (note-background-read (eval-snapshot-plist registry id) process)))))
+
+(defun eval-await-all (ids &rest keys &key yield-ms)
+  "Park until every background eval of IDS has exited, then return
+EVAL-STATUS's plist for each, in order: (eval-await IDS), at most YIELD-MS,
+the calling eval's yield_time_ms when unset."
+  (declare (ignore yield-ms))
+  (apply #'eval-await (alexandria:ensure-list ids) :until-exit t keys))
+
+(defun eval-await-any (ids &rest keys &key yield-ms until-exit)
+  "Park until one background eval of IDS prints new output, its (sh ...)
+child writes, or it exits -- with UNTIL-EXIT, until one exits -- then return
+EVAL-STATUS's plist for each, in order: (eval-await IDS :any t), at most
+YIELD-MS, the calling eval's yield_time_ms when unset."
+  (declare (ignore yield-ms until-exit))
+  (apply #'eval-await (alexandria:ensure-list ids) :any t keys))
 
 (defun eval-interrupt (id &key force &aux (registry (exec-registry-instance))
                                           (process (find-background-eval registry id)))
@@ -1501,18 +1631,101 @@ model cursor, marks the exit observed, and reaps."
     (when-let (settle (shiftf process.snippet-capture nil)) (funcall settle))
     t))
 
+;;; Exits that land close together wake one turn. A session's idle wake is
+;;; claimed on the watcher's tick that projects an exit, so three parallel
+;;; builds finishing a second apart woke three turns, each opening a whole
+;;; prompt to read one exit. While another of the session's background
+;;; evaluations still runs, the idle claim waits for it, at most
+;;; *EXIT-WAKE-COALESCE-MS* from the first claim it held: a sibling's exit
+;;; inside the window rides the same wake, and the window's timer wakes the
+;;; session with what landed by then. An exit with no sibling running wakes
+;;; at once, as it always did; a running turn reads its exits at its next
+;;; boundary and never waits.
+
+(defparameter *exit-wake-coalesce-ms* 2000
+  "How long an idle session's exit wake waits for the session's background
+evaluations still running, so that exits landing together wake one turn. 0
+wakes at once.")
+
+(defvar *exit-wake-holds* (make-hash-table :test #'equal :synchronized t)
+  "Session id -> (DEADLINE . TIMER): the idle wake HOLD-EXIT-WAKE-P is
+holding, until DEADLINE (internal real time), when TIMER wakes it.")
+
+(defvar *exit-wake-retry* 'wake-idle-session
+  "What a held wake's timer calls with the session id when its window closes:
+the idle wake edge (gateway.lisp WAKE-IDLE-SESSION), which claims again.")
+
+(defun drop-exit-wake-hold (session-id)
+  "Forget SESSION-ID's held wake, its timer unscheduled. => NIL."
+  (when-let (hold (sb-ext:with-locked-hash-table (*exit-wake-holds*)
+                    (prog1 (gethash session-id *exit-wake-holds*)
+                      (remhash session-id *exit-wake-holds*))))
+    (cancel-timer (cdr hold)))
+  nil)
+
+(defun drop-exit-wake-holds ()
+  "Forget every held wake, each timer unscheduled: the registry is emptied."
+  (mapc #'drop-exit-wake-hold
+        (sb-ext:with-locked-hash-table (*exit-wake-holds*)
+          (alexandria:hash-table-keys *exit-wake-holds*))))
+
+(defun session-evals-running-p (registry session-id)
+  "Whether a background evaluation of SESSION-ID is still running."
+  (do-registry (process registry)
+    thereis (and (equal session-id process.session-id)
+                 process.backgrounded
+                 (eq :running process.status))))
+
+(defun hold-exit-wake-p (registry session-id &aux (now (get-internal-real-time)))
+  "Whether SESSION-ID's idle wake waits for its evaluations still running:
+one of them runs and the window opened by the first claim held has not
+closed. The first hold arms the timer that wakes the session when the window
+closes (*EXIT-WAKE-RETRY*); a claim that does not wait drops the hold."
+  (if (or (not (plusp *exit-wake-coalesce-ms*))
+          (not (session-evals-running-p registry session-id)))
+      (drop-exit-wake-hold session-id)
+      (let ((seconds (/ *exit-wake-coalesce-ms* 1000)))
+        (case (sb-ext:with-locked-hash-table (*exit-wake-holds*)
+                (let ((hold (gethash session-id *exit-wake-holds*)))
+                  (cond ((null hold)
+                         ;; The deadline is read off the clock before the timer
+                         ;; is, so it is never later than the timer's own: when
+                         ;; the timer fires and claims again, the window has
+                         ;; closed. Read after, a claiming thread kept between
+                         ;; the two reads stamped a later deadline, the timer's
+                         ;; claim found the window open and held again, and no
+                         ;; timer was left to wake the session.
+                         (let* ((deadline (deadline-after seconds))
+                                (timer (thread-timer
+                                        (lambda ()
+                                          (ignore-errors (funcall *exit-wake-retry* session-id)))
+                                        "exit-wake-hold" seconds)))
+                           (setf (gethash session-id *exit-wake-holds*) (cons deadline timer))
+                           :held))
+                        ((< now (car hold)) :held)
+                        (t :closed))))
+          (:held t)
+          (t (drop-exit-wake-hold session-id))))))
+
 (defun claim-exit-wakes (registry session-id &optional turn-id)
   "Claim every exit SESSION-ID still owes a read (EXIT-WAKE-DUE-P) whose
 spawning turn completed, or is TURN-ID, the session's running turn. => the
 ids won, in spawn order. A cancelled or failed spawner's exits are never
-claimed: a stopped turn does not come back through the work it left."
-  (loop for entry in (unobserved-exited-evals registry session-id)
-        for spawner = (getf entry :turn-id)
-        when (and (stringp spawner)
-                  (or (equal spawner turn-id)
-                      (equal nlk::+kind-turn-completed+ (nlk::turn-terminal-kind spawner)))
-                  (claim-exit-wake registry (getf entry :id)))
-          collect (getf entry :id)))
+claimed: a stopped turn does not come back through the work it left. The
+idle wake's claim, with no TURN-ID, waits while another of the session's
+background evaluations runs, at most *EXIT-WAKE-COALESCE-MS*
+(HOLD-EXIT-WAKE-P): it answers NIL until the window closes or the last of
+them exits, so exits that land together wake one turn."
+  (let ((ids (loop for entry in (unobserved-exited-evals registry session-id)
+                   for spawner = (getf entry :turn-id)
+                   when (and (stringp spawner)
+                             (or (equal spawner turn-id)
+                                 (equal nlk::+kind-turn-completed+ (nlk::turn-terminal-kind spawner))))
+                     collect (getf entry :id))))
+    (cond ((or turn-id (null ids)) (drop-exit-wake-hold session-id))
+          ((hold-exit-wake-p registry session-id) (setf ids '())))
+    (loop for id in ids
+          when (claim-exit-wake registry id) collect id)))
 
 (defun release-exit-wakes (registry ids)
   "Give back the claimed wakes of IDS that were never read: a turn admitted
@@ -1641,7 +1854,7 @@ each of IDS, as a provider's assistant message would carry them."
 ;;; Mutable material: a form that must outwait the yield window without
 ;;; detaching pushes its operator here in its own quick call first.
 (defparameter *inline-eval-operators*
-  '(eval-await eval-status eval-interrupt list-evals)
+  '(eval-await eval-await-all eval-await-any eval-status eval-interrupt list-evals)
   "Operators whose forms run inline, never backgrounded.")
 
 (defun inline-eval-form-p (form-string)
@@ -1651,7 +1864,7 @@ symbols), and a deliberate park must stay inline regardless."
   ;; Every form of the text is judged, read as the eval tool reads it
   ;; (SNIPPET-FORMS: the parens completed, then READ-SNIPPET-FORMS): a text is
   ;; inline only when all of it is, so no second form rides in behind a
-  ;; first. A form that is not a proper list is none of the four.
+  ;; first. A form that is not a proper list is none of them.
   (when-let (forms (snippet-forms form-string))
     (every (lambda (form)
              (and (typep form '(cons symbol))
@@ -1728,7 +1941,7 @@ yield-and-background lifecycle."
   ;; left for the session's tables (its capture), NIL for a snippet still
   ;; running — its wake files it — and for one that captured nothing.
   (if (inline-eval-form-p form)
-      (let ((*exec-tool-yield-ms* (if (integerp yield-ms) yield-ms 10000))
+      (let ((*exec-tool-yield-ms* (if (integerp yield-ms) yield-ms +exec-default-yield-ms+))
             (*eval-strings* strings)
             (*read-is-the-snippet* (= 1 (length (snippet-forms form)))))
         (bind (((capture text error-p) (call-snippet-captured (lambda () (eval-string form))))
@@ -1779,7 +1992,7 @@ yield-and-background lifecycle."
              :tool-call-id (or *executing-tool-call-id* ""))
           (unwind-protect
                (progn
-                 (exec-park-until registry id (clamp-exec-yield yield-ms 10000))
+                 (exec-park-until registry id (clamp-exec-yield yield-ms +exec-default-yield-ms+))
                  (let ((snapshot (exec-snapshot-since registry id 0)))
                    (if (null snapshot)
                        (failure "ERROR: background evaluation vanished")
@@ -1833,7 +2046,7 @@ yield-and-background lifecycle."
                             ;; what its (sh ...) child wrote so far: a
                             ;; command's capture is its value, read at exit
                             :opt "shell_output" (getf snapshot :shell-output)
-                            "message" "Form is still evaluating in the background. Do not wait for it: go on with anything else, or end your turn — when the evaluation exits, the harness reads it for you with an (eval-status ID) call whose result carries its remaining output and value: in this turn, after the calls running then, or, once the turn has ended, in a turn that wakes this session. Meanwhile (eval-status ID) is one non-blocking look, :SHELL-OUTPUT in it what its (sh ...) child wrote since the last; (list-evals) lists evaluations; (eval-interrupt ID) aborts one ((eval-interrupt ID :force t) if it traps the soft abort). (eval-await ID) parks at most the yield_time_ms of the call it runs in (10000 when unset), and only when a short wait beats ending the turn — never park a long window.")))))))
+                            "message" "Form is still evaluating in the background. Do not wait for it: go on with anything else, or end your turn - when the evaluation exits, the harness reads it for you with an (eval-status ID) call whose result carries its remaining output and value: in this turn, after the calls running then, or, once the turn has ended, in a turn that wakes this session. Meanwhile (eval-status ID) is one non-blocking look, :SHELL-OUTPUT in it what its (sh ...) child wrote since the last; (list-evals) lists evaluations; (eval-interrupt ID) aborts one ((eval-interrupt ID :force t) if it traps the soft abort). (eval-await ID) parks at most the yield_time_ms of the call it runs in (30000 when unset), and only when a short wait beats ending the turn - never park a long window.")))))))
             ;; A cancel that cut this call takes its evaluation with it.
             ;; The cancel reaches a parked call as the worker's unwind
             ;; (WITH-CANCELLABLE-WAIT's throw) or as the park's wake, and
@@ -1912,6 +2125,8 @@ children files on Linux, through one process table elsewhere."
                                                    (ppcre:all-matches-as-strings "\\d+" out))
                           by #'cddr collect (cons id ppid)))))
          (frontier (list pid)) (found '()))
+    ;; read only where no children files answer (#-linux below)
+    (declare (ignorable table))
     (flet ((children (parent)
              ;; a parent's direct children: the union over its threads' children files
              #+linux (ignore-errors
@@ -1931,6 +2146,64 @@ children files on Linux, through one process table elsewhere."
                        (push child next))))
                  (setf frontier next))))
     (nreverse found)))
+
+(defun proc-start-ticks (pid)
+  "PID's start time in clock ticks since boot (/proc stat field 22), or NIL:
+with the pid, what tells a process from a later one given its number."
+  #+linux
+  (when-let (text (proc-text (format nil "/proc/~d/" pid) "stat"))
+    (let ((fields (ppcre:split "\\s+" (subseq text (1+ (or (position #\) text :from-end t) -1))))))
+      (ignore-errors (parse-integer (nth 20 fields)))))
+  #-linux (progn pid nil))
+
+
+(defun signal-shell-tree (pid &key (grace 0.2))
+  "Ask the tree of PID, this image's unreaped (sh ...) child, to exit: SIGTERM
+to each descendant and its group, enumerated before any dies, then to PID and
+its group; after GRACE, SIGKILL to whatever of it is still there. The session
+wrapper (setsid) may fork, and the command then leads a session of its own
+that a signal to PID's group never reaches. A descendant is signalled only
+while its start time is the one enumerated, so a number freed and handed out
+again meanwhile is left alone; PID is unreaped, so its number is still its."
+  #+win32 (progn grace (kill-process-tree pid))
+  #-(or linux win32)
+  (let ((victims (proc-descendants pid)))
+    (flet ((hit (signal)
+             (dolist (victim victims)
+               (ignore-errors (sb-posix:kill (- victim) signal))
+               (ignore-errors (sb-posix:kill victim signal)))
+             (ignore-errors (sb-posix:kill (- pid) signal))
+             (ignore-errors (sb-posix:kill pid signal))))
+      (hit sb-posix:sigterm)
+      (loop with deadline = (+ (get-internal-real-time)
+                               (round (* grace internal-time-units-per-second)))
+            while (and (pid-live-p pid) (< (get-internal-real-time) deadline))
+            do (sleep 0.02))
+      (when (or (pid-live-p pid) (some #'pid-live-p victims))
+        (hit sb-posix:sigkill))))
+  #+linux
+  (let ((tree (loop for child in (proc-descendants pid)
+                    for start = (proc-start-ticks child)
+                    when start collect (cons child start))))
+    (labels ((same-p (entry) (eql (cdr entry) (proc-start-ticks (car entry))))
+             (running-p (id) (and (pid-live-p id) (not (eql #\Z (proc-state id)))))
+             (hit (signal)
+               (dolist (entry tree)
+                 (when (same-p entry)
+                   (ignore-errors (sb-posix:kill (- (car entry)) signal))
+                   (ignore-errors (sb-posix:kill (car entry) signal))))
+               (ignore-errors (sb-posix:kill (- pid) signal))
+               (ignore-errors (sb-posix:kill pid signal))))
+      (hit sb-posix:sigterm)
+      (loop with deadline = (+ (get-internal-real-time)
+                               (round (* grace internal-time-units-per-second)))
+            while (and (or (running-p pid) (some #'same-p tree))
+                       (< (get-internal-real-time) deadline))
+            do (sleep 0.02))
+      (when (or (running-p pid) (some #'same-p tree))
+        (hit sb-posix:sigkill))))
+  t)
+
 
 (defun kill-process-tree (pid)
   "SIGKILL PID's whole tree: the descendants enumerated BEFORE any of them
@@ -2111,13 +2384,12 @@ after N s] line."
                           (exec-process-stalled-ticks snippet) 0))
       (let* ((timed-out nil)
              (timer (and timeout
-                         (sb-ext:make-timer (lambda ()
-                                              (when (pid-live-p pid)
-                                                (setf timed-out t)
-                                                (kill-process-tree pid)))
-                                            :thread t :name "sh timeout"))))
-        (when timer (sb-ext:schedule-timer timer timeout))
-        (with-cleanup ((when timer (ignore-errors (sb-ext:unschedule-timer timer)))
+                         (thread-timer (lambda ()
+                                         (when (pid-live-p pid)
+                                           (setf timed-out t)
+                                           (kill-process-tree pid)))
+                                       "sh timeout" timeout))))
+        (with-cleanup ((when timer (cancel-timer timer))
                        (when snippet (setf (exec-process-child-pid snippet) nil))
                        (when (pid-live-p pid)
                          ;; Descendants first: a killed shell's children reparent to init
@@ -2126,7 +2398,16 @@ after N s] line."
                          (kill-process-tree pid)
                          (ignore-errors (wait-for-child pid process)))
                        (ignore-errors (close output-stream)))
-          (bind (((captured cut) (slurp-bounded output-stream *sh-capture-limit* *sh-chunk*)))
+          (bind (((captured cut)
+                  (let ((kill-tree (lambda () (signal-shell-tree pid))))
+                    (nlk::call-with-cancellation-waker
+                     *current-durable-turn*
+                     kill-tree
+                     (lambda ()
+                       (call-with-exec-stop-waker
+                        *current-exec-process*
+                        kill-tree
+                        (lambda () (slurp-bounded output-stream *sh-capture-limit* *sh-chunk*))))))))
             ;; The tree goes before the wait: a child still writing into a pipe
             ;; nobody reads would block there forever, and the wait with it.
             (when (and cut (pid-live-p pid)) (kill-process-tree pid))
@@ -2142,10 +2423,79 @@ after N s] line."
             ;; The status on the evaluation, as the verdict its exit is shown
             ;; with: a surface reads the field, never the [exit N] line.
             (when snippet (setf (exec-process-shell-exit snippet) status))
+            (when (and snippet (exec-process-stopped snippet))
+              (apply #'error 'background-eval-interrupt
+                     (let ((msg (getf (exec-process-stopped snippet) :message)))
+                       (and msg (list :message msg)))))
             (values (if (eql status 0)
                         answer
                         (format nil "~a~&[exit ~a]" answer status))
                     status))))))))
+
+;;; --- waiting on a condition -------------------------------------------------
+;;; A model waiting on the world -- a deploy to land, a port to open, a file to
+;;; appear -- spent a provider round per look: `sleep 10 && check' as one
+;;; (sh ...) a call, each read and answered at a whole prompt's price, twenty
+;;; to fifty times over. EVAL-WAIT-UNTIL keeps the loop in the image: the
+;;; probes run one after another on the evaluating thread, and the pause
+;;; between two is a condition wait, which an interrupt or a cancel's
+;;; broadcast breaks at once where a shell's sleep would hold its child to the
+;;; end. The form is an ordinary one: inside its call's yield_time_ms its
+;;; answer is the call's, and past it the wait goes on in the background, its
+;;; answer read to the model by the exit wake once the condition holds.
+
+(defconstant +wait-until-max-timeout-ms+ (* 24 60 60 1000)
+  "The longest an EVAL-WAIT-UNTIL probes: a day.")
+
+(defun eval-wait-until (command &key (interval-ms 2000) (timeout-ms 240000) directory)
+  "Run COMMAND as SH runs it, in DIRECTORY when given, every INTERVAL-MS (held
+to 100..60000) until it exits 0, TIMEOUT-MS (held to a day) passes, or the
+turn it waits in is cancelled: one call, and no model round between probes.
+=> (:STATUS S :ATTEMPTS N :ELAPSED-MS MS :EXIT-CODE C :OUTPUT TEXT), S one
+of :MATCHED, :TIMEOUT and :INTERRUPTED, C and TEXT the last probe's status
+and output, its last 4,000 characters."
+  ;; An interrupt (eval-interrupt, a cut call, shutdown) unwinds the wait as
+  ;; it does any form, killing a probe mid-run with SH's own cleanup; on a
+  ;; background evaluation's thread that is the only stop, so the cancel
+  ;; check below reads a turn only where no evaluation is running the wait.
+  ;; Each probe bounds itself to what the timeout has left, so a probe that
+  ;; hangs cannot outlast the wait.
+  (check-type command (or string cons))
+  (check-type interval-ms real)
+  (check-type timeout-ms real)
+  (receipt-call "eval-wait-until" command)
+  (let* ((registry (exec-registry-instance))
+         (interval (max 100 (min 60000 (round interval-ms))))
+         (timeout (max 0 (min +wait-until-max-timeout-ms+ (round timeout-ms))))
+         (started (get-internal-real-time))
+         (deadline (deadline-after (/ timeout 1000)))
+         (turn (and (null *current-exec-process*) *current-durable-turn*))
+         (attempts 0)
+         (output "")
+         (status nil))
+    (labels ((left-seconds ()
+               (/ (max 0 (- deadline (get-internal-real-time))) internal-time-units-per-second))
+             (cancelled-p ()
+               (and turn (nlk:turn-cancellation-requested-p turn)))
+             (answer (verdict &aux (cut (- (length output) 4000)))
+               (list :status verdict
+                     :attempts attempts
+                     :elapsed-ms (elapsed-ms started)
+                     :exit-code status
+                     :output (if (plusp cut)
+                                 (format nil "[~:d earlier character~:p cut]~%~a" cut (subseq output cut))
+                                 output))))
+      (loop
+        (when (cancelled-p) (return (answer :interrupted)))
+        (multiple-value-setq (output status)
+          ;; the call's card names the wait, not each of its probes
+          (let ((*executing-tool-call-id* nil))
+            (sh command :directory directory :timeout (max 1 (ceiling (left-seconds))))))
+        (incf attempts)
+        (when (eql 0 status) (return (answer :matched)))
+        (let ((pause (min (/ interval 1000) (left-seconds))))
+          (unless (plusp pause) (return (answer :timeout)))
+          (exec-wait registry pause 0.025 #'cancelled-p))))))
 
 ;;; --- the strings side-channel and the file verbs -------------------------
 ;;; Literal text used to reach a file only by tunneling JSON -> Lisp string
@@ -2225,12 +2575,28 @@ it, whose entry STRINGS carries, replaced by that entry as a string literal."
         (error () text))
       text))
 
+(defun native-file-pathname (text &aux (step (position-if (lambda (ch) (find ch #+win32 "/\\" #-win32 "/")) text)))
+  "TEXT, a file's name as a shell writes it, as a pathname: `[', `*' and
+`?' are characters in it, never wildcards, and a leading `~/' or `~USER/' is
+that home."
+  ;; Read as a Lisp namestring, a Next.js route folder, app/[slug]/page.tsx,
+  ;; is a pattern with no native name, and every verb on it refused.
+  (if (and step (plusp step) (char= #\~ (char text 0))
+           (not (find-if (lambda (ch) (find ch "*?[]{}\\")) text :end step)))
+      (merge-pathnames (uiop:parse-native-namestring (subseq text (1+ step)))
+                       (pathname (subseq text 0 (1+ step))))
+      (uiop:parse-native-namestring text)))
+
 (defun eval-snippet-path (path)
   "PATH resolved the way SH anchors its children: a relative path is
-against the session's directory, else the image's."
-  (if-let (directory (ambient-session-directory))
-    (merge-pathnames path (uiop:ensure-directory-pathname directory))
-    (merge-pathnames path)))
+against the session's directory, else the image's. A string is a file's own
+name (NATIVE-FILE-PATHNAME), so answer it back with UIOP:NATIVE-NAMESTRING."
+  (let ((path (if (stringp path) (native-file-pathname path) path)))
+    (if-let (directory (ambient-session-directory))
+      (merge-pathnames path (if (stringp directory)
+                                (uiop:parse-native-namestring directory :ensure-directory t)
+                                (uiop:ensure-directory-pathname directory)))
+      (merge-pathnames path))))
 
 (defun write-file-text (path text)
   "The one atomic writer under EDIT and WRITE-FILE: parents created, the
@@ -2442,7 +2808,7 @@ answer a receipt naming the line."
          (text (handler-case (uiop:read-file-string resolved
                                                     :external-format :utf-8)
                  (error (e) (error "cannot read ~a: ~a"
-                                   (namestring resolved) e))))
+                                   (uiop:native-namestring resolved) e))))
          (crlf (and (crlf-file-text-p text)
                     (or (bare-newline-p old) (bare-newline-p new))))
          (old (if crlf (crlf-text old) old))
@@ -2459,7 +2825,7 @@ answer a receipt naming the line."
                  finally (return (values best at)))
          (if (zerop matched)
              (error "~a does not contain OLD, not even its first character"
-                    (namestring resolved))
+                    (uiop:native-namestring resolved))
              (let ((point (+ position matched)))
                ;; A carriage return prints as nothing: a divergence there
                ;; (a file of mixed endings) says so, or both sides read alike.
@@ -2468,7 +2834,7 @@ answer a receipt naming the line."
                        file continues ~s~%OLD continues  ~s~:[~;~%~
                        The file's line ends in a carriage return (CRLF) ~
                        where OLD's ends in a bare newline.~]"
-                      (namestring resolved) matched
+                      (uiop:native-namestring resolved) matched
                       (1+ (count #\Newline text :end point))
                       (subseq text point (min (length text) (+ point 60)))
                       (subseq old matched (min (length old) (+ matched 60)))
@@ -2476,12 +2842,12 @@ answer a receipt naming the line."
                            (< matched (length old)) (char= #\Newline (char old matched))))))))
       ((search old text :start2 (+ start (length old)))
        (error "OLD occurs ~d times in ~a; widen it until it names one place"
-              (ppcre:count-matches `(:sequence ,old) text) (namestring resolved)))
+              (ppcre:count-matches `(:sequence ,old) text) (uiop:native-namestring resolved)))
       (t
        (let ((edited (uiop:strcat (subseq text 0 start) new (subseq text (+ start (length old))))))
          (write-file-text resolved edited)
          (format nil "edited ~a: line ~d, -~d +~d line~:p~{~@[; ~a~]~}"
-                 (namestring resolved)
+                 (uiop:native-namestring resolved)
                  (1+ (count #\Newline text :end start))
                  (text-line-count old) (text-line-count new)
                  (cons (and crlf "its CRLF line endings kept")
@@ -2504,7 +2870,7 @@ newline says so, since a reader that counts newlines finds one line fewer."
     ;; receipts differ by one character only, and a model reading the file
     ;; back (wc -l, a cat) spends a round checking for a lost character.
     (format nil "wrote ~a: ~d line~:p, ~d character~:p~:[~; (no trailing newline)~]~{~@[; ~a~]~}"
-            (namestring resolved) (text-line-count text) (length text)
+            (uiop:native-namestring resolved) (text-line-count text) (length text)
             (/= (text-line-count text) (count #\Newline text))
             (source-clauses resolved text before))))
 
@@ -2551,9 +2917,9 @@ fetched picture, and a file an answer names. LOOK reads a file up to
   "The PNG file a terminal can be shown for the image at RESOLVED: RESOLVED
 itself when its bytes already are a PNG, a cached transcode of it when they
 are not, and NIL when no transcoder on this box would make one
-(NLT:*PNG-TRANSCODERS*). Answers a namestring."
+(NLT:*PNG-TRANSCODERS*). Answers a native namestring."
   (if (equal media-type "image/png")
-      (namestring resolved)
+      (uiop:native-namestring resolved)
       (let ((cached (image-cache-file octets "png")))
         (with-handlers ((error () nil))
           (let ((ready (or (and (equal "image/png"
@@ -2561,7 +2927,7 @@ are not, and NIL when no transcoder on this box would make one
                                 cached)
                            (progn (ensure-directories-exist cached)
                                   (nlt:transcode-to-png resolved cached)))))
-            (and ready (namestring ready)))))))
+            (and ready (uiop:native-namestring ready)))))))
 
 ;;; The picture an answer names is drawn from its bytes as they were when the
 ;;; answer was written, whatever the file holds later: the image keeps them
@@ -2602,21 +2968,21 @@ bytes — and answer a one-line receipt."
       (error "~a reads text only, by models.dev; (select-model ...) one whose input includes image, then look again"
              *model*))
     (let ((turn (or *current-durable-turn*
-                    (error "no turn is running to show ~a in" (namestring resolved)))))
+                    (error "no turn is running to show ~a in" (uiop:native-namestring resolved)))))
       (when (turn-images-withheld-p (nlk:durable-turn-turn-id turn))
         (error "~a ~a did not accept two requests that carried this turn's images and would not take ~a either; work from the file another way, or (select-model ...) one whose input includes image"
-               *provider* *model* (namestring resolved)))
+               *provider* *model* (uiop:native-namestring resolved)))
       (bind (((sent sent-type sent-width sent-height)
               (handler-case (fit-image octets)
                 (image-unfit (e)
                   (error "~a cannot be shown: ~a; shrink or convert it first"
-                         (namestring resolved) (image-unfit-reason e))))))
+                         (uiop:native-namestring resolved) (image-unfit-reason e))))))
         (attach-turn-images (nlk:durable-turn-turn-id turn)
                             (list (cons sent-type (cl-base64:usb8-array-to-base64-string sent)))
                             :anchor (json-value *executing-tool-call-id* :text))
         (let ((fact (display-fact "image" (image-fact resolved octets))))
           (format nil "[image: ~a, ~a~@[~a~], ~:d bytes~@[~a~]; shown to you from the next round until this turn ends]"
-                  (namestring resolved) media-type
+                  (uiop:native-namestring resolved) media-type
                   (when-let (width (gethash "width" fact))
                     (format nil " ~dx~d" width (gethash "height" fact)))
                   (length octets)
@@ -2635,13 +3001,13 @@ they open an image of no more than CEILING bytes. => (values OCTETS RESOLVED)."
                 octets (make-array (if (> size ceiling) (min size 16) size)
                                    :element-type '(unsigned-byte 8)))
           (read-sequence octets in))
-      (error (e) (error "cannot read ~a: ~a" (namestring resolved) e)))
+      (error (e) (error "cannot read ~a: ~a" (uiop:native-namestring resolved) e)))
     (unless (image-media-type octets)
       (error "~a is not an image this verb can show: its bytes open no PNG, JPEG, GIF or WebP"
-             (namestring resolved)))
+             (uiop:native-namestring resolved)))
     (when (> size ceiling)
       (error "~a is ~:d bytes, over the ~:d-byte ceiling one image may take; shrink it first"
-             (namestring resolved) size ceiling))
+             (uiop:native-namestring resolved) size ceiling))
     (values octets resolved)))
 
 (defun image-fact (resolved octets &key target &aux (media-type (image-media-type octets)))
@@ -2658,12 +3024,12 @@ RESOLVED NIL is a picture that came as bytes with no file -- a prompt's
                  "source" (cond (target "answer") (resolved "look") (t "prompt"))
                  :opt "target" target
                  :opt "id" (and kept (subseq (nlk::sha256-text octets) 7))
-                 :opt "path" (and resolved (namestring resolved))
+                 :opt "path" (and resolved (uiop:native-namestring resolved))
                  "media_type" media-type
                  "bytes" (length octets)
                  :opt "width" width
                  :opt "height" height
-                 :opt "copy_path" (and copy (namestring copy))
+                 :opt "copy_path" (and copy (uiop:native-namestring copy))
                  :opt "png_path" (when-let (file (or copy resolved))
                                    (image-preview-png file octets media-type)))))
 
@@ -2767,7 +3133,7 @@ nothing, which is no fence's to repeat."
                               "description" "One or more Common Lisp forms, evaluated in order. Multi-line welcome: parens a multi-line snippet leaves open are closed by its indentation; a one-line snippet must close its own.")
                       "yield_time_ms" (make-json-object
                                        "type" "integer"
-                                       "description" "Milliseconds to wait before the form continues in the background (never killed; the harness reads its exit to you when it lands). Default 10000, max 600000; also bounds an (eval-await N) park.")
+                                       "description" "Milliseconds to wait before the form continues in the background (never killed; the harness reads its exit to you when it lands). Default 30000, max 600000; also bounds an (eval-await N) park.")
                       "strings" (make-json-object
                                  "type" "object"
                                  "additionalProperties" (make-json-object

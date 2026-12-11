@@ -243,7 +243,16 @@ STAT is refilled for the next file, so FN reads it before it returns."
   ;; stat there answers 0 for every inode, and fails outright on a path that
   ;; ends in a separator, as every folder's here does -- keyed by stat, the
   ;; walk visited no file at all.
-  (labels ((walk (directory &aux (key #+win32 (file-identity directory)
+  (labels ((join-name (directory name)
+             ;; Keep ASCII paths narrow without first allocating a wide copy.
+             ;; Non-base characters retain their full representation; every
+             ;; callback still receives its own independently retainable path.
+             (let ((name (narrow-string name)))
+               (concatenate (if (and (typep directory 'simple-base-string)
+                                     (typep name 'simple-base-string))
+                                'simple-base-string 'string)
+                            directory name)))
+           (walk (directory &aux (key #+win32 (file-identity directory)
                                       #-win32 (and (ignore-errors (sb-posix:stat directory stat))
                                                    (format nil "~d:~d" (sb-posix:stat-dev stat)
                                                            (sb-posix:stat-ino stat)))))
@@ -256,7 +265,7 @@ STAT is refilled for the next file, so FN reads it before it returns."
                          do (let ((name (sb-posix:dirent-name entry)))
                               ;; dot entries: . and .., .git, .NAME.tmp
                               (when (and (plusp (length name)) (char/= #\. (char name 0)))
-                                (let ((full (concatenate 'string directory name)))
+                                (let ((full (join-name directory name)))
                                   (when (ignore-errors (sb-posix:stat full stat))
                                     ;; The mode test, not S_ISDIR: SBCL's sb-posix
                                     ;; carries the mode constants on every platform
@@ -265,9 +274,9 @@ STAT is refilled for the next file, so FN reads it before it returns."
                                     ;; three.
                                     (if (= (logand (sb-posix:stat-mode stat) sb-posix:s-ifmt)
                                            sb-posix:s-ifdir)
-                                        (walk (concatenate 'string full "/"))
+                                        (walk (join-name full "/"))
                                         (funcall fn full stat))))))))))))
-    (walk (namestring (uiop:ensure-directory-pathname root)))))
+    (walk (narrow-string (namestring (uiop:ensure-directory-pathname root))))))
 
 (defun folder-key (&aux (manifest '()))
   "The launch key: sha256 over a canonical manifest of everything the load
@@ -511,6 +520,31 @@ pid, open fds and job control carry over."
                           file vector)
                          (sb-alien::get-errno)))))))
         (format nil "execv ~a: ~a" file (errno-text errno))))))
+
+(defun run-in-place (path argv)
+  "Run PATH on ARGV -- argv[0] included -- in this process's place: the exec
+(EXEC-PROGRAM), and on Windows, which has no exec, PATH started as this
+process's successor (START-SUCCESSOR) and this process gone (MAKE-WAY-FOR).
+Answers only the refusal, as text."
+  #-win32 (exec-program path argv)
+  #+win32
+  (let ((path (uiop:native-namestring path)))
+    (mapc #'finish-output (list *standard-output* *error-output*))
+    (multiple-value-bind (pid condition)
+        (ignore-errors
+         (call-with-unsevered-stdio
+          (lambda () (start-successor (cons path (rest argv))))))
+      (if pid
+          (make-way-for pid path)
+          (format nil "start ~a: ~a" path condition)))))
+
+#+win32
+(defun make-way-for (pid path)
+  "End this process for its successor, process PID running PATH, as an exec
+would have ended it: at once, saying so, its exit code 0."
+  (format t "~&~a runs in this process's place as process ~d~%" path pid)
+  (finish-output)
+  (sb-ext:exit :code 0 :abort t))
 
 (defun warm-pointer-path ()
   "The file naming this build's published image: written when one is
@@ -1303,6 +1337,7 @@ its dump."
   ;; would refuse to save beside -- a repeating timer mid-callback is not
   ;; even on the list, and schedules itself again as the callback ends.
   ;; The scheduler's lock is held, so no thread re-arms the alarm in between.
+  (stop-timer-scheduler)
   (flet ((unschedule-all ()
            (dolist (timer (sb-ext:list-all-timers))
              (ignore-errors (sb-ext:unschedule-timer timer)))))
@@ -1315,10 +1350,47 @@ its dump."
                  (uiop:string-prefix-p "Timer " (or (sb-thread:thread-name thread) "")))
         (sb-thread:join-thread thread :default nil :timeout 10)))
     (unschedule-all))
+  #+win32 (retire-timer-thread)
   ;; A nursery a load raised comes back on a timer (WITH-NURSERY); unscheduled,
   ;; the image would carry the raise and the floor it found into every
   ;; process it starts.
   (restore-nursery))
+
+#+win32
+(defun retire-timer-thread (&optional (seconds 10))
+  "Stop SBCL's Windows timer thread, every timer unscheduled first, while the
+scheduler's lock is free; wait SECONDS for it, then close its waitable timer.
+=> whether no such thread is left. A save hook: every dump on Windows runs it,
+and a process that goes on after starts both again with its next timer."
+  ;; Windows has no SIGALRM: the first timer a process arms starts one
+  ;; thread, `System timer watchdog thread', that waits on a waitable timer
+  ;; and runs the expired timers under the scheduler's lock. SAVE-LISP-AND-DIE
+  ;; stops that thread itself (ITIMER-EMULATION-DEINIT), but holding the same
+  ;; lock: the stop wakes the thread, the thread goes for the lock to run the
+  ;; expired timers before it unwinds, and the save waits on the thread for
+  ;; good. Every Windows dump of a process that had ever armed a timer hung
+  ;; there -- the release build once LOAD-CELLS raised the nursery (WITH-NURSERY
+  ;; comes back down on a timer) in the load warm.lisp runs. Stopped here, with
+  ;; the lock free, the thread takes it, finds nothing due, and unwinds; the
+  ;; save then finds neither the thread nor its timer left to close. Both go
+  ;; together, as SBCL makes them: a timer armed after this, by a process
+  ;; whose save refused or that never meant to save, starts them both again.
+  (dolist (timer (sb-ext:list-all-timers))
+    (ignore-errors (sb-ext:unschedule-timer timer)))
+  (let ((thread sb-impl::*timer-thread*))
+    (when (and thread (sb-thread:thread-alive-p thread))
+      (ignore-errors (sb-thread:terminate-thread thread))
+      (ignore-errors (sb-thread:join-thread thread :default nil :timeout seconds)))
+    (unless (and thread (sb-thread:thread-alive-p thread))
+      (sb-int:with-system-mutex (sb-impl::*scheduler-lock*)
+        (when (eq thread sb-impl::*timer-thread*)
+          (let ((handle (shiftf sb-impl::*waitable-timer-handle* nil)))
+            (when handle
+              (sb-win32::os-close-wtimer handle)))
+          (setf sb-impl::*timer-thread* nil)))
+      t)))
+
+#+win32 (pushnew 'retire-timer-thread sb-ext:*save-hooks*)
 
 (defun warm-dump-records (&optional (stream *error-output*))
   "The records a dump freezes: the folder loaded directly, never through the

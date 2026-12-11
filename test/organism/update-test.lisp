@@ -426,7 +426,7 @@ it runs pushes :STOPPED or :STARTED onto (CAR LOG)."
   (with-saved-globals ((nle::*gateway-run* t) (nle::*serving* t) (nle::*fronted* nil))
     (with-stubbed-fdefinitions ((nlk:gateway-installed-p (&optional home) nil)
                                 (nlk:organism-binary () "/opt/nodecode/current/nodecode"))
-      (is (eq #-win32 :exec #+win32 nil (nle::restart-way)) "by hand, itself")))
+      (is (eq :exec (nle::restart-way)) "by hand, itself")))
   (with-saved-globals ((nle::*gateway-run* nil) (nle::*serving* t) (nle::*fronted* t))
     (with-stubbed-fdefinitions ((nlk:gateway-installed-p (&optional home) nil)
                                 (nlk:organism-binary () "/opt/nodecode/current/nodecode"))
@@ -435,6 +435,29 @@ it runs pushes :STOPPED or :STARTED onto (CAR LOG)."
     (with-stubbed-fdefinitions ((nlk:gateway-installed-p (&optional home) nil)
                                 (nlk:organism-binary () nil))
       (is (null (nle::restart-way)) "an image no installed binary started cannot"))))
+
+(deftest a-headless-owner-s-restart-runs-its-binary-again-in-its-place
+    (let ((started '()) (made-way '())))
+  ;; The page's restart of a headless serve (LIFECYCLE :SERVE :RESTART) lets
+  ;; the store go and ends in RUN-CURRENT-AGAIN. Windows has no exec: there it
+  ;; answered `exec ...: not on Windows', and the serve exited with nothing to
+  ;; bring it back. Now the binary starts as this process's successor.
+  (with-stubbed-fdefinitions ((nlk:organism-binary () "C:\\nc\\current\\nodecode.exe")
+                              (nlk::close-inherited-descriptors () nil)
+                              #-win32
+                              (nlk::exec-program (path argv)
+                                (push (cons path (rest argv)) started)
+                                nil)
+                              #+win32
+                              (nlk::start-successor (command) (push command started) 4242)
+                              #+win32
+                              (nlk::make-way-for (pid path)
+                                (declare (ignore path))
+                                (push pid made-way)
+                                nil))
+    (is (null (nle::run-current-again '("nodecode" "serve"))) "no refusal")
+    (is (equal '(("C:\\nc\\current\\nodecode.exe" "serve")) started) "the installed binary, on this process's own arguments")
+    #+win32 (is (equal '(4242) made-way) "and this process makes way for it")))
 
 (deftest update-exit-for-restart-execs-in-place-with-no-unit (let ((next '())))
   (with-saved-globals ((nle::*stop-reason* nil) (nle::*restart-reason* "an update"))
@@ -557,6 +580,84 @@ ended by CRLF, then closes. => (values PORT LISTENER)."
       (is-carrying (text (refusal-text error (nle::feed-open-socket (format nil "http://127.0.0.1:~d/feed" port))))
         ("404" "a failed answer is refused with its status")))))
 
+(defun serve-one-tls-answer (&rest lines)
+  "A listener on 127.0.0.1 that shakes hands under the loopback fixture's
+certificate (self-signed for IP 127.0.0.1, beside provider-watchdog-test),
+reads one request and writes LINES, each ended by CRLF, then closes; a
+client that refuses the certificate hangs up first. => (values PORT LISTENER)."
+  (let ((listener (usocket:socket-listen "127.0.0.1" 0 :reuse-address t
+                                         :element-type '(unsigned-byte 8)))
+        (answer (format nil "~{~a~C~C~}" (mapcan (lambda (l) (list l #\Return #\Newline)) lines))))
+    (nlk:spawn "feed-tls-answer"
+      (ignore-errors
+       (let ((client (usocket:socket-accept listener)))
+         (nlk:with-cleanup ((usocket:socket-close client))
+           (let ((stream (cl+ssl:make-ssl-server-stream (usocket:socket-stream client)
+                                                        :certificate (loopback-ca-path "loopback-ca.pem")
+                                                        :key (loopback-ca-path "loopback-ca-key.pem"))))
+             (loop with tail = 0
+                   for byte = (read-byte stream nil nil)
+                   while byte
+                   do (setf tail (if (member byte '(10 13)) (1+ tail) 0))
+                   until (>= tail 4))
+             (write-sequence (sb-ext:string-to-octets answer :external-format :latin-1) stream)
+             (finish-output stream)
+             (close stream))))))
+    (values (usocket:get-local-port listener) listener)))
+
+(defun serve-one-tls-label (label)
+  "SERVE-ONE-TLS-ANSWER of a feed naming LABEL, chunked. => (values PORT LISTENER)."
+  (let ((event (format nil "data: ~a~%~%" label)))
+    (serve-one-tls-answer "HTTP/1.1 200 OK" "Content-Type: text/event-stream"
+                          "Transfer-Encoding: chunked" "" (format nil "~x" (length event)) event "0" "")))
+
+(defmacro with-windows-tls-defaults (&body body)
+  "BODY with cl+ssl's stream defaults as a Windows image holds them: no
+:VERIFY by default, the check flag unset."
+  `(let ((cl+ssl:*make-ssl-client-stream-verify-default* nil)
+         (cl+ssl::*ssl-check-verify-p* :unspecified))
+     ,@body))
+
+(defun shake-wss-hands-with-a-peer-that-hangs-up ()
+  "One wss handshake, as a nodecode.ai round's socket or a channel's opens
+one, against a loopback peer that takes the connection and hangs up."
+  (let ((listener (usocket:socket-listen "127.0.0.1" 0 :reuse-address t :element-type '(unsigned-byte 8))))
+    (nlk:with-cleanup ((usocket:socket-close listener))
+      (let ((peer (bt2:make-thread (lambda () (ignore-errors (usocket:socket-close (usocket:socket-accept listener))))
+                                   :name "a wss peer that hangs up")))
+        (ignore-errors
+         (wsd:start-connection (wsd:make-client (format nil "wss://127.0.0.1:~d/" (usocket:get-local-port listener)))))
+        (bt2:join-thread peer)))))
+
+(deftest update-feed-socket-checks-its-host-where-cl+ssl-checks-nothing ()
+  ;; On Windows cl+ssl's own default checks no certificate; the feed's
+  ;; socket checks its host's anyway. This host's is self-signed, and no
+  ;; root the system trusts vouches for it.
+  (with-windows-tls-defaults
+    (multiple-value-bind (port listener) (serve-one-tls-label "rel42")
+      (nlk:with-cleanup ((usocket:socket-close listener))
+        (is (signals-error cl+ssl::ssl-error-verify
+              (close (nle::feed-open-socket (format nil "https://127.0.0.1:~d/api/release/feed?pointer=x" port)))))))))
+
+(deftest update-feed-socket-opens-a-host-it-trusts-after-a-wss-handshake ()
+  ;; The feed reconnects after a wss socket -- a nodecode.ai round's, a
+  ;; channel's, the link line's -- shook hands in this image. On Windows it
+  ;; was then refused `tls certificate rejected' at every reconnect until a
+  ;; restart: websocket-driver's handshake had set cl+ssl's check flag, and
+  ;; the feed's stream was checked against cl+ssl's global context, which
+  ;; trusts no root there. The feed trusts the loopback fixture here as a box
+  ;; trusts its system's roots.
+  (with-windows-tls-defaults
+    (let ((nle::*feed-ca-location* (loopback-ca-path "loopback-ca.pem"))
+          (labels '()))
+      (shake-wss-hands-with-a-peer-that-hangs-up)
+      (multiple-value-bind (port listener) (serve-one-tls-label "rel42")
+        (nlk:with-cleanup ((usocket:socket-close listener))
+          (let ((stream (nle::feed-open-socket (format nil "https://127.0.0.1:~d/api/release/feed?pointer=x" port))))
+            (nlk:with-cleanup ((ignore-errors (close stream)))
+              (nlk:read-events stream (lambda (payload) (push (nlk:trimmed payload) labels) nil) :idle 10)))))
+      (is (equal '("rel42") labels) "the host's label, the handshake checked"))))
+
 (defmacro with-octet-pipe ((in out) &body body &aux (read-fd (gensym)) (write-fd (gensym)))
   "BODY with IN an octet fd-stream reading what OUT, a character stream,
 writes: a socket's shape, where only a deadline bounds a read."
@@ -632,7 +733,7 @@ lasts is said once, in words."
   (is (equal "" (get-output-stream-string said)) "an outage shorter than the window is not said")
   (is-table (condition words) (search words (nle::feed-failure-text condition "https://feed.test/api/release/feed"))
     ((make-condition 'usocket:ns-try-again-error :host-or-ip "feed.test")
-     "host not found at feed.test" "a name the resolver could not answer yet")
+     "temporary DNS failure at feed.test" "a name the resolver could not answer yet")
     ((make-condition 'usocket:network-unreachable-error)
      "network unreachable" "no route out")
     ((make-condition 'simple-error :format-control "event stream silent for ~a seconds"
@@ -1266,3 +1367,194 @@ URL when it connects, is ended so that look starts it on the new channel."
     (with-saved-globals ((nle::*release-directory* releases))
       (is (search "`nodecode update tv7' goes back to it and holds there" (nle::release-note "tv7" "tv8")))
       (is (not (search "goes back" (nle::release-note "tv6" "tv8"))) "not to a release no longer laid out"))))
+
+(deftest update-refresh-hub-installs-converges-hot-cell-live-and-restarts-hooks ()
+  ;; Moving a loaded hub cell on disk without converging left a hot-upgraded
+  ;; gateway running the old cell's code (and hooked function objects) in RAM
+  ;; indefinitely. Hot cell updates now converge live and restart the cell so
+  ;; its hooks bind the new functions with zero gateway restart.
+  (with-temp-trees ((remote "hub-live-remote") (home "hub-live-home"))
+    (let* ((root (merge-pathnames "cells/" home))
+           (name (format nil "nl-hub-live-~36r" (random (expt 36 6))))
+           (pkg-name (string-upcase name))
+           (hook-key (format nil "~a-hook" name))
+           (point (intern (format nil "HUB-LIVE-POINT-~a" pkg-name) :keyword)))
+      (labels ((cell-src (val &optional extra-struct)
+                 (format nil "(defpackage #:~a (:use #:cl) (:export #:start-cell #:handle))
+(in-package #:~a)
+~@[~a~%~](defun handle (op next) (declare (ignore op next)) ~s)
+(defun start-cell (config)
+  (declare (ignore config))
+  (nlk:hook ~s ~s #'handle)
+  (lambda () (nlk:unhook ~s ~s)))~%"
+                         name name extra-struct val point hook-key point hook-key))
+               (git (dir &rest args)
+                 (string-trim '(#\Newline)
+                              (nlk::run-checked (append (list "git" "-C" dir "-c" "user.name=nl" "-c" "user.email=nl@nl"
+                                                              "-c" "commit.gpgsign=false")
+                                                        *fixture-git-config* args)
+                                                (lambda (err) (error "git ~a: ~a" (first args) err))))))
+        (multiple-value-bind (repo old)
+            (hub-fixture-repository
+             remote name
+             (lambda (folder)
+               (alexandria:write-string-into-file (cell-src :v1) (merge-pathnames "cell.lisp" folder) :if-exists :supersede)
+               (write-temp-file (merge-pathnames "test/cell-test.lisp" folder) "(format nil \"v1\")~%")))
+          (alexandria:write-string-into-file
+           (cell-src :v2 "(defstruct fresh-cache-row key)")
+           (merge-pathnames "cell.lisp" (uiop:ensure-directory-pathname repo)) :if-exists :supersede)
+          (write-temp-file (merge-pathnames "test/cell-test.lisp" (uiop:ensure-directory-pathname repo))
+                           "(format nil \"v2\")~%")
+          (git repo "add" "-A")
+          (git repo "commit" "--quiet" "-m" "hot fix")
+          (let ((new (git repo "rev-parse" "HEAD")))
+            (is (hub-install (hub-offer name repo old) root))
+            (with-saved-globals ((nlk::*cells-directory* root)
+                                 (nlk::*cells* '())
+                                 (nle::*hub-restart-pending* '())
+                                 (nlk::*peripheral-cache-directory* nil))
+              (nlk:with-cleanup ((ignore-errors (nle::stop-cells (list name)))
+                                 (ignore-errors (nlk:unhook point hook-key))
+                                 (nlk:note-standing "hub-cells" nil :info)
+                                 (when (find-package pkg-name) (delete-package pkg-name)))
+                (let ((asdf:*central-registry* asdf:*central-registry*)
+                      (asdf::*immutable-systems* asdf::*immutable-systems*))
+                  (nlk:load-cells :root root)
+                  (nle::start-cells (list name))
+                  (is (eq :v1 (nlk:call-hooked point :ask (lambda (op) (declare (ignore op)) :base))) "old hook runs before refresh")
+                  (with-stubbed-fdefinition (nlk:hub-cells (&rest args)
+                                              (declare (ignore args))
+                                              (list (hub-offer name repo new)))
+                    (let ((msg (nle::refresh-hub-installs :apply t)))
+                      (is (search "updated from the hub and is live" msg) (format nil "reports live update: ~a" msg))
+                      (is (null (board-line "hub-cells")) "no pending restart notice after live converge")
+                      (is (null nle::*hub-restart-pending*) "no restart pending")
+                      (is (eq :v2 (nlk:call-hooked point :ask (lambda (op) (declare (ignore op)) :base))) "restarted cell rebound its hook live"))))))))))))
+
+(deftest update-refresh-hub-installs-persists-notice-and-restarts-when-boot-state-or-prior-drift ()
+  ;; A hub cell whose update holds boot state (changed defstruct) cannot go live:
+  ;; the standing notice must persist across subsequent checks (never wiped once
+  ;; disk matches the pin) and a gateway that can restart schedules restart-when-idle.
+  ;; Likewise, an already-running gateway whose hub cell drifted on disk before
+  ;; hot-upgrading is caught in ANNOUNCE-UPGRADED via CELL-CONTENT-KEY.
+  (with-temp-trees ((remote "hub-held-remote") (home "hub-held-home") (pcache "hub-held-pcache"))
+    (let* ((root (merge-pathnames "cells/" home))
+           (name (format nil "nl-hub-held-~36r" (random (expt 36 6))))
+           (pkg-name (string-upcase name))
+           (restarts '()))
+      (labels ((cell-src (struct-def val)
+                 (format nil "(defpackage #:~a (:use #:cl) (:export #:start-cell #:val))
+(in-package #:~a)
+~a
+(defun val () ~s)
+(defun start-cell (config) (declare (ignore config)) nil)~%"
+                         name name struct-def val))
+               (git (dir &rest args)
+                 (string-trim '(#\Newline)
+                              (nlk::run-checked (append (list "git" "-C" dir "-c" "user.name=nl" "-c" "user.email=nl@nl"
+                                                              "-c" "commit.gpgsign=false")
+                                                        *fixture-git-config* args)
+                                                (lambda (err) (error "git ~a: ~a" (first args) err))))))
+        (multiple-value-bind (repo old)
+            (hub-fixture-repository
+             remote name
+             (lambda (folder)
+               (alexandria:write-string-into-file (cell-src "(defstruct row a)" :v1)
+                                                  (merge-pathnames "cell.lisp" folder) :if-exists :supersede)))
+          (alexandria:write-string-into-file
+           (cell-src "(defstruct row a b)" :v2)
+           (merge-pathnames "cell.lisp" (uiop:ensure-directory-pathname repo)) :if-exists :supersede)
+          (git repo "add" "-A")
+          (git repo "commit" "--quiet" "-m" "changed struct")
+          (let ((new (git repo "rev-parse" "HEAD")))
+            (is (hub-install (hub-offer name repo old) root))
+            (with-saved-globals ((nlk::*cells-directory* root)
+                                 (nlk::*cells* '())
+                                 (nle::*hub-restart-pending* '())
+                                 (nlk::*peripheral-cache-directory* pcache)
+                                 (nlk::*image-stamp* "held-test")
+                                 (nle::*installed-build* t))
+              (nlk:with-cleanup ((nlk:note-standing "hub-cells" nil :info)
+                                 (when (find-package pkg-name) (delete-package pkg-name)))
+                (let ((asdf:*central-registry* asdf:*central-registry*)
+                      (asdf::*immutable-systems* asdf::*immutable-systems*))
+                  (nlk:load-cells :root root)
+                  (with-stubbed-fdefinitions ((nlk:hub-cells (&rest args)
+                                                (declare (ignore args))
+                                                (list (hub-offer name repo new)))
+                                              (nle::restart-way () :unit)
+                                              (nle::restart-when-idle (to &key reason)
+                                                (push (list to reason) restarts)))
+                    (let ((msg (nle::refresh-hub-installs :apply t)))
+                      (is (search "the gateway's restart, once no turn is running" msg) msg)
+                      (is (equal (list name) nle::*hub-restart-pending*))
+                      (is (equal (list (list name "a hub cell update")) restarts))
+                      (is (eq :v1 (funcall (find-symbol "VAL" pkg-name))) "old code stands until restart"))
+                    ;; A second check (disk already at NEW) must NOT wipe the standing notice
+                    (nle::refresh-hub-installs :apply t)
+                    (is (search name (or (board-line "hub-cells") "")) "notice survives subsequent checks")
+                    ;; Simulate a pre-fix gateway hot-upgrading with prior disk drift
+                    (setf nle::*hub-restart-pending* '()
+                          restarts '())
+                    (remhash name nlk::*loaded-hub-pins*)
+                    (nlk:note-standing "hub-cells" nil :info)
+                    (with-stubbed-fdefinitions ((nle::restart-channels-when-idle (v) (declare (ignore v)) nil)
+                                                (nle::broadcast-organism (&rest args) (declare (ignore args)) (values nil 0)))
+                      (nle::announce-upgraded (uiop:ensure-directory-pathname home) "tv-fix" "hot")
+                      (is (search name (or (board-line "hub-cells") "")) "announce-upgraded catches prior disk drift")
+                      (is (equal (list (list name "a hub cell update")) restarts) "announce-upgraded schedules restart"))))))))))))
+
+(deftest update-locally-refreshes-behind-hub-clones (with-organism-tree ("tv2" (upg-source 2 "a")))
+  ;; Offline `nodecode update' (no gateway serving) used to update only the core
+  ;; release and never move behind hub clones, so the next boot loaded the stale
+  ;; hub cell. Even when already at the current release, --check leaves the clone
+  ;; alone and a real update moves it to the hub's pin.
+  (with-temp-trees ((remote "offline-hub-remote") (home "offline-hub-home"))
+    (let* ((root (merge-pathnames "cells/" home))
+           (name "nl-hub-offline"))
+      (multiple-value-bind (repo old) (hub-fixture-repository remote name)
+        (let* ((new (flet ((git (&rest args)
+                             (string-trim '(#\Newline)
+                                          (nlk::run-checked (append (list "git" "-C" repo "-c" "user.name=nl" "-c" "user.email=nl@nl"
+                                                                          "-c" "commit.gpgsign=false")
+                                                                    *fixture-git-config* args)
+                                                            (lambda (err) (error "git ~a: ~a" (first args) err))))))
+                      (alexandria:write-string-into-file
+                       "offline fix" (merge-pathnames "fix.txt" (uiop:ensure-directory-pathname repo)))
+                      (git "add" "-A")
+                      (git "commit" "--quiet" "-m" "fix")
+                      (git "rev-parse" "HEAD")))
+               (marker (merge-pathnames (format nil "~a/.hub" name) root)))
+          (is (hub-install (hub-offer name repo old) root))
+          (with-saved-globals ((nlk::*cells-directory* root)
+                               (nlk::*cells* '())
+                               (nle::*installed-build* t)
+                               (nle::*hub-restart-pending* '()))
+            (with-stubbed-fdefinitions ((nle::organism-port () nil)
+                                        (nle::window-release () nil)
+                                        (nlk:hub-cells (&rest args)
+                                          (declare (ignore args))
+                                          (list (hub-offer name repo new))))
+              (nle::update-text '("tv2" "--check"))
+              (is (equal old (second (uiop:read-file-lines marker))) "--check does not move hub clones")
+              (let ((answer (nle::update-text '("tv2"))))
+                (is (equal new (second (uiop:read-file-lines marker))) "offline update moves behind hub clone")
+                (is (search name answer) (format nil "offline update mentions moved cell: ~a" answer)))
+              ;; Even when already at the target release (:current), offline update moves a behind hub clone
+              (let ((newer (flet ((git (&rest args)
+                                    (string-trim '(#\Newline)
+                                                 (nlk::run-checked (append (list "git" "-C" repo "-c" "user.name=nl" "-c" "user.email=nl@nl"
+                                                                                 "-c" "commit.gpgsign=false")
+                                                                           *fixture-git-config* args)
+                                                                   (lambda (err) (error "git ~a: ~a" (first args) err))))))
+                             (alexandria:write-string-into-file
+                              "offline fix 2" (merge-pathnames "fix2.txt" (uiop:ensure-directory-pathname repo)))
+                             (git "add" "-A")
+                             (git "commit" "--quiet" "-m" "fix 2")
+                             (git "rev-parse" "HEAD"))))
+                (with-stubbed-fdefinition (nlk:hub-cells (&rest args)
+                                            (declare (ignore args))
+                                            (list (hub-offer name repo newer)))
+                  (let ((answer (nle::update-text (list (nle::effective-label)))))
+                    (is (equal newer (second (uiop:read-file-lines marker))) "offline update moves hub clone when already current")
+                    (is (search name answer) (format nil "mentions moved cell when current: ~a" answer))))))))))))

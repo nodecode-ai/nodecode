@@ -17,6 +17,11 @@
 ;;;;   E7. an exited backgrounded evaluation wakes its completed turn's
 ;;;;       session exactly once: a turn no one typed, opening on an
 ;;;;       (eval-status ID) call whose result carries the exit.
+;;;;   E8. one (eval-await IDS) parks for several evaluations at once and
+;;;;       reads each, so an exit it returned wakes nothing later.
+;;;;   E9. (eval-wait-until COMMAND) probes in the image until COMMAND exits
+;;;;       0, its timeout passes, or it is stopped -- no model round between.
+;;;;   E10. exits of one session that land close together wake one turn.
 
 (in-package #:nodecode.test)
 
@@ -676,17 +681,58 @@ completed. BODY runs with SID bound."
       ;; An explicit :yield-ms in the form still outranks the tool window.
       (await "(eval-await ~d :yield-ms 100 :until-exit t)" 600000))))
 
-;; With no yield_time_ms the call's window is the schema's 10000, and a bare
-;; (eval-await N) inside it parks that long at most, never the ten-minute
-;; operator default.
+;; With no yield_time_ms the call's window is the schema's 30000: a bare
+;; (eval-await N) inside it waits out a form that takes twelve seconds, which
+;; the old ten-second default answered "running" and left to a second round.
 (deftest inline-eval-await-parks-the-default-window-when-the-call-names-none (with-exec-registry (registry))
   (shadowing-import 'nle::eval-await '#:nodecode.evolved)
-  (let* ((id (spawn-test-eval registry :linger 30))
+  (let* ((id (spawn-test-eval registry :linger 12))
          (start (get-internal-real-time))
          (result (nle::background-capable-eval (format nil "(eval-await ~d :until-exit t)" id) nil))
          (elapsed-ms (round (* 1000 (- (get-internal-real-time) start)) internal-time-units-per-second)))
-    (is (< 8000 elapsed-ms 15000) elapsed-ms)
-    (is (search ":RUNNING" (string-upcase result)))))
+    (is (< 11000 elapsed-ms 25000) elapsed-ms)
+    (is (search ":EXITED" (string-upcase result)) result)))
+
+;; The windows every park is given, read at the park itself: thirty seconds for
+;; a call that names none, inline or backgrounded; four minutes, under the
+;; prompt cache's five, for an await no caller bounded; a caller's own window
+;; as it asked, up to the ten-minute ceiling.
+(deftest every-park-gets-its-default-window-and-a-named-one-is-honoured (with-exec-registry (registry))
+  (shadowing-import 'nle::eval-await '#:nodecode.evolved)
+  (is (= 30000 nle::+exec-default-yield-ms+))
+  (is (= 240000 nle::+exec-default-poll-yield-ms+))
+  (is (= 600000 nle::+exec-max-yield-ms+))
+  (let ((id (spawn-test-eval registry :linger 30))
+        (windows '()))
+    (with-stubbed-fdefinition (nle::exec-park-until (registry id window &key cursor)
+                                (push window windows)
+                                nil)
+      (flet ((window-of (thunk)
+               (setf windows '())
+               (funcall thunk)
+               ;; the call's own park, the first it made
+               (car (last windows))))
+        ;; a call that names no window, an inline await in it and a form's own
+        (is (= 30000 (window-of (lambda () (nle::background-capable-eval (format nil "(eval-await ~d)" id) nil)))))
+        (is (= 30000 (window-of (lambda () (nle::background-capable-eval "(progn (sleep 0.05) 1)" nil)))))
+        ;; the window a call names
+        (is (= 45000 (window-of (lambda () (nle::background-capable-eval "(progn (sleep 0.05) 1)" 45000)))))
+        ;; an await no call bounds wakes under the five-minute prompt cache
+        (is (= 240000 (window-of (lambda () (nle::eval-await id)))))
+        ;; a named window up to the ceiling, and no further
+        (is (= 600000 (window-of (lambda () (nle::eval-await id :yield-ms 600000)))))
+        (is (= 600000 (window-of (lambda () (nle::eval-await id :yield-ms 900000)))))))))
+
+;; The model reads the windows in the eval tool's schema and in (help :eval):
+;; both say what the constants are.
+(deftest the-eval-schema-and-help-say-the-default-windows ()
+  (let ((yield (gethash "description"
+                        (gethash "yield_time_ms"
+                                 (gethash "properties" (getf (second (nle::find-tool "eval")) :parameters)))))
+        (help (cddr (assoc :eval nle::*help-topics*))))
+    (is (search (format nil "Default ~d, max ~d" nle::+exec-default-yield-ms+ nle::+exec-max-yield-ms+) yield) yield)
+    (is (search (format nil "(default ~d, at most ~d)" nle::+exec-default-yield-ms+ nle::+exec-max-yield-ms+) help))
+    (is (search (format nil "(~d when unset)" nle::+exec-default-yield-ms+) help))))
 
 ;; The look from the turn that backgrounded an evaluation says to end the
 ;; turn; a later turn's look — a wake's opener — is no poll.
@@ -785,6 +831,21 @@ completed. BODY runs with SID bound."
   (multiple-value-bind (output status) (nle:sh "printf 'x\\377y'; exit 3")
     (is (search "x?y" output) output)
     (is (eql 3 status) "the status survives the bad byte")))
+
+(deftest sh-reads-a-lead-byte-past-unicode-as-?-never-a-type-error ()
+  ;; SBCL's fd-stream decoder took F5-FF for a four-byte lead: F5 91 A9 AE
+  ;; built a code past U+10FFFF, CODE-CHAR signalled a TYPE-ERROR before
+  ;; :REPLACEMENT was asked, and the command's whole output was lost; F8 88
+  ;; 80 80 80 read as U+8000. Every byte of either reads ? now, as
+  ;; OCTETS-TO-STRING reads them, and a character after them reads whole.
+  (multiple-value-bind (output status)
+      (nle:sh "printf 'a\\365\\221\\251\\256b\\370\\210\\200\\200\\200c\\377d\\342\\202\\254'; exit 3")
+    (is (eql 0 (search (format nil "a????b?????c?d~c" (code-char #x20ac)) output)) output)
+    (is (eql 3 status) "the status survives the bad bytes"))
+  ;; The report's case: a binary's worth of bytes reads whole, as text.
+  (multiple-value-bind (output status) (nle:sh "head -c 20000 /dev/urandom")
+    (is (eql 0 status) output)
+    (is (< 1000 (length output)))))
 
 (deftest sh-feeds-end-of-file-on-stdin ()
   ;; A program reading stdin finds it empty rather than a terminal nobody
@@ -1288,7 +1349,7 @@ completed. BODY runs with SID bound."
 after TAG and deleted on unwind with the images staged under TURN-ID, when
 given; CALL, when given, is the executing tool call of a current durable
 turn carrying that id."
-  `(let ((,path (namestring (temp-path ,tag "png")))
+  `(let ((,path (uiop:native-namestring (temp-path ,tag "png")))
          ,@(when call `((nle::*executing-tool-call-id* ,call)
                         (nle::*current-durable-turn* (detached-turn "look-session" ,turn-id)))))
      (nlk:with-cleanup (,@(when turn-id `((nle::forget-turn-images ,turn-id)))
@@ -1300,6 +1361,36 @@ turn carrying that id."
   "Whether MESSAGE carries an image part."
   (some (lambda (part) (equal "image_url" (nle::content-part-type part)))
         (nle::message-content-parts (gethash "content" message))))
+
+(deftest file-verbs-take-a-bracket-or-a-star-as-a-character (with-temp-trees ((root "verb-wild")))
+  ;; A Next.js route folder, app/(docs)/[slug]/page.tsx, read as a Lisp
+  ;; namestring is a wildcard pattern with no native name: EDIT, WRITE-FILE
+  ;; and LOOK refused it. They read a path as the shell does, and their
+  ;; receipts name the file the same way.
+  (flet ((under (name) (concatenate 'string (uiop:native-namestring root) name))
+         (native (path) (uiop:native-namestring (uiop:parse-native-namestring path)))
+         (text (path) (uiop:read-file-string (uiop:parse-native-namestring path))))
+    (let ((page (under "app/(docs)/[slug]/page.tsx"))
+          (shot (under "[...all]/shot.png")))
+      (let ((receipt (nle:write-file page (format nil "old~%"))))
+        (is (search (native page) receipt) receipt))
+      (is-carrying (receipt (nle:edit page "old" "new")) "line 1"
+        (is (search (native page) receipt) receipt))
+      (is (equal (format nil "new~%") (text page)))
+      (nle:write-file shot "")
+      (alexandria:write-byte-vector-into-file *one-pixel-png* (uiop:parse-native-namestring shot)
+                                              :if-exists :supersede)
+      (is (equal (native shot) (uiop:native-namestring (nth-value 1 (nle::image-file-octets shot))))))
+    ;; Windows takes no `*' or `?' in a name.
+    #-win32
+    (let ((star (under "a*b?.txt")))
+      (let ((receipt (nle:write-file star "x")))
+        (is (search star receipt) receipt))
+      (is (equal "x" (text star))))
+    ;; `~/' is still the home, and what follows it is read as a name too.
+    (is (equal (uiop:native-namestring (merge-pathnames (uiop:parse-native-namestring "notes/[x].md")
+                                                        (user-homedir-pathname)))
+               (uiop:native-namestring (nle::eval-snippet-path "~/notes/[x].md"))))))
 
 (deftest look-attaches-the-image-to-the-turn-under-its-call ()
   (with-look-image (path "look" :turn-id "look-turn" :call "call-look")
@@ -1432,7 +1523,8 @@ turn carrying that id."
 
 (defun file-url (path)
   "PATH as a file: URL, its drive led by a slash on Windows: file:///C:/x."
-  (format nil "file://~a~a" #+win32 "/" #-win32 "" path))
+  #+win32 (format nil "file:///~a" (substitute #\/ #\\ path))
+  #-win32 (format nil "file://~a" path))
 
 (deftest an-answer-s-local-picture-is-an-image-fact (with-temp-workspace (cache))
   (with-look-image (path "answer-image")
@@ -1449,15 +1541,15 @@ turn carrying that id."
             ("media_type" "image/png") ("bytes" 70) ("width" 1) ("height" 1)
             ("png_path" copy "a PNG's copy is its own preview"))
           (is (= 64 (length (gethash "id" fact))) "named by its bytes, for the route")
-          (is (uiop:subpathp (pathname copy) cache) "the bytes are kept in the cache")
-          (is (equalp *one-pixel-png* (alexandria:read-file-into-byte-vector copy)) "as the file held them")
+          (is (uiop:subpathp (uiop:parse-native-namestring copy) cache) "the bytes are kept in the cache")
+          (is (equalp *one-pixel-png* (alexandria:read-file-into-byte-vector (uiop:parse-native-namestring copy))) "as the file held them")
           (is-shape (aref facts 1) ("target" (file-url path) "a file: URL keeps its spelling")
             ("path" path "and names the same file") ("id" (gethash "id" fact) "the same bytes"))
           (is (null (nle::answer-images "No picture here, only [a link](x.png).")) "an answer naming none has no facts")
           (let ((nle::*answer-image-limit* 1))
             (is (= 1 (length (nle::answer-images (format nil "![a](~a) ![b](~a)" path (file-url path))))) "one answer carries no more than the limit"))
           #+win32
-          (is (= 1 (length (nle::answer-images (format nil "![c](file://~a)" path)))) "file://C:/x, the drive where a host would be, names the file too"))))))
+          (is (= 1 (length (nle::answer-images (format nil "![c](file://~a)" (substitute #\/ #\\ path))))) "file://C:/x, the drive where a host would be, names the file too"))))))
 
 (deftest an-answer-naming-a-picture-keeps-its-fact-and-sends-the-model-nothing (with-temp-store ())
   ;; The whole loop: the round's message fact carries the picture's fact
@@ -1480,7 +1572,7 @@ turn carrying that id."
              (images (nlk:json-array payload "metadata" "images")))
         (is (= 1 (length images)) "the one local image; the missing file and the remote stay links")
         (is-shape (aref images 0) ("target" "dot.png")
-          ("path" (namestring (merge-pathnames "dot.png" folder)) "resolved against the session's folder, as LOOK resolves"))
+          ("path" (uiop:native-namestring (merge-pathnames "dot.png" folder)) "resolved against the session's folder, as LOOK resolves"))
         (is (null (gethash "metadata" (gethash "message" payload))) "the wire message is as the provider wrote it"))
       (is (search "![alt](path)" (cdr (assoc "folder" (nle::read-harness-sections "answer-loop") :test #'string=))) "every session's standing text says an answer may")
       (let ((said (remove "assistant" (first rounds) :test-not #'equal :key (lambda (message) (gethash "role" message))))
@@ -1890,3 +1982,302 @@ on unwind, so a settle test leaves the image as it found it."
     (is (eval-verdict "(sh \"grep -q absent /dev/null\")") "grep's 1")
     (is (not (eval-verdict "(sh \"true\")")) "a clean sh")
     (is (not (eval-verdict "(+ 1 2)")) "a value")))
+
+;;; --- one park for several evaluations ----------------------------------------
+
+(defun ms-since (start)
+  "Milliseconds of internal real time since START."
+  (nlk:elapsed-ms start))
+
+(defun plist-ids (plists) (mapcar (lambda (plist) (getf plist :id)) plists))
+
+(defun plist-statuses (plists) (mapcar (lambda (plist) (getf plist :status)) plists))
+
+(deftest eval-await-of-a-list-parks-once-until-every-exit (with-exec-registry (registry))
+  ;; One call waits on several evaluations: it answers when the last of them
+  ;; exits, one plist per id in the order asked, and each read marks its exit
+  ;; observed, so none of them owes the session a wake. Without this, a model
+  ;; waiting on three builds spent a call, and a round, on each.
+  (let ((slow (spawn-test-eval registry :linger 0.6 :value "2" :session-id "await-all" :turn-id "t-all"))
+        (fast (spawn-test-eval registry :linger 0.1 :value "1" :session-id "await-all" :turn-id "t-all"))
+        (start (get-internal-real-time)))
+    (nle::mark-exec-backgrounded registry slow)
+    (nle::mark-exec-backgrounded registry fast)
+    (let ((plists (nle::eval-await (list slow fast slow) :yield-ms 10000)))
+      (is (<= 450 (ms-since start) 8000) "it parked until the slow one exited")
+      (is (equal (list slow fast) (plist-ids plists)) "one plist per distinct id, in the order asked")
+      (is (equal '(:exited :exited) (plist-statuses plists)))
+      (is (equal '("2" "1") (mapcar (lambda (plist) (getf plist :value)) plists)))
+      (is (null (nle::unobserved-exited-evals registry "await-all")) "the reads owe no exit wake"))))
+
+(deftest eval-await-all-and-any-name-the-two-list-waits (with-exec-registry (registry))
+  ;; :ANY answers at the first one ready; EVAL-AWAIT-ANY and EVAL-AWAIT-ALL
+  ;; are the two list waits by name.
+  (let ((long (spawn-test-eval registry :linger 30 :session-id "await-any"))
+        (short (spawn-test-eval registry :linger 0.2 :value "7" :session-id "await-any")))
+    (let* ((start (get-internal-real-time))
+           (plists (nle::eval-await-any (list long short) :until-exit t :yield-ms 10000)))
+      (is (< (ms-since start) 5000) "the first exit answers the park")
+      (is (equal (list long short) (plist-ids plists)))
+      (is (equal '(:running :exited) (plist-statuses plists))))
+    (let* ((start (get-internal-real-time))
+           (plists (nle::eval-await-all (list long) :yield-ms 300)))
+      (is (<= 250 (ms-since start) 5000) "a list wait still ends at its window")
+      (is (equal '(:running) (plist-statuses plists))))
+    (let ((done (spawn-test-eval registry :prints "line" :value "8" :session-id "await-any")))
+      (nle::exec-park-until registry done 5000)
+      (is-carrying (plists (nle::eval-await (list done long) :any t :yield-ms 10000))
+        (is (equal '(:exited :running) (plist-statuses plists)))
+        (is (equal "line" (getf (first plists) :output)) "the exit's output and value ride its plist")
+        (is (equal "8" (getf (first plists) :value)))))))
+
+(deftest eval-await-of-a-list-answers-an-unknown-id-without-parking (with-exec-registry (registry))
+  ;; An id no evaluation holds parks nothing and answers the plist that names
+  ;; the ids that do exist, beside the known ones.
+  (let ((id (spawn-test-eval registry :linger 0.1 :value "3")))
+    (let ((plists (nle::eval-await (list 999999 id) :yield-ms 10000)))
+      (is (equal '(:unknown :exited) (plist-statuses plists)))
+      (is (member id (getf (first plists) :live-evals)) "the unknown id's plist names the live ones")))
+  (let* ((start (get-internal-real-time))
+         (plists (nle::eval-await (list 999998) :yield-ms 10000)))
+    (is (< (ms-since start) 1000) "nothing known, nothing parks")
+    (is (equal '(:unknown) (plist-statuses plists))))
+  (is (null (nle::eval-await '() :yield-ms 10000)) "an empty list answers no plists"))
+
+(deftest eval-await-of-a-list-wakes-on-the-cancel (with-exec-registry (registry))
+  ;; A list park wakes on the gateway's cancel broadcast (WAKE-EXEC-SESSION),
+  ;; and on its turn's cancel even when none of the ids is the turn's session.
+  (let* ((a (spawn-test-eval registry :linger 30 :session-id "await-cut"))
+         (b (spawn-test-eval registry :linger 30 :session-id "await-cut"))
+         (start (get-internal-real-time))
+         (waiter (nlk:spawn "await-list-waiter" (nle::eval-await (list a b) :yield-ms 30000))))
+    (sleep 0.2)
+    (nle::wake-exec-session registry "await-cut")
+    (is-carrying (plists (bt2:join-thread waiter))
+      (is (< (ms-since start) 3000) "the broadcast woke the park")
+      (is (equal '(:running :running) (plist-statuses plists)))))
+  (with-session-store ("await-cut-turn")
+    (let* ((turn (nlk:admit-turn "await-cut-turn" "await-cut-cmd" "wait"))
+           (other (spawn-test-eval registry :linger 30 :session-id "elsewhere"))
+           (start (get-internal-real-time))
+           (waiter (nlk:spawn "await-list-turn-waiter"
+                     (let ((nle::*current-durable-turn* turn))
+                       (nle::eval-await (list other) :yield-ms 30000)))))
+      (sleep 0.2)
+      (nlk:request-cancel-turn "await-cut-turn" (nlk:durable-turn-turn-id turn) "cut")
+      (is-carrying (plists (bt2:join-thread waiter))
+        (is (< (ms-since start) 3000) "the turn's cancel woke the park")
+        (is (equal '(:running) (plist-statuses plists)))))))
+
+(deftest list-waits-run-inline-and-condition-waits-do-not ()
+  ;; A deliberate park stays on the call's thread, the list waits as much as
+  ;; (eval-await N); a condition wait is an ordinary form, handed to the
+  ;; background past its window like any other.
+  (dolist (form '("(eval-await '(1 2))" "(eval-await (list 1 2) :any t)"
+                  "(eval-await-all (list 1 2))" "(eval-await-any '(1 2) :until-exit t)"))
+    (is (nle::inline-eval-form-p form) form))
+  (is (not (nle::inline-eval-form-p "(eval-wait-until \"true\")"))))
+
+(deftest inline-list-await-parks-in-the-call (with-exec-registry (registry))
+  ;; Through the eval tool: one call, parked for both, answering both
+  ;; plists, and never an eval id of its own.
+  (shadowing-import 'nle::eval-await-all '#:nodecode.evolved)
+  (let ((a (spawn-test-eval registry :linger 0.2 :value "21"))
+        (b (spawn-test-eval registry :linger 0.4 :value "22")))
+    (is-carrying (result (nle::background-capable-eval (format nil "(eval-await-all (list ~d ~d))" a b) 10000))
+      ":EXITED" ":VALUE \"21\"" ":VALUE \"22\""
+      (:absent "eval_id" "the park never went to the background"))))
+
+;;; --- a wait on a condition --------------------------------------------------
+
+(defun temp-folder ()
+  "The temporary directory, as a native folder name with its separator."
+  (uiop:native-namestring (uiop:temporary-directory)))
+
+(defun absent-temp-path ()
+  "A path in the temporary directory that nothing holds yet."
+  (format nil "~anodecode-wait-until-~36r" (temp-folder) (random (expt 36 10))))
+
+(deftest eval-wait-until-answers-at-the-first-probe-that-exits-zero ()
+  (is-carrying (plist (nle::eval-wait-until "printf ready" :interval-ms 100 :timeout-ms 5000))
+    (is (eq :matched (getf plist :status)))
+    (is (= 1 (getf plist :attempts)) "one probe")
+    (is (eql 0 (getf plist :exit-code)))
+    (is (equal "ready" (getf plist :output)) "the probe's own output")))
+
+(deftest eval-wait-until-probes-until-the-condition-holds ()
+  ;; The file appears after the third probe or so: the wait goes on probing in
+  ;; the image, with no round of the model's between, and answers the probe
+  ;; that found it.
+  (let ((path (absent-temp-path)))
+    (nlk:with-cleanup ((ignore-errors (delete-file path)))
+      (nlk:spawn "wait-until-writer"
+        (sleep 0.4)
+        (with-open-file (out path :direction :output :if-does-not-exist :create)
+          (write-string "here" out)))
+      (let ((start (get-internal-real-time)))
+        (is-carrying (plist (nle::eval-wait-until (format nil "cat '~a'" path)
+                                                  :interval-ms 100 :timeout-ms 10000))
+          (is (eq :matched (getf plist :status)))
+          (is (<= 2 (getf plist :attempts)) "it probed again until the file was there")
+          (is (<= 300 (ms-since start) 8000))
+          (is (equal "here" (getf plist :output))))))))
+
+(deftest eval-wait-until-gives-up-at-its-timeout ()
+  ;; The timeout ends it, answering the last probe's status and output; the
+  ;; interval is held to 100 ms at the least.
+  (let ((start (get-internal-real-time)))
+    (is-carrying (plist (nle::eval-wait-until "echo not yet; exit 3" :interval-ms 1 :timeout-ms 500))
+      (is (eq :timeout (getf plist :status)))
+      (is (eql 3 (getf plist :exit-code)))
+      (is (<= 2 (getf plist :attempts) 7) "probes 100 ms apart at the most often")
+      (is (<= 450 (ms-since start) 4000) "it ended at its timeout")
+      (is (search "not yet" (getf plist :output)))
+      (is (search "[exit 3]" (getf plist :output))))))
+
+(deftest eval-wait-until-stops-on-its-turns-cancel ()
+  ;; Run on a turn's own thread, it answers :INTERRUPTED at the cancel, its
+  ;; pause a condition wait rather than a sleep.
+  (with-session-store ("wait-until-cut")
+    (let* ((turn (nlk:admit-turn "wait-until-cut" "wait-until-cut-cmd" "wait"))
+           (start (get-internal-real-time))
+           (waiter (nlk:spawn "wait-until-turn"
+                     (let ((nle::*current-durable-turn* turn))
+                       (nle::eval-wait-until "false" :interval-ms 60000 :timeout-ms 600000
+                                                           :directory (temp-folder))))))
+      (sleep 0.3)
+      (nlk:request-cancel-turn "wait-until-cut" (nlk:durable-turn-turn-id turn) "cut")
+      (is-carrying (plist (bt2:join-thread waiter))
+        (is (eq :interrupted (getf plist :status)))
+        (is (= 1 (getf plist :attempts)))
+        (is (< (ms-since start) 3000) "the cancel ended the pause")))))
+
+(deftest eval-interrupt-stops-a-condition-wait-at-once (with-exec-registry (registry))
+  ;; In the background, an (eval-interrupt) ends the wait in its pause and in
+  ;; a probe alike, the probe's child killed with it.
+  (flet ((stopped-within (command)
+           (let* ((id (spawn-test-eval registry :value (lambda ()
+                                                         (prin1-to-string
+                                                          (nle::eval-wait-until command :interval-ms 60000
+                                                                                        :timeout-ms 600000)))))
+                  (process (nle::find-background-eval registry id)))
+             (sleep 0.4)
+             (let ((start (get-internal-real-time)))
+               (nle::eval-interrupt id)
+               (is (eq :exited (nle::exec-process-status process)))
+               (is (eql 130 (nle::exec-process-exit-code process)) "it exited as stopped")
+               (ms-since start)))))
+    (is (< (stopped-within "false") 2500) "a pause ends at the interrupt")
+    (let ((marker "47.3"))
+      (is (< (stopped-within (format nil "sleep ~a" marker)) 2500) "a probe ends at the interrupt")
+      (is (not (sleep-running-p marker)) "and its child with it"))))
+
+(deftest a-condition-wait-past-its-window-is-read-by-the-exit-wake ()
+  ;; Past its call's window the wait goes on in the background, and once the
+  ;; condition holds its answer reaches the model through the exit wake: one
+  ;; turn, no polls.
+  (shadowing-import 'nle::eval-wait-until '#:nodecode.evolved)
+  (let ((flag (concatenate 'string (temp-folder) "nodecode-test-wait-until-wake-flag")))
+    (ignore-errors (delete-file flag))
+    (nlk:with-cleanup ((ignore-errors (delete-file flag)))
+      (with-provider-stub (nil (wire-message "assistant" :content "noted"))
+        (with-backgrounded-eval (sid "bg-wait-until" "bg-wait-until-command"
+                                 ("call-wu" "(let ((folder (uiop:native-namestring (uiop:temporary-directory))))
+                                              (eval-wait-until \"test -e nodecode-test-wait-until-wake-flag\"
+                                                               :directory folder :interval-ms 100 :timeout-ms 20000))"))
+          (sleep 0.3)
+          (is (null (wake-turns sid)) "no wake while the condition does not hold")
+          (with-open-file (out flag :direction :output :if-does-not-exist :create)
+            (write-string "up" out))
+          (is-present (wake (await () (first (wake-turns sid)))) "the met condition woke the session"
+            (is-present (read (await () (first (wake-reads sid (nlk:event-turn-id wake)))))
+              "the wake read the wait's answer"
+              (is-carrying (text read) ":EXITED" ":MATCHED"))))))))
+
+;;; --- one wake for exits landing together ------------------------------------
+
+(deftest bg-exits-landing-together-wake-one-turn ()
+  ;; Three evaluations of one completed turn exit half a second apart on an
+  ;; idle session, the watcher's wake edge firing on each: the wake waits for
+  ;; those still running, so one turn reads all three. Without the window the
+  ;; first exit woke a turn, and each later one a turn more.
+  (with-provider-stub (nil (wire-message "assistant" :content "noted"))
+    (with-backgrounded-eval (sid "bg-coalesce" "bg-coalesce-command"
+                             ("call-c1" "(progn (sleep 0.3) 31)")
+                             ("call-c2" "(progn (sleep 0.8) 32)")
+                             ("call-c3" "(progn (sleep 1.3) 33)"))
+      (is-present (wake (await () (first (wake-turns sid)))) "the exits woke the session"
+        (is (await () (= 3 (length (wake-reads sid (nlk:event-turn-id wake))))) "one read per exit")
+        (is-carrying (text (format nil "~{~a~^ ~}" (wake-reads sid (nlk:event-turn-id wake))))
+          ":VALUE \"31\"" ":VALUE \"32\"" ":VALUE \"33\""))
+      ;; past every watcher tick that could still wake
+      (sleep 0.6)
+      (is (= 1 (length (wake-turns sid))) "one wake turn for the three exits"))))
+
+(deftest a-held-exit-wake-wakes-when-its-window-closes ()
+  ;; A sibling that runs on holds the wake no longer than the window: its
+  ;; timer wakes the session with what exited by then, and the one still
+  ;; running is left for its own exit.
+  (with-saved-globals ((nle::*exit-wake-coalesce-ms* 700))
+    (with-provider-stub (nil (wire-message "assistant" :content "noted"))
+      (with-backgrounded-eval (sid "bg-hold" "bg-hold-command"
+                               ("call-h1" "(progn (sleep 0.2) 41)")
+                               ("call-h2" "(progn (sleep 30) 42)"))
+        (let ((start (get-internal-real-time)))
+          (is-present (wake (await () (first (wake-turns sid)))) "the window's close woke the session"
+            (is (<= 500 (ms-since start)) "after the window, not at the exit")
+            (is-present (read (await () (first (wake-reads sid (nlk:event-turn-id wake)))))
+              "the wake read the exit"
+              (is-carrying (text read) ":VALUE \"41\""))
+            (is (= 1 (length (wake-reads sid (nlk:event-turn-id wake)))) "the running one is not read")))))))
+
+(deftest a-held-exit-wake-s-timer-finds-its-window-closed (with-exec-registry (registry))
+  ;; The window's timer is what wakes a held exit, so the window has closed
+  ;; by the time it fires, however long the claiming thread is kept between
+  ;; arming the timer and stamping the window's deadline. Stamped after the
+  ;; timer, a stall longer than the timer's trip back to the claim left the
+  ;; window open when the timer asked: it claimed nothing, no timer was left,
+  ;; and the exit waited for its sibling's (a loaded CI box, 2026-12-02).
+  (with-session-store ("wake-late-stamp")
+    (let* ((turn (nlk:admit-turn "wake-late-stamp" "wake-late-stamp-cmd" "run"))
+           (turn-id (nlk:durable-turn-turn-id turn))
+           (exited (spawn-test-eval registry :session-id "wake-late-stamp" :turn-id turn-id))
+           (sibling (spawn-test-eval registry :linger 30 :session-id "wake-late-stamp" :turn-id turn-id))
+           (claimed :none))
+      (nle::mark-exec-backgrounded registry exited)
+      (nle::mark-exec-backgrounded registry sibling)
+      (nle::exec-park-until registry exited 5000)
+      (nlk:complete-turn turn nil)
+      (with-saved-globals ((nle::*exit-wake-coalesce-ms* 300)
+                           (nle::*exit-wake-retry*
+                            (lambda (session-id)
+                              (setf claimed (nle::claim-exit-wakes registry session-id)))))
+        (with-stubbed-fdefinition (nlk:thread-timer (function name seconds &rest options)
+                                    ;; the claiming thread stalls once the hold's timer is armed
+                                    (prog1 (apply original function name seconds options)
+                                      (when (equal name "exit-wake-hold") (sleep 0.2))))
+          (is (null (nle::claim-exit-wakes registry "wake-late-stamp")) "the running sibling holds the wake")
+          (is (await () (not (eq claimed :none))) "the window's timer claimed again")
+          (is (equal (list exited) claimed) "and found the window closed: the exit is claimed"))))))
+
+(deftest an-exit-with-no-sibling-running-wakes-at-once (with-exec-registry (registry))
+  ;; The window is for exits with company: an exit whose session runs
+  ;; nothing else is claimed on the first try, and a running turn's claim
+  ;; never waits.
+  (with-session-store ("wake-alone")
+    (let* ((turn (nlk:admit-turn "wake-alone" "wake-alone-cmd" "run"))
+           (turn-id (nlk:durable-turn-turn-id turn))
+           (alone (spawn-test-eval registry :session-id "wake-alone" :turn-id turn-id)))
+      (nle::mark-exec-backgrounded registry alone)
+      (nle::exec-park-until registry alone 5000)
+      (nlk:complete-turn turn nil)
+      (is (equal (list alone) (nle::claim-exit-wakes registry "wake-alone")) "claimed at once")
+      (let ((sibling (spawn-test-eval registry :linger 30 :session-id "wake-alone" :turn-id turn-id))
+            (later (spawn-test-eval registry :session-id "wake-alone" :turn-id turn-id)))
+        (nle::mark-exec-backgrounded registry sibling)
+        (nle::mark-exec-backgrounded registry later)
+        (nle::exec-park-until registry later 5000)
+        (is (null (nle::claim-exit-wakes registry "wake-alone")) "the idle claim waits for the sibling")
+        ;; a running turn's claim does not wait
+        (is (equal (list later) (nle::claim-exit-wakes registry "wake-alone" turn-id)))
+        (is (null (gethash "wake-alone" nle::*exit-wake-holds*)) "and drops the hold")))))

@@ -2482,6 +2482,27 @@ had time to send anything more: a row sent twice arrives after the match."
         (let ((late (attached-shell "s-retried")))
           (is-eventually (line late) "and a shell attached after reads it off the replay"))))))
 
+(deftest a-shell-folds-the-failover-its-round-took
+    (with-gateway-session (port "s-fell-back"))
+  ;; A shell folds only the durable kinds it declares: turn.provider_fallback
+  ;; reached a shell and folded into nothing, so its transcript never said a
+  ;; round moved models, while it ran or replayed.
+  (multiple-value-bind (stream turn) (round-in-flight "s-fell-back" "try it")
+    (let ((live (attached-shell "s-fell-back")))
+      (nlk:record-provider-fallback turn :from-provider "mock" :from-model "big"
+                                         :to-provider "mock" :to-model "small"
+                                         :reason "auth" :status 401)
+      (funcall stream :facts)
+      (flet ((line (shell)
+               (third (find-if (lambda (row) (search "Fell back" (or (third row) ""))) (funcall shell)))))
+        (is-eventually (line live) "the live shell says the round moved while it runs")
+        (is (equal "• Fell back from big to small (auth)" (line live)))
+        (nlk:record-assistant-message turn (nlk:json-object "role" "assistant" "content" "answered"))
+        (nlk:complete-turn turn nil)
+        (funcall stream :facts)
+        (let ((late (attached-shell "s-fell-back")))
+          (is-eventually (line late) "and a shell attached after reads it off the replay"))))))
+
 (deftest a-replayed-retry-counts-down-what-is-left-of-its-delay ()
   ;; A shell switched back mid-backoff was sent the whole delay again, and
   ;; counted 8s down from the moment it attached.
@@ -4701,6 +4722,28 @@ request."
       (is (null (probe-file (nlk::self-receipt-path))) "a lost election takes it")
       (is (null (nlk:decide-pristine)) "and the launch after loads the folder"))))
 
+(deftest a-serve-that-loses-at-the-lock-leaves-the-operator-token-alone
+    (with-temp-directory (dir "token-after-lock" :close-store t))
+  ;; Shells started together on a fresh home each spawn a serve, and each
+  ;; serve that got past the probe minted a token and wrote OPERATOR-TOKEN
+  ;; before the store's open held the election. When a loser's write came
+  ;; last, the winner served with the token it minted, the file held another,
+  ;; and every shell that read it was refused 401 until the gateway
+  ;; restarted. Only the store's holder mints, so the file is the served one.
+  (let ((path (merge-pathnames "history.db" dir))
+        (file (merge-pathnames "operator-token" dir))
+        (nlk:*home* dir))
+    (with-env-var ("NODECODE_GATEWAY_OPERATOR_TOKEN" nil)
+      (with-env-var ("NODECODE_OPERATOR_TOKEN" nil)
+        (with-lock-holder ((nlk::lock-path-for-store path))
+          (is (signals-error nlk::store-in-use (nle::boot-owned-organism :store-path path)) "another process holds the store"))
+        (is (null (probe-file file)) "a serve that lost at the lock wrote no token")
+        (with-stubbed-fdefinitions ((nlk:standby-session (&rest args) (declare (ignore args)) nil)
+                                    (nlk:engage-floor (&rest args) (declare (ignore args)) nil))
+          (let ((token (nth-value 1 (nle::boot-owned-organism :store-path path))))
+            (is (plusp (length token)) "the holder mints one")
+            (is (equal token (nle::gateway-configured-operator-token)) "and the file holds the token it serves with")))))))
+
 ;;; --- start-confirmed acceptance latch ----------------------------------------
 ;;; The latch itself is GATEWAY-BINDS-KERNEL-ASSIGNED-PORT-AND-PUBLISHES-IT's.
 
@@ -6535,9 +6578,102 @@ default target is PROVIDER/MODEL-ID, restored after."
               (is (equal "fresh draft" (composer-value model)) "and the draft is what the row set")
               ;; The shell says it performs the clipboard and the draft.
               (nle::execute-slash-command model "fx" "seen")
-              (is (equal (append '(:clipboard :draft)
+              (is (equal (append '(:clipboard :draft :dismiss)
                                  (and (nle::terminal-tab-command '("nodecode")) '(:open)))
                          (first performed))))))))))
+
+(deftest cell-command-dismiss-effect-leaves-the-stack-and-draft-alone (with-temp-gateway (port))
+  ;; A settled operation leaves every inherited picker, without treating that
+  ;; as Esc (which would run ON-CANCEL and reopen its parent), or editing the box.
+  (with-saved-globals (nle::*registered-commands* nle::*gateway-commands*)
+    (let ((action "done") (seen nil) (root-reads 0) (provider-reads 0))
+      (nle:register-command
+       "dismiss-pack" "t-dismiss"
+       (nlk:lambda-ignoring (args session-id)
+         (nlk:dispatch args equal
+           ("seen" (setf seen nle:*slash-effects*) "seen")
+           ("done" (values "settled" nil '((:dismiss t))))
+           ("false" (values "not settled" nil '((:dismiss nil))))
+           ("malformed" (values "not settled" nil '((:dismiss "yes"))))
+           ("unknown" (values "not settled" nil '((:sparkle t))))
+           ("plain" "not settled")
+           ("refuse" (error "refused"))
+           ("replace" (values "new root"
+                              (nle:list-dialog :title "Replacement" :rows '((:label "back")))
+                              '((:dismiss t))))
+           ("confirm" (values "confirm"
+                              (nle:list-dialog :title "Confirm"
+                                               :rows (list (nle:run-row "Confirm" (format nil "/t-dismiss ~a" action))))))
+           ("provider" (incf provider-reads)
+                       (values "provider"
+                               (nle:list-dialog :title "Provider"
+                                                :rows '((:label "Reset" :run (:enter "/t-dismiss confirm"))))))
+           ("" (incf root-reads)
+               (values "root"
+                       (nle:list-dialog :title "Root"
+                                        :rows '((:label "Provider" :run (:enter "/t-dismiss provider"))))))))
+       :description "Dismissal fixture")
+      (nle:slash "/t-dismiss seen")
+      (is (null seen) "a headless caller does not claim dismissal support")
+      (with-gateway-http (port :post "/api/gateway/slash"
+                               :body "{\"line\":\"/t-dismiss seen\",\"effects\":[\"dismiss\",\"sparkle\"]}")
+        (is (equal '(:dismiss) seen) "the gateway passes dismissal and still drops unknown names"))
+      (let* ((model (gateway-frame-model port "ext-dismiss"))
+             (editor (nle::chat-model-editor model)))
+        (type-string model (format nil "keep this~%and this"))
+        (setf (nle::editor-col editor) 2
+              (nle::editor-mark editor) '(1 . 1))
+        (labels ((snapshot ()
+                   (list (composer-value model) (nle::editor-row editor) (nle::editor-col editor)
+                         (nle::editor-epoch editor) (copy-tree (nle::editor-mark editor))))
+                 (nested ()
+                   (nle::execute-slash-command model "t-dismiss" "")
+                   (dialog-keys model :enter :enter)
+                   (is (equal "Confirm" (nle::picker-dialog-title (nle::chat-model-dialog model))) "the operation runs from a grandchild picker")))
+          (let ((before (snapshot)))
+            (nested)
+            (let ((reads (list root-reads provider-reads)))
+              (dialog-keys model :enter)
+              (is (null (nle::chat-model-dialog model)) "successful dismissal leaves the whole nested stack closed")
+              (is (equal reads (list root-reads provider-reads)) "dismissal does not invoke cancellation or reread ancestors"))
+            (is (equal "settled" (nle::status-said model)) "settlement text remains visible")
+            (multiple-value-bind (lines under status) (nle::composer-status-lines model 76)
+              (declare (ignore status))
+              (is (and under (equal '("settled") lines)) "a dismissal acknowledgement actually paints under the untouched draft"))
+            (is (equal before (snapshot)) "draft, caret, selection and edit epoch remain untouched")
+            ;; A direct invocation must close the current panel too, not just
+            ;; suppress the row-specific ancestor reopening.
+            (nested)
+            (is (null (nle::execute-slash-command model "t-dismiss" "done")) "a direct completion owns its held acknowledgement")
+            (multiple-value-bind (lines under status) (nle::composer-status-lines model 76)
+              (declare (ignore status))
+              (is (and under (equal '("settled") lines)) "direct completion also paints acknowledgement under the draft"))
+            (is (null (nle::chat-model-dialog model)) "direct dismissal closes an existing picker")
+            (is (equal before (snapshot)) "direct dismissal also leaves the composer alone")
+            (is (not (nle::composer-status-error-p (nle::chat-model-composer-status model))) "a successful completion is not painted as an error")
+            (nle::editor-insert editor "x")
+            (is (null (nle::active-status model)) "the completion acknowledgement retires when the draft is edited")
+            (setf before (snapshot))
+            ;; False, wrong-typed, unknown and absent effects are not dismissal;
+            ;; a refusal keeps the confirmation panel as a recoverable choice.
+            (dolist (next '("false" "malformed" "unknown" "plain" "refuse"))
+              (setf action next)
+              (nested)
+              (dialog-keys model :enter)
+              (is (and (nle::chat-model-dialog model)
+                       (equal "Confirm" (nle::picker-dialog-title (nle::chat-model-dialog model)))) "a non-dismissal or refusal reopens the same confirmation")
+              (let ((status (nle::active-status model)))
+                (is (or (null status) (not (nle::composer-status-held status))) "an ordinary one-line non-dismissal remains transient news"))
+              (is (equal before (snapshot)) "refused and non-dismissal results do not edit the draft"))
+            ;; A replacement accompanies dismissal as a new root, not a child of
+            ;; the retired operation. Esc cannot resurrect its old stack.
+            (setf action "replace")
+            (nested)
+            (dialog-keys model :enter)
+            (is (equal "Replacement" (nle::picker-dialog-title (nle::chat-model-dialog model))) "dismiss plus dialog opens its replacement")
+            (dialog-keys model :escape)
+            (is (null (nle::chat-model-dialog model)) "the replacement has no inherited stack")
+            (is (equal before (snapshot)) "replacement and cancellation keep the draft intact")))))))
 
 (deftest cell-command-trigger-opens-its-dialog-only-as-the-first-character (with-temp-gateway (port))
   ;; A command registered with a TRIGGER answers that character typed as the
@@ -7101,3 +7237,21 @@ scratch runtime directory."
         (is (eq :observed (catch 'observed
                             (nle:serve-organism-candidate :wait t :store-path path))))
         (is (= attempts 2))))))
+
+;;; --- lazy-grow gateway-only pooled taskmaster (PR #652) ----------------------
+
+(deftest gateway-pooled-taskmaster-starts-lazy-with-zero-workers (with-temp-gateway (port))
+  ;; Given a freshly started gateway with its 512/576 pooled taskmaster
+  ;; When a single /healthz request is served
+  ;; Then the live gateway uses GATEWAY-POOLED-TASKMASTER with 512/576 limits and lazy on-demand workers, not 512 up front
+  (let ((live-taskmaster nle::*gateway-taskmaster*))
+    (is (typep live-taskmaster 'nle::gateway-pooled-taskmaster) "live gateway acceptor installed gateway-pooled-taskmaster")
+    (is (= 512 (hunchentoot:taskmaster-max-thread-count live-taskmaster)) "live gateway max-thread-count ceiling is 512")
+    (is (= 576 (hunchentoot:taskmaster-max-accept-count live-taskmaster)) "live gateway max-accept-count ceiling is 576")
+    (multiple-value-bind (body status)
+        (dex:get (format nil "http://127.0.0.1:~d/healthz" port) :keep-alive nil)
+      (declare (ignore body))
+      (is (= 200 status) "gateway answers /healthz"))
+    (is (<= 1 (nle::gateway-pooled-taskmaster-worker-count live-taskmaster) 8) "live gateway grew lazily instead of prestarting 512 workers")
+    (is (plusp (nle::gateway-pooled-taskmaster-dispatched live-taskmaster)) "live gateway pooled taskmaster dispatched requests")))
+

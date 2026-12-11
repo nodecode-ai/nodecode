@@ -93,6 +93,29 @@ is not EQ to the one a later eval interns — names compare, symbols do not."
       (is (eq :fresh (evolved-fn "CELLS-PROBE-FRESH")) "the definition is live")
       (is (search "overrides cells-probe-shipped" (nlk:cells-folder-text))))))
 
+(deftest cells-a-variable-another-thread-set-mid-load-is-no-override ()
+  ;; A load is judged by the snapshot before it against the one after, and
+  ;; between the two other threads write shared state: the models catalog's
+  ;; probe stamp, set by whatever reads the catalog, had a cell that never
+  ;; named it recorded and listed as overriding it. A variable is the cell's
+  ;; only when the load evaluated a definition of it.
+  (eval (read-from-string "(defvar nodecode.evolved::*cells-probe-shared* :shipped)"))
+  (eval (read-from-string "(defparameter nodecode.evolved::*cells-probe-tuned* :shipped)"))
+  (with-cell-fixture (root)
+    (write-layer-folder
+     root "nl-shared-state"
+     '(("elsewhere" . "(defparameter *cells-probe-trigger*
+                        (bt2:join-thread
+                         (bt2:make-thread (lambda () (setf *cells-probe-shared* (list :another-thread))))))")
+       ("tuned" . "(defparameter *cells-probe-tuned* :layered)")))
+    (is-present (record (first (load-cell-fixture root))) "the record"
+      (is (eq :loaded (nlk:cell-state record))
+          (format nil "the layer loads: ~a" (nlk:cell-failures record)))
+      (is (equal '(:another-thread) (symbol-value (uiop:find-symbol* "*CELLS-PROBE-SHARED*" '#:nodecode.evolved))) "the other thread did set the shared variable mid-load")
+      (is (equal '((:value . "*CELLS-PROBE-TUNED*")) (key-labels (nlk:cell-overrides record))) "only the variable the cell defines over a shipped one is an override")
+      (is (equal '((:value . "*CELLS-PROBE-TRIGGER*")) (key-labels (nlk:cell-defined record))) "and only its own fresh variable is defined")
+      (is (null (search "cells-probe-shared" (nlk:cells-folder-text))) "its line names no variable it never defined"))))
+
 (deftest cells-two-folders-collide-in-alphabetical-order (with-cell-fixture (root))
   (write-layer-folder root "nl-collide-b"
                       '(("shared" . "(defun cells-probe-collide () :from-b)")))
@@ -670,6 +693,23 @@ fasl: another process at the cache under the load."
     "cell nl-skip: SKIPPED gone.lisp: names cells-probe-skip-inlined-away, which this image does not define"
     "cell nl-skip: SKIPPED chained.lisp: names cells-probe-skip-gone, which this image does not define"
     (:absent "FAILED" "and no FAILED line")))
+
+(deftest cells-a-one-folder-report-keeps-every-folder-s-board-notice (with-cell-fixture (root))
+  ;; A one-folder report -- RESTART-CELLS NAME, /cells' row detail -- prints
+  ;; that folder's lines; the board speaks for every folder the image loaded.
+  (write-layer-folder root "nl-board-skip"
+                      '(("gone" . "(defun cells-probe-board-gone () (cells-probe-board-missing 1))")
+                        ("kept" . "(defun cells-probe-board-kept () :kept)")))
+  (write-layer-folder root "nl-board-plain"
+                      '(("plain" . "(defun cells-probe-board-plain () :plain)")))
+  (load-cell-fixture root)
+  (nlk:describe-cells nlk::*cells* (make-broadcast-stream))
+  (let ((notice "this build did not load 1 layer file: nl-board-skip/gone.lisp (names cells-probe-board-missing, which this image does not define)"))
+    (is (equal notice (board-line "layer")) "the full report puts the skipped file on the board")
+    (is (search "cell nl-board-plain: layer" (nlk:cells-folder-text '("nl-board-plain"))) "the one-folder report prints the folder it names")
+    (is (equal notice (board-line "layer")) "and leaves the other folder's notice standing")
+    (nlk:describe-cells (list (nlk:find-cell "nl-board-plain")) (make-broadcast-stream))
+    (is (equal notice (board-line "layer")) "as does /cells' detail of one row")))
 
 (deftest cells-layer-file-waits-for-what-a-later-file-defines (with-cell-fixture (root))
   ;; Without the wait, a file that names a later file would load ahead
@@ -1791,18 +1831,10 @@ answers is called: it lets go and joins that thread."
       (is (equal '("nl-never-defined") answered)))))
 
 (defun compile-lock-contended-p (path)
-  "Whether another process -- a python3 child -- is refused the fcntl lock on
-PATH: T while a process holds it."
-  (equal "held" (string-trim '(#\Newline)
-                             (uiop:run-program
-                              (list "python3" "-c" "import fcntl,sys
-f=open(sys.argv[1],'a')
-try:
-    fcntl.lockf(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    print('took')
-except OSError:
-    print('held')" (namestring path))
-                              :output :string))))
+  "Whether another process is refused the lock on PATH as LOCK-FILE takes it
+-- fcntl's, or on Windows the file opened with no sharing: T while a process
+holds it."
+  (equal "refused" (string-trim '(#\Newline #\Return) (nlk:run-bounded (lock-try-argv path)))))
 
 (deftest cells-compile-into-one-cache-one-process-at-a-time (with-temp-directory (cache "compile-cache"))
   ;; ASDF publishes a fasl by deleting the one there and renaming its own in,
@@ -1894,6 +1926,40 @@ except OSError:
           (let ((records (sb-thread:join-thread loader)))
             (is (= 1 (length records)))
             (is (eq :loaded (nlk:cell-state (first records))))))))))
+
+(deftest cells-a-layer-load-waits-on-windows-while-another-process-loads-from-the-cache (with-cell-fixture (root))
+  ;; Windows replaces no file another process holds open and opens none another
+  ;; is replacing: two serves booting at once on one cache refused each other a
+  ;; layer's fasls, `being used by another process', and in 7 of 8 races the
+  ;; gateway that went on to serve was missing a layer file's definitions.
+  ;; There the whole load holds the cache's compile lock, a layer's files
+  ;; included: one waits while another process holds the cache, and loads once
+  ;; it lets go. Bound here as Windows has it, so every platform runs the wait.
+  (let ((entered (bt2:make-semaphore :name "test-layer-queued-entered"))
+        (name (format nil "nl-layer-queued-~36r" (random (expt 36 6))))
+        (loader nil))
+    (write-layer-folder root name
+                        '(("probe" . "(let ((probe (symbol-value (find-symbol \"*LOAD-PROBE*\" \"NODECODE.TEST\"))))
+  (when probe (funcall probe)))")))
+    (with-saved-globals ((nlk::*cells-directory* root)
+                         (*load-probe* (lambda () (bt2:signal-semaphore entered))))
+      (with-temp-directory (cache "layer-queued-cache")
+        (nlk:with-cleanup ((asdf:initialize-output-translations))
+          (with-lock-holder ((merge-pathnames "compile.lock" cache))
+            ;; the loader's thread sees the cache only as this one hands it over
+            (setf loader (loader-thread (lambda (&aux (nlk::*peripheral-cache-directory* cache)
+                                                      (nlk::*whole-load-compile-lock* t))
+                                          (nlk:load-cell name))))
+            ;; the layer's file does not load while another process holds the cache
+            (is (null (bt2:wait-on-semaphore entered :timeout 1)))
+            (is (null (nlk:find-cell name))))
+          ;; that process gone, the load runs
+          (is (bt2:wait-on-semaphore entered :timeout 60))
+          (let ((records (sb-thread:join-thread loader)))
+            (is (= 1 (length records)))
+            (is (eq :loaded (nlk:cell-state (first records))))
+            (is (eq :layer (nlk:cell-kind (first records)))))))))
+  (is (eq (uiop:os-windows-p) nlk::*whole-load-compile-lock*) "on by default on Windows alone"))
 
 ;;; --- trusted source readers ------------------------------------------------
 
@@ -2114,3 +2180,83 @@ BIN/pids/ first, and is the real git for anything else. => its native path."
                 (is (< took 2) (format nil "the lock was waited on for what was left: ~,1f s" took))
                 (is (search "ran out while waiting for another cell's fetch to finish" text) text))
               (bt2:join-thread holder))))))))
+
+(deftest cells-hub-clone-follows-migrated-repository-and-subfolder ()
+  ;; Pre-Oct-22 hub clones (such as nodecode-claude-code) recorded
+  ;; https://github.com/nodecode-ai/addons and a root path; once the hub moved
+  ;; to https://github.com/nodecode-ai/cells under providers/<name>, an exact
+  ;; git+path check stranded them forever. Migrated repository aliases and
+  ;; same-repo subfolder moves now count as behind while unrelated repos still
+  ;; do not.
+  (with-temp-trees ((home "hub-migrate-home"))
+    (let* ((root (merge-pathnames "cells/" home))
+           (name "nl-hub-migrated")
+           (folder (merge-pathnames (format nil "~a/" name) root))
+           (marker (merge-pathnames ".hub" folder))
+           (old-commit (make-string 40 :initial-element #\1))
+           (new-commit (make-string 40 :initial-element #\2)))
+      (ensure-directories-exist folder)
+      (with-open-file (out marker :direction :output :if-exists :supersede)
+        (write-line "https://github.com/nodecode-ai/addons" out)
+        (write-line old-commit out)
+        (write-line name out))
+      (is (equal old-commit
+                 (nlk:hub-clone-behind name
+                                       (hub-offer name "https://github.com/nodecode-ai/cells" new-commit
+                                                  :path (format nil "providers/~a" name))
+                                       root)))
+      (is (null (nlk:hub-clone-behind name
+                                      (hub-offer name "https://example.org/other.git" new-commit
+                                                 :path name)
+                                      root)))
+      ;; same repo, subfolder reorganized at same or new commit
+      (with-open-file (out marker :direction :output :if-exists :supersede)
+        (write-line "https://github.com/nodecode-ai/cells" out)
+        (write-line old-commit out)
+        (write-line name out))
+      (is (equal old-commit
+                 (nlk:hub-clone-behind name
+                                       (hub-offer name "https://github.com/nodecode-ai/cells" old-commit
+                                                  :path (format nil "providers/~a" name))
+                                       root))))))
+
+(deftest cells-stale-loaded-hub-cells-detects-disk-drift ()
+  ;; A loaded hub cell whose disk folder moved past what this image loaded is
+  ;; detected both through *LOADED-HUB-PINS* and, for an image that booted
+  ;; before *LOADED-HUB-PINS* existed, through CELL-CONTENT-KEY.
+  (with-temp-trees ((remote "stale-hub-remote") (home "stale-hub-home") (pcache "stale-hub-pcache"))
+    (let* ((root (merge-pathnames "cells/" home))
+           (name (format nil "nl-hub-stale-~36r" (random (expt 36 6)))))
+      (multiple-value-bind (git old) (hub-fixture-repository remote name)
+        (let* ((new (flet ((git (&rest args)
+                             (string-trim '(#\Newline)
+                                          (nlk::run-checked (append (list "git" "-C" git "-c" "user.name=nl" "-c" "user.email=nl@nl"
+                                                                          "-c" "commit.gpgsign=false")
+                                                                    *fixture-git-config* args)
+                                                            (lambda (err) (error "git ~a: ~a" (first args) err))))))
+                      (alexandria:write-string-into-file
+                       (format nil "(defpackage #:~a (:use #:cl) (:export #:start-cell))~%(in-package #:~a)~%(defun start-cell (config) (declare (ignore config)) :v2)~%"
+                               name name)
+                       (merge-pathnames "cell.lisp" (uiop:ensure-directory-pathname git))
+                       :if-exists :supersede)
+                      (git "add" "-A")
+                      (git "commit" "--quiet" "-m" "v2")
+                      (git "rev-parse" "HEAD"))))
+          (is (hub-install (hub-offer name git old) root))
+          (with-saved-globals ((nlk::*cells-directory* root)
+                               (nlk::*cells* '())
+                               (nlk::*peripheral-cache-directory* pcache)
+                               (nlk::*image-stamp* "stale-test"))
+            (let ((asdf:*central-registry* asdf:*central-registry*)
+                  (asdf::*immutable-systems* asdf::*immutable-systems*))
+              (nlk:load-cells :root root)
+              (is (null (nlk::stale-loaded-hub-cells root)) "freshly loaded hub cell is not stale")
+              ;; Replace folder on disk without converging in RAM
+              (nlk:move-hub-clone (hub-offer name git new) root)
+              (is (equal (list name) (nlk::stale-loaded-hub-cells root)) "tracked *LOADED-HUB-PINS* detects disk move")
+              ;; Simulate an image that booted before *LOADED-HUB-PINS* existed
+              (remhash name nlk::*loaded-hub-pins*)
+              (is (equal (list name) (nlk::stale-loaded-hub-cells root)) "CELL-CONTENT-KEY detects prior disk drift")
+              ;; Marking loaded brings it back into sync
+              (nlk::note-hub-cell-loaded (nlk:find-cell name) root)
+              (is (null (nlk::stale-loaded-hub-cells root)) "noted loaded clears stale state"))))))))

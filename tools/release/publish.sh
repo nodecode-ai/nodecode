@@ -2,11 +2,13 @@
 # publish.sh --- build one committed release for Linux, Windows and macOS and
 # publish it to nodecode.ai/dl under one label.
 #
-# Three archives, one commit, no CI. The Linux tarball is packed by pack.sh,
+# Four archives, one commit, no CI. The Linux tarball is packed by pack.sh,
 # the Windows zip in the Windows sandbox on the build host (pack-windows.sh,
 # NODECODE_WINBOX_HOST), the Apple Silicon tarball on a Mac over ssh
-# (pack-macos.sh, NODECODE_MACOS_HOST), and this script drives all three: SBCL cannot
-# cross-compile, so the arms are the machines that can build them, and each
+# (pack-macos.sh, NODECODE_MACOS_HOST), the Intel Mac tarball on an Intel Mac
+# over ssh (pack-macos.sh --arch x86_64, NODECODE_MACOS_INTEL_HOST), and this
+# script drives all four: SBCL cannot cross-compile, so the arms are the
+# machines that can build them, and each
 # builder stays the authority for what its release carries. This arm transports
 # the archives and sidecars, proves the bytes the public endpoints serve, and
 # only then writes the channel pointers -- all to the same label, or none. No
@@ -49,7 +51,8 @@ case "$channel" in
 esac
 
 # Every platform rides every release. Leaving one out is said, never assumed
-# (platforms.sh): NODECODE_PUBLISH_SKIP_MACOS publishes without the Mac's arm,
+# (platforms.sh): NODECODE_PUBLISH_SKIP_MACOS publishes without the Apple
+# Silicon Mac's arm, NODECODE_PUBLISH_SKIP_MACOS_INTEL without the Intel Mac's,
 # NODECODE_PUBLISH_SKIP_WINDOWS holds Windows on the release it runs. A
 # platform left out packs nothing, and every pointer of it keeps naming the
 # label it names.
@@ -73,11 +76,16 @@ archive_of() { echo "$OUT/nodecode-$label-$1$(suffix_of "$1")"; }
 . "$(dirname "${BASH_SOURCE[0]}")/publish-config.sh"
 host="$(publish_setting NODECODE_PUBLISH_HOST)" || exit 1
 remote_dir="$(publish_setting NODECODE_PUBLISH_REMOTE_DIR)" || exit 1
-app_dir="$(publish_setting NODECODE_PUBLISH_APP_DIR)" || exit 1
-compose_file="$(publish_setting NODECODE_PUBLISH_COMPOSE_FILE)" || exit 1
-env_file="$(publish_setting NODECODE_PUBLISH_ENV_FILE)" || exit 1
 base_url="${NODECODE_PUBLISH_BASE_URL:-https://nodecode.ai}"
 base_url="${base_url%/}"
+bunny_storage_key="$(publish_optional_setting BUNNY_DL_STORAGE_KEY)"
+[ -n "$bunny_storage_key" ] || bunny_storage_key="$(publish_optional_setting NODECODE_PUBLISH_BUNNY_STORAGE_KEY)"
+bunny_storage_zone="$(publish_optional_setting NODECODE_PUBLISH_BUNNY_STORAGE_ZONE)"
+[ -n "$bunny_storage_zone" ] || bunny_storage_zone='nodecode-dl'
+bunny_storage_host="$(publish_optional_setting NODECODE_PUBLISH_BUNNY_STORAGE_HOST)"
+[ -n "$bunny_storage_host" ] || bunny_storage_host='storage.bunnycdn.com'
+bunny_api_key="$(publish_optional_setting BUNNY_API_KEY)"
+[ -n "$bunny_api_key" ] || bunny_api_key="$(publish_optional_setting NODECODE_PUBLISH_BUNNY_API_KEY)"
 
 # Every stable release is a version on GitHub's releases page: the base that
 # src/nodecode.asd declares at the commit, tagged v<base> at that commit, with
@@ -144,8 +152,9 @@ mkdir -p "$OUT"
 have() { test -s "$(archive_of "$1")" && test -s "$(archive_of "$1").sha256"; }
 
 # Each arm is packed by the machine that can pack it: the Linux tarball here,
-# the Mac tarball on the Mac (pack-macos.sh builds, smokes and proves the
-# revision there over ssh), the Windows zip in the sandbox on the build host --
+# each Mac tarball on a Mac of its CPU (pack-macos.sh builds, smokes and
+# proves the revision there over ssh), the Windows zip in the sandbox on the
+# build host --
 # pack-windows.sh starts the winbox container on NODECODE_WINBOX_HOST, builds
 # and smokes the revision there -- each handing back an archive named for this
 # label. One red arm fails the publish: the pointers below name one commit for every platform, so
@@ -155,12 +164,19 @@ have x86_64-linux || just tarball "$commit" "$OUT" || {
   echo "publish: the Linux arm did not pack $label; nothing moves." >&2
   exit 1
 }
-# The Mac before the sandbox: a Mac that does not answer fails in seconds,
+# The Macs before the sandbox: a Mac that does not answer fails in seconds,
 # where the sandbox takes minutes to boot.
 if has_platform arm64-darwin; then
   have arm64-darwin || just macos "$commit" "$OUT" || {
     echo "publish: the macOS arm did not pack $label; $OUT/macos-$label.log names the step. Nothing moves." >&2
     echo "publish: NODECODE_PUBLISH_SKIP_MACOS=1 publishes without it, leaving stable-arm64-darwin where it is." >&2
+    exit 1
+  }
+fi
+if has_platform x86_64-darwin; then
+  have x86_64-darwin || just macos-intel "$commit" "$OUT" || {
+    echo "publish: the macOS Intel arm did not pack $label; $OUT/macos-intel-$label.log names the step. Nothing moves." >&2
+    echo "publish: NODECODE_PUBLISH_SKIP_MACOS_INTEL=1 publishes without it, leaving stable-x86_64-darwin where it is." >&2
     exit 1
   }
 fi
@@ -181,15 +197,45 @@ if has_platform x86_64-windows && [ ! -s "$tar_zst" ] && [ -s "$OUT/nodecode-$la
   }
 fi
 
-# The restart's log is this run's own: a fixed /tmp name is a file another
-# account's publish may own, and the release runner's could not write it.
-restart_web() {
-  ssh -o BatchMode=yes "$host" \
-    "cd '$app_dir' && docker compose -f '$compose_file' --env-file '$env_file' restart web" \
-    >"$work/restart.log" 2>&1 || {
-      cat "$work/restart.log"
-      return 1
-    }
+# Upload immutable release archives and .sha256 sidecars to Bunny Storage when
+# configured, so CDN edge misses never hit the web container or origin uplink.
+# Credentials pass via a mode-0600 header file in $work, never on curl's argv.
+upload_bunny_storage() {
+  [ -n "$bunny_storage_key" ] || return 0
+  local hdr="$work/bunny-storage.hdr" f name sha_upper attempt url count=0
+  (umask 077 && printf 'AccessKey: %s\n' "$bunny_storage_key" > "$hdr")
+  for f in "$@"; do
+    name="$(basename "$f")"
+    case "$name" in nodecode-*) ;; *) continue ;; esac
+    sha_upper="$(sha_of "$f" | tr 'a-f' 'A-F')"
+    url="https://$bunny_storage_host/$bunny_storage_zone/dl/$name"
+    attempt=1
+    while :; do
+      if curl -fsS -X PUT -H "@$hdr" -H 'Content-Type: application/octet-stream' \
+        -H "Checksum: $sha_upper" --data-binary "@$f" -o /dev/null "$url"; then
+        count=$((count + 1))
+        break
+      fi
+      [ "$attempt" -lt 3 ] || {
+        echo "publish: Bunny Storage upload failed for $name after $attempt attempts. Nothing moves." >&2
+        return 1
+      }
+      attempt=$((attempt + 1))
+      sleep 2
+    done
+  done
+  echo "publish: uploaded $count release files to Bunny Storage ($bunny_storage_zone)"
+}
+
+# Best-effort edge purge for mutable pointers and installers after origin write.
+purge_bunny_urls() {
+  [ -n "$bunny_api_key" ] || return 0
+  local hdr="$work/bunny-api.hdr" u
+  (umask 077 && printf 'AccessKey: %s\n' "$bunny_api_key" > "$hdr")
+  for u in "$@"; do
+    curl -fsS -X POST -H "@$hdr" --get --data-urlencode "url=$u" \
+      -o /dev/null 'https://api.bunny.net/purge' || true
+  done
 }
 
 sha_of() {
@@ -335,7 +381,7 @@ archives=()
 for f in "${uploads[@]:1}"; do case "$f" in *.sha256) ;; *) archives+=("$f") ;; esac; done
 keep_published "${archives[@]}"
 scp -q "${uploads[@]}" "$host:$remote_dir/"
-restart_web
+upload_bunny_storage "${uploads[@]}"
 
 # Bare URLs, no cache-buster. A query string is a different cache key, so a
 # ?cb= read can come back 200 while every reader of the plain URL is served a
@@ -374,7 +420,7 @@ verify_body() {
     echo "publish: $name edge sidecar mismatch: $edge_sidecar_sha != $local_sha" >&2
     exit 1
   }
-  grep -iE '^HTTP/|cf-cache-status|content-length|age:' "$probe/$name-headers" || true
+  grep -iE '^HTTP/|cdn-cache|cf-cache-status|content-length|age:' "$probe/$name-headers" || true
 }
 for platform in $platforms; do
   verify_body "$(archive_of "$platform")"
@@ -412,17 +458,11 @@ if [ "$channel" = stable ]; then
 fi
 
 # The pointers move LAST, once every body they name is served. The release
-# feed hands a box the new label within seconds of a pointer landing, and a
-# box that reacted before its archive was readable would fail its staging and
-# then wait for the next label. So the order is: bytes, restart, proof,
-# installers and pointers, restart, proof.
-#
-# The second restart is not symmetry. Next builds the list of files it serves
-# out of public/ AT STARTUP, and /dl is that directory bind-mounted; a file
-# written into it while the container runs answers 404 -- with a query string
-# or without, and it caches that 404 for hours -- until the next restart. The
-# first write of a platform's pointer is exactly such a file, which is how a
-# Mac could read no channel at all.
+# feed watches the bind-mounted /dl directory (fs.watch) and hands a box the
+# new label within seconds of a pointer landing, and /dl/[...path] reads disk
+# dynamically without restarting the web container (restarting web drops live
+# SSE streams, aborts active downloads, and wipes in-memory caches). So the
+# order is: bytes, proof, installers and pointers, edge purge, proof.
 #
 # The channel pointer: one line naming the label, at <channel>-<arch>-<os>
 # beside the archives. A running organism polls it (`update' in the config;
@@ -467,7 +507,15 @@ fi
 # serves as its own user, so each is made world-readable whatever the umask.
 chmod 0644 "$pointers"/*
 scp -q "$pointers"/* "$host:$remote_dir/"
-restart_web
+purge_urls=()
+for pointer_name in "${pointer_names[@]}"; do
+  purge_urls+=("$base_url/dl/$pointer_name")
+done
+if [ "$channel" = stable ]; then
+  purge_urls+=("$base_url/install.sh")
+  [ -z "$authority_ps1" ] || purge_urls+=("$base_url/install.ps1")
+fi
+purge_bunny_urls "${purge_urls[@]}"
 for pointer_name in "${pointer_names[@]}"; do
   pointer_attempt=1
   while :; do
@@ -524,7 +572,7 @@ verify_installer() {
     echo "publish: public $served still pins a release" >&2
     return 1
   fi
-  grep -iE '^HTTP/|cf-cache-status|content-length|age:' "$probe/$served-headers" || true
+  grep -iE '^HTTP/|cdn-cache|cf-cache-status|content-length|age:' "$probe/$served-headers" || true
   echo "publish: $served is live at $base_url/$served, reading the $channel pointer"
 }
 

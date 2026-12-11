@@ -953,7 +953,9 @@ VERB, one word, names that on the row's hint. => TEXT."
   ;; it rides the board's organism.notices frame, so a shell attaching later
   ;; draws it too. A cell sets it from its :start or a worker there and
   ;; clears it from ON-STOP, so a cell turned off or restarted takes its row
-  ;; out of every shell. Never durable: a restart starts with none.
+  ;; out of every shell; a row its start or stop set goes then even when
+  ;; ON-STOP forgets it (END-CELL-ROWS), one a worker set only with ON-STOP.
+  ;; Never durable: a restart starts with none.
   (check-type text (or null string))
   (bt2:with-lock-held (*standing-notice-publication-lock*)
     (let ((before (nlk:status-rows)))
@@ -962,6 +964,15 @@ VERB, one word, names that on the row's hint. => TEXT."
       (unless (equal before (nlk:status-rows))
         (broadcast-organism "organism.notices" (standing-notices-payload)))))
   text)
+
+(defun end-cell-rows (name)
+  "Take the status rows folder NAME's start or stop set out of every shell,
+and refuse any set under that start from now on (NLK:END-CELL-AT-WORK)."
+  ;; Under the board's publication lock, as STATUS-ROW-1, so the board a
+  ;; shell is sent never falls between the two.
+  (bt2:with-lock-held (*standing-notice-publication-lock*)
+    (when (nlk:end-cell-at-work name)
+      (broadcast-organism "organism.notices" (standing-notices-payload)))))
 
 (defun one-line-row-text (text)
   "TEXT as the one line a status row draws: its line breaks and tabs spaces."
@@ -1471,10 +1482,22 @@ worker ran or not, then promote SESSION-ID's next queued prompt."
 of its own, :INLINE inside the SUBMIT that admits it (a gate that covers
 naming), NIL never (the test posture).")
 
+(defun sigils-from-wire (object)
+  "A start_turn's sigils -- the sending shell's table of lane name to the one
+character that opened it -- as an alist ((NAME . CHAR) ...); NIL when it sent
+none, and an entry that is no one-character string is dropped."
+  (when (hash-table-p object)
+    (loop for name being the hash-keys of object using (hash-value sigil)
+          when (and (stringp sigil) (= 1 (length sigil)))
+            collect (cons name (char sigil 0)))))
+
 (defun submit (session-id prompt &key steer images command-id invocation source source-id
-                                 (tools nil tools-p))
+                                 (tools nil tools-p) sigils)
   "Put PROMPT into SESSION-ID: the one in-process ingress, which the
-WebSocket start_turn/steer_turn commands are shells over."
+WebSocket start_turn/steer_turn commands are shells over. SIGILS, the shell's
+sigil table as SIGILS-FROM-WIRE reads it, is for a cell's hook around this:
+which character opened which lane in the composer the prompt was written in."
+  (declare (ignore sigils))
   ;; Returns the
   ;; NLK:ACTIVE-INPUT-ADMISSION the kernel recorded — its disposition is
   ;; :STARTED (a worker thread now owns the turn), :QUEUED (parked behind the
@@ -2259,19 +2282,23 @@ the session's selection back."
                                   ;; on, all optional (PIN-START-TURN-TARGET).
                                   (provider :text "provider")
                                   (model :text "model")
-                                  (effort :text "effort"))
+                                  (effort :text "effort")
+                                  ;; The shell's sigil table, for a cell's
+                                  ;; SUBMIT hook (SIGILS-FROM-WIRE).
+                                  (sigils :any "sigils"))
   (:require (and sid prompt) "session_id and non-empty prompt are required")
   (:subscribed "subscribe to the session before starting a turn")
   (:target provider model effort)
-  (:admit "turn.start"))
+  (:admit "turn.start" :sigils (sigils-from-wire sigils)))
 
 (define-sync-command :steer-turn ((prompt :text "prompt")
                                   (images :any "images")
-                                  (expected :string "expected_turn_id"))
+                                  (expected :string "expected_turn_id")
+                                  (sigils :any "sigils"))
   (:require (and sid expected prompt)
             "session_id, expected_turn_id, and non-empty prompt are required")
   (:followed "subscribe to the session, or one it hangs under, before steering a turn")
-  (:admit "turn.steer" :steer expected))
+  (:admit "turn.steer" :steer expected :sigils (sigils-from-wire sigils)))
 
 (define-sync-command :withdraw-prompt ((prompt-id :string "prompt_id"))
   ;; Up on a queued prompt, a steer or a follow-up, from the shell that
@@ -2918,9 +2945,14 @@ cannot open the path the fact carries, where a terminal reads it itself."
                                                       :order :newest :as :payload)
                                           "metadata" "images")
                           :key (lambda (image) (json-value image :text "id")) :test #'equal)))
-         (original (some (lambda (key) (when-let (path (json-value image :text key)) (probe-file path)))
+         ;; The fact names its files natively (exec.lisp IMAGE-FACT): a `[' in
+         ;; one is a character, never a wildcard.
+         (original (some (lambda (key)
+                           (when-let (path (json-value image :text key))
+                             (probe-file (uiop:parse-native-namestring path))))
                          '("copy_path" "path")))
-         (file (or original (when-let (png (json-value image :text "png_path")) (probe-file png)))))
+         (file (or original (when-let (png (json-value image :text "png_path"))
+                              (probe-file (uiop:parse-native-namestring png))))))
     (if file
         (list 200 (list :content-type (if original (json-value image :text "media_type") "image/png")
                         :x-content-type-options "nosniff" :cache-control "private, no-cache")
@@ -3574,10 +3606,11 @@ a surface that draws one wears (a room's card its edge), NIL for none."
 
 (defvar *slash-effects* nil
   "The effects the caller of the slash line being run performs, as keywords:
-(:CLIPBOARD :DRAFT), and :OPEN where it can open a tab, from a shell; NIL from a caller that names none -- eval,
-a room, the web page -- so a RUN words its text by what will happen.")
+(:CLIPBOARD :DRAFT :DISMISS), and :OPEN where it can open a tab, from a shell;
+NIL from a caller that names none -- eval, a room, the web page -- so a RUN
+words its text by what will happen.")
 
-(defparameter +effect-names+ '("clipboard" "draft" "open")
+(defparameter +effect-names+ '("clipboard" "draft" "dismiss" "open")
   "The effects there are, as a caller names them in POST /api/gateway/slash.")
 
 (defun performed-effects (names)
@@ -4963,15 +4996,21 @@ One thread per folder; none outside a serving gateway."
       (when (and (cell-selected-p cell names)
                  ;; a start declared since the load is taken up here
                  (progn (nlk:note-cell-start cell) (cell-startable-p cell)))
-        (let ((name cell.name))
+        (let ((name cell.name)
+              (started nil))
           (handler-case
-              (let ((stop (funcall cell.start config)))
-                (setf cell.started-p t cell.stop (and (functionp stop) stop))
-                (when cell.refusal
-                  ;; The refusal is over: off the board, and said once.
-                  (setf cell.refusal nil)
-                  (notice nil :key name)
-                  (notice (format nil "cell ~a: started" name))))
+              ;; A start that does not finish -- a signal, a throw -- takes
+              ;; the rows it set with it.
+              (with-cleanup ((unless started (end-cell-rows name)))
+                (let ((stop (let ((nlk:*cell-at-work* (nlk:begin-cell-at-work name)))
+                              (funcall cell.start config))))
+                  (setf started t
+                        cell.started-p t cell.stop (and (functionp stop) stop))
+                  (when cell.refusal
+                    ;; The refusal is over: off the board, and said once.
+                    (setf cell.refusal nil)
+                    (notice nil :key name)
+                    (notice (format nil "cell ~a: started" name)))))
             (error (condition)
               ;; The record keeps the refusal in the words it was made in; the
               ;; board's line names the condition for whoever reads the log.
@@ -4991,12 +5030,21 @@ One thread per folder; none outside a serving gateway."
     (when (cell-selected-p cell names)
       (when cell.started-p
         (nlk:note-phase "stop cell ~a" cell.name)
-        (handler-case (when cell.stop
-                        (funcall cell.stop))
-          (error (condition)
-            (notice (format nil "cell ~a stop signalled: ~a" cell.name condition) :level :warning)))
-        (setf cell.started-p nil
-              cell.stop nil))
+        ;; The stop runs under the start's token, or one of its own for a
+        ;; cell started before tokens, so a row it sets is the cell's too and
+        ;; a clear it makes leaves another cell's. However it ends -- a throw
+        ;; included -- what its ON-STOP left goes and the cell is stopped, so
+        ;; no second stop runs outside a token. The cell is stopped first: the
+        ;; rows' going is a broadcast a :FRAME hook may leave by a throw.
+        (with-cleanup ((setf cell.started-p nil
+                             cell.stop nil)
+                       (end-cell-rows cell.name))
+          (handler-case (when cell.stop
+                          (let ((nlk:*cell-at-work* (or (nlk:cell-at-work cell.name)
+                                                        (nlk:begin-cell-at-work cell.name))))
+                            (funcall cell.stop)))
+            (error (condition)
+              (notice (format nil "cell ~a stop signalled: ~a" cell.name condition) :level :warning)))))
       (when cell.refusal (setf cell.refusal nil) (notice nil :key cell.name)))))
 
 (defun start-cells (&optional names)
@@ -5159,6 +5207,9 @@ first byte is read: the HTTP control surface and the /gateway sync stream
 both ride sockets that never wait on Nagle."
   (mark-interactive-socket socket))
 
+(defvar *gateway-taskmaster* nil
+  "The running gateway acceptor's GATEWAY-POOLED-TASKMASTER, or NIL.")
+
 (defmethod initialize-instance :after
     ((acceptor clack.handler.hunchentoot::clack-acceptor) &key)
   "The gateway's acceptor logs to the process's standard error, the
@@ -5171,6 +5222,21 @@ organism's log (LOG-SOURCE), never to the *ERROR-OUTPUT* it was made under."
   ;; Standard error is the severed-stdio log under a shell, the journal under
   ;; the gateway's unit.
   (setf (hunchentoot:acceptor-message-log-destination acceptor) sb-sys:*stderr*))
+
+(defmethod make-instance :around
+    ((class (eql (find-class 'clack.handler.hunchentoot::clack-acceptor)))
+     &rest initargs &key port taskmaster &allow-other-keys)
+  "Supply GATEWAY-POOLED-TASKMASTER directly for the gateway's own acceptors so
+Hunchentoot's default-initarg never allocates a discarded stock taskmaster."
+  (let ((limits (and (null taskmaster) (integerp port) (take-gateway-pooled-port port))))
+    (if limits
+        (let* ((tm (make-gateway-pooled-taskmaster :max-thread-count (car limits)
+                                                   :max-accept-count (cdr limits)))
+               (acceptor (apply #'call-next-method class :taskmaster tm initargs)))
+          (setf (hunchentoot:taskmaster-acceptor tm) acceptor
+                *gateway-taskmaster* tm)
+          acceptor)
+        (call-next-method))))
 
 (defun drain-request-body (request)
   "Read what is left of REQUEST's body, so the next request on its connection
@@ -5357,6 +5423,297 @@ USOCKET:ADDRESS-IN-USE-ERROR."
 ;;; (*sync-keepalive-seconds*, client/client-update.lisp), so this value is a backstop that
 ;;; reaps genuinely dead peers and idle HTTP keep-alive connections, not the
 ;;; liveness mechanism. It must stay comfortably above the ping cadence.
+(defparameter *gateway-max-thread-count* 512
+  "Concurrent connection-worker ceiling for the gateway's pooled taskmaster.")
+
+(defparameter *gateway-max-accept-headroom* 64
+  "Queued-connection headroom above *GATEWAY-MAX-THREAD-COUNT* before HTTP 503.")
+
+(defparameter *gateway-worker-idle-timeout* 30
+  "Seconds an idle gateway pool worker waits before scaling back down.")
+
+(defun gateway-taskmaster-limits ()
+  "Taskmaster (values MAX-THREAD-COUNT MAX-ACCEPT-COUNT), enforcing Hunchentoot's
+invariant MAX-ACCEPT-COUNT > MAX-THREAD-COUNT >= 1."
+  (let* ((threads (max 1 *gateway-max-thread-count*))
+         (accept (+ threads (max 1 *gateway-max-accept-headroom*))))
+    (values threads accept)))
+
+(defvar *gateway-pooled-ports-lock*
+  (bt2:make-lock :name "gateway-pooled-ports"))
+
+(defvar *gateway-pooled-ports*
+  (make-hash-table :test #'eql)
+  "Map from pending gateway listen port -> (max-threads . max-accept).")
+
+(defun register-gateway-pooled-port (port max-threads max-accept)
+  (bt2:with-lock-held (*gateway-pooled-ports-lock*)
+    (setf (gethash port *gateway-pooled-ports*) (cons max-threads max-accept))))
+
+(defun take-gateway-pooled-port (port)
+  (bt2:with-lock-held (*gateway-pooled-ports-lock*)
+    (prog1 (gethash port *gateway-pooled-ports*)
+      (remhash port *gateway-pooled-ports*))))
+
+(defun unregister-gateway-pooled-port (port)
+  (bt2:with-lock-held (*gateway-pooled-ports-lock*)
+    (remhash port *gateway-pooled-ports*)))
+
+(defstruct (gateway-pool-state (:conc-name pool-state-))
+  (lock (bt2:make-lock :name "gateway-pooled-taskmaster"))
+  (cv (bt2:make-condition-variable :name "gateway-pooled-taskmaster"))
+  (head nil)
+  (tail nil)
+  (queued 0 :type fixnum)
+  (active 0 :type fixnum)
+  (idle 0 :type fixnum)
+  (worker-count 0 :type fixnum)
+  (workers nil)
+  (active-sockets nil)
+  (idle-timeout *gateway-worker-idle-timeout*)
+  (shutdown-p nil :type boolean)
+  (dispatched 0 :type fixnum)
+  (rejected 0 :type fixnum))
+
+(defclass gateway-pooled-taskmaster (hunchentoot:one-thread-per-connection-taskmaster)
+  ((pool-state :initarg :pool-state
+               :initform (make-gateway-pool-state)))
+  (:documentation "Gateway-only lazy-grow worker-pool taskmaster. Starts with
+zero threads, grows on demand up to MAX-THREAD-COUNT, reuses idle workers until
+IDLE-TIMEOUT, returns HTTP 503 on overflow, and joins all workers on shutdown."))
+
+(defun make-gateway-pooled-taskmaster (&key (max-thread-count *gateway-max-thread-count*)
+                                            (max-accept-count (+ max-thread-count *gateway-max-accept-headroom*))
+                                            (idle-timeout *gateway-worker-idle-timeout*)
+                                            acceptor)
+  "Construct a GATEWAY-POOLED-TASKMASTER directly without triggering per-call-site
+CLOS make-instance ctor compilation or allocating unused parent wait locks."
+  (let ((tm (allocate-instance (find-class 'gateway-pooled-taskmaster))))
+    (setf (slot-value tm 'hunchentoot:acceptor) acceptor
+          (slot-value tm 'hunchentoot::acceptor-process) nil
+          (slot-value tm 'hunchentoot::max-thread-count) max-thread-count
+          (slot-value tm 'hunchentoot::max-accept-count) max-accept-count
+          (slot-value tm 'hunchentoot::thread-count) 0
+          (slot-value tm 'hunchentoot::accept-count) 0
+          (slot-value tm 'hunchentoot::worker-thread-name-format) "gateway-worker-~A"
+          (slot-value tm 'pool-state) (make-gateway-pool-state :idle-timeout idle-timeout))
+    tm))
+
+(defmethod initialize-instance :after ((taskmaster gateway-pooled-taskmaster) &key (idle-timeout nil idle-timeout-p))
+  (when idle-timeout-p
+    (setf (pool-state-idle-timeout (slot-value taskmaster 'pool-state)) idle-timeout)))
+
+(defun gateway-pooled-taskmaster-state (taskmaster)
+  (slot-value taskmaster 'pool-state))
+
+(defun gateway-pooled-taskmaster-queued (taskmaster)
+  (pool-state-queued (gateway-pooled-taskmaster-state taskmaster)))
+
+(defun gateway-pooled-taskmaster-active (taskmaster)
+  (pool-state-active (gateway-pooled-taskmaster-state taskmaster)))
+
+(defun gateway-pooled-taskmaster-idle (taskmaster)
+  (pool-state-idle (gateway-pooled-taskmaster-state taskmaster)))
+
+(defun gateway-pooled-taskmaster-worker-count (taskmaster)
+  (pool-state-worker-count (gateway-pooled-taskmaster-state taskmaster)))
+
+(defun gateway-pooled-taskmaster-workers (taskmaster)
+  (pool-state-workers (gateway-pooled-taskmaster-state taskmaster)))
+
+(defun gateway-pooled-taskmaster-dispatched (taskmaster)
+  (pool-state-dispatched (gateway-pooled-taskmaster-state taskmaster)))
+
+(defun gateway-pooled-taskmaster-rejected (taskmaster)
+  (pool-state-rejected (gateway-pooled-taskmaster-state taskmaster)))
+
+(defun send-gateway-503-and-close (socket)
+  "Write an HTTP/1.1 503 Service Unavailable response to SOCKET and close it."
+  (unwind-protect
+       (ignore-errors
+        (let ((stream (usocket:socket-stream socket)))
+          (when stream
+            (write-sequence
+             (sb-ext:string-to-octets
+              (format nil "HTTP/1.1 503 Service Unavailable~C~CConnection: close~C~CContent-Length: 0~C~C~C~C"
+                      #\Return #\Newline #\Return #\Newline #\Return #\Newline #\Return #\Newline)
+              :external-format :ascii)
+             stream)
+            (finish-output stream))))
+    (ignore-errors (usocket:socket-close socket))))
+
+(defun shutdown-gateway-socket (socket)
+  "Unblock a worker reading SOCKET during shutdown. On POSIX, SHUT_RDWR wakes
+blocking reads without closing the fd out from under the worker; on Windows,
+Winsock shutdown alone does not wake a blocking recv on another thread, so
+close the socket handle as well."
+  (ignore-errors
+   (sb-bsd-sockets:socket-shutdown (usocket:socket socket) :direction :io))
+  #+win32
+  (progn
+    (ignore-errors (usocket:socket-close socket))
+    (ignore-errors (sb-bsd-sockets:socket-close (usocket:socket socket)))))
+
+(defun pool-state-record-socket (state thread socket)
+  (let ((table (or (pool-state-active-sockets state)
+                   (setf (pool-state-active-sockets state)
+                         (make-hash-table :test #'eq)))))
+    (setf (gethash thread table) socket)))
+
+(defun pool-state-clear-socket (state thread)
+  (let ((table (pool-state-active-sockets state)))
+    (when table (remhash thread table))))
+
+(defun run-gateway-pooled-worker (taskmaster state)
+  (declare (type gateway-pool-state state))
+  (let ((self sb-thread:*current-thread*)
+        (lock (pool-state-lock state))
+        (cv (pool-state-cv state)))
+    (bt2:with-lock-held (lock)
+      (push self (pool-state-workers state)))
+    (unwind-protect
+         (loop
+           (let ((socket nil))
+             (bt2:with-lock-held (lock)
+               (let ((deadline (+ (get-internal-real-time)
+                                  (round (* (max 0.01 (pool-state-idle-timeout state))
+                                            internal-time-units-per-second)))))
+                 (loop
+                   (when (pool-state-shutdown-p state)
+                     (return-from run-gateway-pooled-worker nil))
+                   (when (pool-state-head state)
+                     (let ((cell (pool-state-head state)))
+                       (setf socket (car cell)
+                             (pool-state-head state) (cdr cell))
+                       (unless (pool-state-head state)
+                         (setf (pool-state-tail state) nil))
+                       (pool-state-record-socket state self socket)
+                       (decf (pool-state-queued state))
+                       (incf (pool-state-active state))
+                       (incf (pool-state-dispatched state)))
+                     (return))
+                   (let ((remaining (/ (- deadline (get-internal-real-time))
+                                       (float internal-time-units-per-second 1d0))))
+                     (when (<= remaining 0d0)
+                       (return-from run-gateway-pooled-worker nil))
+                     (incf (pool-state-idle state))
+                     (unwind-protect
+                          (bt2:condition-wait cv lock :timeout remaining)
+                       (decf (pool-state-idle state)))))))
+             (unwind-protect
+                  (handler-case
+                      (hunchentoot:process-connection (hunchentoot:taskmaster-acceptor taskmaster) socket)
+                    (error ()
+                      (ignore-errors (usocket:socket-close socket))))
+               (bt2:with-lock-held (lock)
+                 (pool-state-clear-socket state self)
+                 (decf (pool-state-active state))))))
+      (bt2:with-lock-held (lock)
+        (pool-state-clear-socket state self)
+        ;; During shutdown, keep SELF in WORKERS so SHUTDOWN joins every worker
+        ;; thread cleanly before returning; on idle scale-down, unlink SELF now.
+        (unless (pool-state-shutdown-p state)
+          (setf (pool-state-workers state)
+                (delete self (pool-state-workers state) :test #'eq)))
+        (decf (pool-state-worker-count state))
+        (when (zerop (pool-state-worker-count state))
+          (bt2:condition-broadcast cv))))))
+
+(defmethod hunchentoot:handle-incoming-connection ((taskmaster gateway-pooled-taskmaster) socket)
+  (let* ((state (gateway-pooled-taskmaster-state taskmaster))
+         (max-threads (or (hunchentoot:taskmaster-max-thread-count taskmaster) 100))
+         (max-accept (or (hunchentoot:taskmaster-max-accept-count taskmaster) (+ max-threads 20)))
+         (lock (pool-state-lock state))
+         (cv (pool-state-cv state))
+         (rejected nil)
+         (spawn-index nil))
+    (declare (type gateway-pool-state state))
+    (bt2:with-lock-held (lock)
+      (cond
+        ((or (pool-state-shutdown-p state)
+             (>= (+ (pool-state-active state) (pool-state-queued state)) max-accept))
+         (incf (pool-state-rejected state))
+         (setf rejected t))
+        (t
+         (let ((cell (list socket)))
+           (if (pool-state-tail state)
+               (setf (cdr (pool-state-tail state)) cell
+                     (pool-state-tail state) cell)
+               (setf (pool-state-head state) cell
+                     (pool-state-tail state) cell)))
+         (incf (pool-state-queued state))
+         (when (and (< (- (pool-state-worker-count state) (pool-state-active state))
+                       (pool-state-queued state))
+                    (< (pool-state-worker-count state) max-threads))
+           (incf (pool-state-worker-count state))
+           (setf spawn-index (pool-state-worker-count state)))
+         (bt2:condition-notify cv))))
+    (cond
+      (rejected
+       (hunchentoot:too-many-taskmaster-requests taskmaster socket)
+       (send-gateway-503-and-close socket))
+      (spawn-index
+       (handler-case
+           (sb-thread:make-thread
+            (lambda () (run-gateway-pooled-worker taskmaster state))
+            :name (format nil "gateway-worker-~d" spawn-index))
+         (error ()
+           (let ((stranded nil))
+             (bt2:with-lock-held (lock)
+               (decf (pool-state-worker-count state))
+               (when (zerop (pool-state-worker-count state))
+                 (setf stranded (shiftf (pool-state-head state) nil)
+                       (pool-state-tail state) nil
+                       (pool-state-queued state) 0)
+                 (bt2:condition-broadcast cv)))
+             (dolist (sock stranded)
+               (send-gateway-503-and-close sock)))))))))
+
+(defmethod hunchentoot:shutdown ((taskmaster gateway-pooled-taskmaster))
+  (call-next-method)
+  (let* ((state (gateway-pooled-taskmaster-state taskmaster))
+         (lock (pool-state-lock state))
+         (cv (pool-state-cv state))
+         (self sb-thread:*current-thread*)
+         (queued-sockets nil)
+         (live-sockets nil)
+         (threads nil))
+    (declare (type gateway-pool-state state))
+    (bt2:with-lock-held (lock)
+      (setf (pool-state-shutdown-p state) t
+            queued-sockets (shiftf (pool-state-head state) nil)
+            (pool-state-tail state) nil
+            (pool-state-queued state) 0)
+      (let ((table (pool-state-active-sockets state)))
+        (when table
+          (maphash (lambda (thread sock)
+                     (unless (eq thread self) (push sock live-sockets)))
+                   table)))
+      (bt2:condition-broadcast cv))
+    (dolist (sock queued-sockets)
+      (ignore-errors (usocket:socket-close sock)))
+    (dolist (sock live-sockets)
+      (shutdown-gateway-socket sock))
+    ;; Wait for every worker (including any thread just spawned before reaching
+    ;; PUSH WORKERS) to unwind, then join each worker thread cleanly.
+    (let ((deadline (+ (get-internal-real-time)
+                       (round (* #+win32 0.5 #-win32 10 internal-time-units-per-second)))))
+      (bt2:with-lock-held (lock)
+        (loop while (plusp (pool-state-worker-count state))
+              for remaining = (/ (- deadline (get-internal-real-time))
+                                 (float internal-time-units-per-second 1d0))
+              while (> remaining 0d0)
+              do (bt2:condition-wait cv lock :timeout (min 0.1d0 remaining)))
+        (setf threads (shiftf (pool-state-workers state) nil))))
+    #+win32
+    (dolist (thread threads)
+      (when (and (not (eq thread self)) (sb-thread:thread-alive-p thread))
+        (ignore-errors (nlk:terminate-thread-safely thread))))
+    (dolist (thread threads)
+      (when (and (not (eq thread self)) (sb-thread:thread-alive-p thread))
+        (ignore-errors (sb-thread:join-thread thread :default nil :timeout 2)))))
+  taskmaster)
+
 (defparameter *gateway-connection-read-timeout* 75
   "Socket read timeout, in seconds, for every gateway connection.")
 
@@ -5435,15 +5792,24 @@ SERVE-GATEWAY."
   (let ((bound (if (zerop port)
                    (or (gateway-port-from-environment) (remembered-port) (local-port 0))
                    port)))
-    (setf *gateway-handler*
-          (clackup-listening (make-sync-app) bound))
-    (nlk:note-boot-phase "gateway-clacked" bound)
-    (unless (await-gateway-acceptance bound)
-      ;; clackup binds on its own handler thread, so a bind failure never
-      ;; signals here — a listener that never confirms is how it presents.
-      ;; Fail the start loudly instead of returning a port nobody serves.
-      (stop-clack-handler (shiftf *gateway-handler* nil))
-      (error "gateway never started accepting on port ~d" bound))
+    (multiple-value-bind (max-threads max-accept) (gateway-taskmaster-limits)
+      (register-gateway-pooled-port bound max-threads max-accept)
+      (let ((started nil))
+        (unwind-protect
+             (progn
+               (setf *gateway-handler*
+                     (clackup-listening (make-sync-app) bound))
+               (nlk:note-boot-phase "gateway-clacked" bound)
+               (unless (await-gateway-acceptance bound)
+                 ;; clackup binds on its own handler thread, so a bind failure never
+                 ;; signals here — a listener that never confirms is how it presents.
+                 ;; Fail the start loudly instead of returning a port nobody serves.
+                 (stop-clack-handler (shiftf *gateway-handler* nil))
+                 (setf *gateway-taskmaster* nil)
+                 (error "gateway never started accepting on port ~d" bound))
+               (setf started t))
+          (unregister-gateway-pooled-port bound)
+          (unless started (setf *gateway-taskmaster* nil)))))
     (nlk:note-boot-phase "gateway-listening" bound)
     (when (nlk:store-open-p)
       (nlk:session-state-put "gateway" "port" (princ-to-string bound)))
@@ -5660,6 +6026,7 @@ back after them (NLK:TRIM-MEMORY)."
     (nlk:unhook 'nlk::note-hook-failure "gateway-notice")
     (nlk:unhook 'note-turn-effort "gateway-footer")
     (setf *gateway-handler* nil
+          *gateway-taskmaster* nil
           *gateway-bound-port* nil
           *gateway-started-at* nil
           *gateway-operator-token* nil))
@@ -5727,9 +6094,10 @@ installed binary started."
   ;; shell left behind -- has nobody to bring it back from an exit, so it
   ;; execs `current' itself. Without that, a release it refused left it on the
   ;; build before for good while `current' named the next one, and every
-  ;; shell of the new build attached to the old organism. Windows has no exec.
+  ;; shell of the new build attached to the old organism. Windows has no
+  ;; exec: there the binary starts as this process's successor and this
+  ;; process exits (NLK::RUN-IN-PLACE).
   (cond ((and *gateway-run* (ignore-errors (nlk:gateway-installed-p))) :unit)
-        #-win32
         ((and *serving* (not *fronted*) (nlk:organism-binary)) :exec)))
 
 (defun exit-for-restart (to &aux (way (restart-way)) (in-place (eq way :exec)))
