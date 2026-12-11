@@ -113,7 +113,8 @@ deadline (SERVE-NEXT) and SIGTERM may end.")
 
 (defvar *gateway-models* nil
   "The gateway's GET /api/gateway/models answer as this shell holds it:
-(:rows PICKER-ROWS :connected IDS :listable IDS :refusals ((ID . WHY) ...)).
+(:rows PICKER-ROWS :connected IDS :listable IDS :refusals ((ID . WHY) ...)
+:credentials ((ID . MISSING))), GATEWAY-MODELS-FACTS' plist.
 The gateway is the one
 authority -- its image runs the cells whose lanes and inventory hooks add
 models -- so a shell never builds the list itself.")
@@ -145,6 +146,14 @@ models -- so a shell never builds the list itself.")
           ;; (ID . WHY) for each provider no turn can run on there, WHY the
           ;; gateway's words (PROVIDER-TURN-REFUSAL reads them).
           :refusals (ids "refusal" t)
+          ;; (ID . MISSING) for the pin's provider once the gateway can say
+          ;; whether a turn on it finds a credential there, MISSING T when none
+          ;; (AUTOMATIC-SETUP-ACTION): no pair while it cannot say yet, nor
+          ;; from a gateway older than the field.
+          :credentials (loop for provider across (or (gethash "providers" body) #())
+                             for (missing said) = (multiple-value-list
+                                                   (gethash "without_credential" provider))
+                             when said collect (cons (gethash "id" provider) (eq t missing)))
           ;; Each provider a folder not installed there serves, which picking
           ;; installs (PROVIDER-OFFERS' plists).
           :offers (loop for offer across (or (gethash "offers" body) #())
@@ -188,6 +197,8 @@ verdict on the pin (PROVIDER-TURN-REFUSAL), is laid out again."
   ;; this, a list landing after it left the previous list's verdict painted --
   ;; a cold launch's `provider claude-code is not one this box knows', read
   ;; before the cells started, stood after they had (the operator, 2026-10-22).
+  (unless (off-loop-failure value)
+    (finish-automatic-setup model))
   (cond ((off-loop-failure value) :quiet)
         ((home-screen-p model)
          (install-refreshed-models model)
