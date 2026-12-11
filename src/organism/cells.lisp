@@ -1490,6 +1490,12 @@ under way."
                              (member provider (cell-served-providers cell) :test #'string-equal)))
                       *cells*)))
 
+(defun cells-still-to-start-p ()
+  "Whether the start pass under way has a cell still to start
+(CELL-START-PENDING-P): until it ends, any cell's hook may yet answer for a
+provider, its :CREDENTIAL among them."
+  (and *cells-starting* (some #'cell-start-pending-p *cells*) t))
+
 (defun read-cell-folder (directory source)
   "DIRECTORY as a CELL-FOLDER, its .asd files read as data from SOURCE."
   (%make-cell-folder

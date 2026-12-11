@@ -3115,7 +3115,8 @@ caches: each (provider, model) with its name and context budget when known,
 each provider whose listing failed with why, and each provider this image
 drives (connected: CONNECTED-PROVIDER-IDS, listable: LISTABLE-PROVIDER-IDS)
 and the default model's, each with why no turn can run on it when none can
-(SELECTION-REFUSAL), and each provider a folder not installed here serves
+(SELECTION-REFUSAL), the default model's saying whether a turn on it finds
+no credential here (without_credential), and each provider a folder not installed here serves
 (PROVIDER-OFFERS), which picking installs -- the facts an attached shell
 reads, since a cell's lanes and inventory hooks run here only."
   (:route :get "/api/gateway/models" "model catalog")
@@ -3124,6 +3125,15 @@ reads, since a cell's lanes and inventory hooks run here only."
         ;; The pin's provider, connected or not: a shell's landing screen and
         ;; walk ask after it, a typo there included (vr-101).
         with pinned = (shared-model-pin)
+        ;; Whether a turn on the pin finds a credential here, asked of the
+        ;; whole chain with its :CREDENTIAL hooks, which run in this image
+        ;; only -- a shell, running no cell, never sees a key one resolves,
+        ;; opencode-go's OPENCODE_API_KEY (nodecode#675) -- and only once no
+        ;; cell is still to start, since any cell's hook may answer for it:
+        ;; :MISSING or :PRESENT, NIL while that cannot be said.
+        with pin-credential = (and pinned (not (nlk::cells-still-to-start-p))
+                                   (handler-case (if (eq :none (provider-auth-state pinned)) :missing :present)
+                                     (error () nil)))
         for row in (model-choices)
         if (getf row :placeholder)
           collect (json-object "provider" (getf row :provider)
@@ -3154,7 +3164,12 @@ reads, since a cell's lanes and inventory hooks run here only."
                                                 "ready" (not refusal)
                                                 :opt "refusal" refusal
                                                 ;; what its folder calls it (OFFERED-PROVIDER-NAME)
-                                                :opt "name" (ignore-errors (offered-provider-name id))))
+                                                :opt "name" (ignore-errors (offered-provider-name id))
+                                                ;; The pin's alone (PIN-CREDENTIAL): a shell's first
+                                                ;; launch opens its setup walk on this word, never on
+                                                ;; its own lanes' silence (AUTOMATIC-SETUP-ACTION).
+                                                :when (and pin-credential (string-equal id pinned))
+                                                "without_credential" (eq pin-credential :missing)))
                                  'vector)
                          "offers" (map 'vector
                                        (lambda (offer)

@@ -2124,38 +2124,99 @@ what the walk sends off the loop, newest first, and only a first job runs."
     (is (eq 'nle::headless-import (nle::slash-command-headless entry)))
     (is (= 1 (count "import" (nle::slash-catalog) :key (lambda (row) (getf row :name)) :test #'equal)) "one /import in the catalog")))
 
-(deftest setup-automatic-waits-for-the-gateways-model-facts ()
-  ;; A shell attached to a gateway holds no credentials of its own, so its
-  ;; first frame cannot tell whether the pinned provider is connected: the
-  ;; decision waits for the /models answer and never covers what the operator
-  ;; has open.
+(deftest setup-first-launch-waits-for-the-gateways-word-on-the-credential ()
+  ;; A shell runs no cell, so a key only a cell's :credential hook resolves --
+  ;; opencode-go's OPENCODE_API_KEY -- is one it never sees: every launch on
+  ;; such a pin opened the walk over a model whose turns ran (nodecode#675).
+  ;; What the shell can tell decides on the first frame; the credential it
+  ;; cannot waits for the gateway's word, and only its word that none
+  ;; resolves opens the walk.
   (with-saved-globals ((nle::*shared-config-path* nil))
     (is (eq :skip (nle::automatic-setup-action nil)) "the hermetic posture never asks"))
   (with-setup-box ()
     (nle::persist-shared-model-pin "default_model" "acme-labs" "fixture")
     (with-frame-model (model 100 30 :session-id "setup-automatic")
-      (with-saved-globals ((nle::*gateway-models* nil))
-        (let ((opened 0))
-          (with-stubbed-fdefinitions ((nle::default-model-configured-p () t)
-                                      (nle::open-requested-setup (shell) (declare (ignore shell)) (incf opened)))
+      (with-saved-globals ((nle::*gateway-models* nil) (nle::*serving* nil))
+        (let ((opened 0) (connected nil) (saved t))
+          (with-stubbed-fdefinitions ((nle::provider-connected-p () connected)
+                                      (nle::default-model-configured-p () saved)
+                                      (nle::open-requested-setup (shell) (incf opened)))
             (flet ((action () (nle::automatic-setup-action model))
-                   (pending () (gethash model nle::*automatic-setup-pending*))
-                   (finish (&rest facts)
-                     (setf nle::*gateway-models* facts
-                           (gethash model nle::*automatic-setup-pending*) t)
+                   (owed () (nth-value 1 (gethash model nle::*automatic-setup-pending*)))
+                   (land (providers &key (owe t))
+                     ;; the first frame's wait, then a /models answer landing on it
+                     (when owe
+                       (setf (gethash model nle::*automatic-setup-pending*)
+                             (multiple-value-list (nle::shared-model-pin))))
+                     (setf nle::*gateway-models*
+                           (nle::gateway-models-facts
+                            (nlk:decode-json
+                             (format nil "{\"models\":[],\"unlisted\":[]~@[,\"providers\":[~a]~]}" providers))))
                      (nle::finish-automatic-setup model)))
-              (is (eq :wait (action)) "no /models answer yet")
-              (finish :unreported t)
-              (is (eq :wait (action)) "an answer without providers decides nothing")
-              (is (and (zerop opened) (pending)) "the decision stays owed")
-              (finish :connected '("acme-labs"))
-              (is (eq :skip (action)) "the gateway holds the pinned provider")
-              (is (and (zerop opened) (not (pending))) "settled without a wizard")
-              (finish :connected '("acme-labs") :refusals '(("acme-labs" . "no key")))
-              (is (eq :open (action)) "a refused provider runs no turn")
-              (is (= 1 opened) "the wizard opens once the gateway has said so")
-              (setf model.dialog t)
-              (finish :connected '("another"))
-              (is (eq :open (action)) "the pinned provider is not connected")
-              (is (and (= 1 opened) (not (pending))) "an open dialog is never replaced")
-              (setf model.dialog nil))))))))
+              (setf connected t)
+              (is (eq :skip (action)) "a credential this image finds: no walk and no wait")
+              (setf connected nil saved nil)
+              (is (eq :open (action)) "no model saved: the walk opens on the first frame")
+              (setf saved t nle::*serving* t)
+              (is (eq :open (action)) "the serving image runs the cells: its own word stands")
+              (setf nle::*serving* nil)
+              (is (eq :wait (action)) "an attached shell waits for its gateway's word")
+              (land nil)
+              (is (and (owed) (zerop opened)) "an older gateway's answer decides nothing")
+              (land "{\"id\":\"acme-labs\",\"connected\":false,\"listable\":false,\"ready\":true}")
+              (is (and (owed) (zerop opened)) "absent from connected is no word on the credential")
+              (land "{\"id\":\"acme-labs\",\"connected\":false,\"without_credential\":false}")
+              (is (and (not (owed)) (zerop opened)) "the gateway resolves a credential: settled, no walk")
+              (land "{\"id\":\"acme-labs\",\"without_credential\":true}")
+              (is (and (not (owed)) (= 1 opened)) "its word that none resolves opens the walk")
+              (land "{\"id\":\"acme-labs\",\"without_credential\":true}" :owe nil)
+              (is (= 1 opened) "settled once: a later answer opens nothing"))))))))
+
+(deftest setup-first-launch-never-opens-over-what-the-operator-began ()
+  ;; The walk owed since the first frame is settled when the gateway's word
+  ;; lands, by then over whatever the operator began: it is dropped then,
+  ;; for good, and opens only over a shell still as it launched.
+  (with-setup-box ()
+    (nle::persist-shared-model-pin "default_model" "acme-labs" "fixture")
+    (with-frame-model (model 100 30 :session-id "setup-automatic-begun")
+      (with-saved-globals ((nle::*gateway-models* nil) (nle::*serving* nil))
+        (let ((opened 0))
+          (with-stubbed-fdefinitions ((nle::provider-connected-p () nil)
+                                      (nle::default-model-configured-p () t)
+                                      (nle::open-requested-setup (shell) (incf opened)))
+            (labels ((begin (what on)
+                       ;; the operator begins WHAT, or, ON false, undoes it
+                       (ecase what
+                         ((nil))
+                         (:dialog (setf model.dialog on))
+                         (:selection (setf model.selection on))
+                         (:turn (setf model.turn-in-flight on))
+                         (:prompt (setf (nle::gateway-model-pending-prompt model) (and on "sent")))
+                         (:draft (if on
+                                     (nle::editor-insert model.editor "half a thought")
+                                     (setf model.editor (nle::make-editor))))
+                         (:pin (nle::persist-shared-model-pin "default_model" "acme-labs"
+                                                              (if on "another" "fixture")))))
+                     (settle (what)
+                       ;; owed on the first frame; WHAT begun; the gateway's
+                       ;; word that no credential resolves lands, and again
+                       ;; once WHAT is undone => (OPENED OWED)
+                       (setf opened 0
+                             nle::*gateway-models* nil
+                             (gethash model nle::*automatic-setup-pending*)
+                             (multiple-value-list (nle::shared-model-pin)))
+                       (begin what t)
+                       (setf nle::*gateway-models*
+                             (nle::gateway-models-facts
+                              (nlk:decode-json "{\"models\":[],\"unlisted\":[],\"providers\":[{\"id\":\"acme-labs\",\"without_credential\":true}]}")))
+                       (nle::finish-automatic-setup model)
+                       (begin what nil)
+                       (nle::finish-automatic-setup model)
+                       (list opened (nth-value 1 (gethash model nle::*automatic-setup-pending*)))))
+              (is (equal '(0 nil) (settle :dialog)) "an open dialog")
+              (is (equal '(0 nil) (settle :selection)) "a selection")
+              (is (equal '(0 nil) (settle :turn)) "a turn running")
+              (is (equal '(0 nil) (settle :prompt)) "a prompt on its way")
+              (is (equal '(0 nil) (settle :draft)) "a draft in the composer")
+              (is (equal '(0 nil) (settle :pin)) "another model pinned")
+              (is (equal '(1 nil) (settle nil)) "nothing begun: the walk opens"))))))))

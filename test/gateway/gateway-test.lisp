@@ -4019,6 +4019,40 @@ request."
       (is-shape (aref (gethash "unlisted" body) 0)
                 ((:string "provider") "q") ((:string "reason") "401 unauthorized")))))
 
+(deftest the-models-route-says-whether-the-pins-credential-resolves (with-temp-gateway (port))
+  ;; A shell runs no cell, so whether a turn on the pin finds a credential is
+  ;; the gateway's to say, a cell's :credential hook included: a key only one
+  ;; resolves, opencode-go's OPENCODE_API_KEY, opened the setup walk at every
+  ;; launch (nodecode#675). Said on the pin's row alone, and only once no
+  ;; cell is still to start.
+  (with-temp-file (nle::*shared-config-path*
+                   :setf t :type "jsonc"
+                   :contents "{\"general\": {\"default_model\": {\"provider\": \"proof\", \"model\": \"m\"}},
+                               \"providers\": {\"proof\": {\"sdk\": \"openai-completions\", \"base_url\": \"http://127.0.0.1:9/v1\"}}}")
+    (with-temp-file (nle::*auth-file-path* :setf t)
+      (with-saved-globals ((nle::*api-key* nil))
+        (with-stubbed-fdefinitions ((nle::model-choices () nil)
+                                    (nle::connected-provider-ids () (list "other"))
+                                    (nle::listable-provider-ids () nil)
+                                    (nle::provider-env-key (provider) nil))
+          (flet ((said ()
+                   (with-gateway-http (port :get "/api/gateway/models" :status 200)
+                     (loop for row across (gethash "providers" body)
+                           collect (list* (gethash "id" row)
+                                          (multiple-value-list (gethash "without_credential" row)))))))
+            (is (equal '(("other" nil nil) ("proof" t t)) (said)) "no key anywhere: none resolves, said on the pin's row alone")
+            (nle:hook :credential "pr-675-proof"
+                      (lambda (op next)
+                        (if (equal (getf op :provider) "proof")
+                            (nle:make-credential "from-a-cell" :env)
+                            (funcall next op))))
+            (unwind-protect
+                 (progn
+                   (is (equal '(("other" nil nil) ("proof" nil t)) (said)) "a cell's hook resolves one")
+                   (with-stubbed-fdefinition (nlk::cells-still-to-start-p () t)
+                     (is (equal '(("other" nil nil) ("proof" nil nil)) (said)) "nothing said while a cell is still to start")))
+              (nle:unhook :credential "pr-675-proof"))))))))
+
 (deftest a-gateway-that-reports-no-providers-says-so-in-the-connect-list ()
   ;; A gateway older than the providers field returns a /api/gateway/models
   ;; answer with no providers field. Without this, its xiaomi key would sit
