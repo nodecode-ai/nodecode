@@ -2945,8 +2945,8 @@ them, written once. => its pathname, or NIL when it could not be written."
       copy)))
 
 (defun look (path)
-  "Show yourself the image file at PATH — PNG, JPEG, GIF or WebP, by its
-bytes — and answer a one-line receipt."
+  "Show yourself the image or video file at PATH — PNG, JPEG, GIF or WebP;
+MP4, QuickTime or WebM, by its bytes — and answer a one-line receipt."
   ;; The image is attached to this turn under this call and reaches you at the
   ;; next round, after this call's result; it leaves the window when the turn
   ;; ends while the receipt stays, so look again with another call. A relative
@@ -2955,6 +2955,10 @@ bytes — and answer a one-line receipt."
   ;; terminal speaks the kitty graphics protocol. An image past 2000 pixels a
   ;; side or a provider's bytes reaches you shrunk (FIT-IMAGE), and the receipt
   ;; says to what, so crop a part with sh first when its detail matters.
+  ;; A video reaches you the same way, as its own bytes and never re-encoded:
+  ;; its frames are what your server samples of it, its sound is not read,
+  ;; and a film over *VIDEO-MAX-BYTES* is refused, so cut a clip with ffmpeg
+  ;; first (LOOK-VIDEO).
   ;; Refuses a file that is not an image, one over *IMAGE-READ-MAX-BYTES* or
   ;; that cannot be shrunk to fit, a model models.dev says reads text
   ;; only, and any image once this turn's provider has refused one: a model
@@ -2962,6 +2966,9 @@ bytes — and answer a one-line receipt."
   ;; without the image, a note standing where the image was (turn.lisp
   ;; CALL-PROVIDER).
   (receipt-call "look" path)
+  (multiple-value-bind (video resolved) (video-file-octets path)
+    (when video
+      (return-from look (look-video video resolved))))
   (bind (((octets resolved) (image-file-octets path :ceiling *image-read-max-bytes*))
          (media-type (image-media-type octets)))
     (when (null (model-reads-images-p *model* *provider*))
@@ -3003,7 +3010,7 @@ they open an image of no more than CEILING bytes. => (values OCTETS RESOLVED)."
           (read-sequence octets in))
       (error (e) (error "cannot read ~a: ~a" (uiop:native-namestring resolved) e)))
     (unless (image-media-type octets)
-      (error "~a is not an image this verb can show: its bytes open no PNG, JPEG, GIF or WebP"
+      (error "~a is not an image or video this verb can show: its bytes open no PNG, JPEG, GIF or WebP, and no MP4, QuickTime or WebM"
              (uiop:native-namestring resolved)))
     (when (> size ceiling)
       (error "~a is ~:d bytes, over the ~:d-byte ceiling one image may take; shrink it first"
@@ -3032,6 +3039,95 @@ RESOLVED NIL is a picture that came as bytes with no file -- a prompt's
                  :opt "copy_path" (and copy (uiop:native-namestring copy))
                  :opt "png_path" (when-let (file (or copy resolved))
                                    (image-preview-png file octets media-type)))))
+
+;;; --- look: a video file, the same way ---------------------------------------
+;;; A model that reads video (a Qwen-VL on a local server, Gemini) is shown a
+;;; film as it is shown a picture: LOOK stages the file's bytes on the turn
+;;; under its call, the engine places them behind the round's results as a
+;;; video part (context.lisp IMAGE-CONTENT-PARTS), each lane carries that part
+;;; in its wire's video shape, and the turn's end forgets it. What differs is
+;;; what this side does to the bytes: nothing. A picture is shrunk to what a
+;;; provider takes (FIT-IMAGE); a film has no codec here, and the server
+;;; samples its frames itself, so it goes as its own bytes under a ceiling of
+;;; its own. The model-side gate is the image's, asked about video
+;;; (MODEL-READS-VIDEO-P), and a provider's refusal lands where an image's
+;;; does: withheld, a note in its place. What the transcript keeps is a video
+;;; fact naming the file, its container and its size -- never the bytes, and
+;;; no preview: a terminal draws no film.
+
+;;; Every round of the turn sends the video again, as base64 inside a request
+;;; this process builds whole in memory: the encoded text, the data: URI, the
+;;; JSON around it, the octets that go out and the body kept for the next
+;;; round's prefix diagnosis are each a copy, at four bytes a character for
+;;; the strings. 64 MiB of film is past a gigabyte of heap at a round's peak,
+;;; so that is the ceiling, though a server may take more (Basalt takes 1
+;;; GiB): a longer film is cut or scaled with ffmpeg first.
+(defparameter *video-max-bytes* (* 64 1024 1024)
+  "Ceiling on one video LOOK sends, in bytes of the file as it is.")
+
+(defun video-file-octets (path &key (ceiling *video-max-bytes*))
+  "The bytes of the video file at PATH, resolved as LOOK resolves it, when
+its leading bytes open a video (VIDEO-MEDIA-TYPE) of no more than CEILING
+bytes. => (values OCTETS RESOLVED), or NIL when the file cannot be read or
+opens no video: what it is then is IMAGE-FILE-OCTETS' to say."
+  ;; The head first, so neither a picture nor a film past the ceiling is read
+  ;; whole to learn what it is.
+  (let ((resolved (eval-snippet-path path)) (head nil) (size 0))
+    (with-handlers ((error () nil))
+      (with-open-file (in resolved :element-type '(unsigned-byte 8))
+        (setf size (file-length in)
+              head (make-array (min size 16) :element-type '(unsigned-byte 8)))
+        (read-sequence head in)))
+    (when (video-media-type head)
+      (when (> size ceiling)
+        (error "~a is a ~:d-byte video, over the ~:d-byte ceiling one video may take; cut or scale it with ffmpeg first"
+               (uiop:native-namestring resolved) size ceiling))
+      (values (handler-case (alexandria:read-file-into-byte-vector resolved)
+                (error (e) (error "cannot read ~a: ~a" (uiop:native-namestring resolved) e)))
+              resolved))))
+
+(defun video-fact (resolved octets)
+  "The durable fact a transcript keeps of OCTETS, the video file at RESOLVED:
+the file, its container and its size, never its bytes."
+  (json-object "payload_kind" "file"
+               "source" "look"
+               "path" (uiop:native-namestring resolved)
+               "media_type" (video-media-type octets)
+               "bytes" (length octets)))
+
+;;; The wires whose video shape is documented and carried: the chat wire's
+;;; video_url part (vLLM, Basalt, OpenRouter and the hosted Qwen-VLs) and
+;;; GenAI's inlineData. The Responses wire reads a video only as a Files API
+;;; upload the model reads through a video_read tool, and the Messages wire
+;;; publishes no video block; both lanes leave a video out (MAP-CONTENT-PARTS),
+;;; so LOOK refuses it there rather than answer that the model was shown it.
+(defparameter *video-lanes* '("openai-completions" "google")
+  "The lanes that carry a video LOOK stages.")
+
+(defun look-video (octets resolved &aux (media-type (video-media-type octets)))
+  "LOOK's half for a video: stage OCTETS, the video file at RESOLVED, on the
+running turn under the executing call, as they are, and answer the receipt."
+  ;; The image's refusals in the image's order, each asked about video: a
+  ;; model the catalog says reads none, no turn to show it in, and a turn
+  ;; whose provider has already refused what it carried.
+  (when (null (model-reads-video-p *model* *provider*))
+    (error "~a reads no video, by models.dev; (select-model ...) one whose input includes video, then look again"
+           *model*))
+  (let ((lane (ignore-errors (resolve-model-lane *provider* *model*))))
+    (when (and lane (not (member lane *video-lanes* :test #'equal)))
+      (error "~a rides the ~a wire, which carries no video look can send (only ~{~a~^ and ~}); extract frames with ffmpeg and look at those, or (select-model ...) one on a wire that carries video"
+             *provider* lane *video-lanes*)))
+  (let ((turn (or *current-durable-turn*
+                  (error "no turn is running to show ~a in" (uiop:native-namestring resolved)))))
+    (when (turn-images-withheld-p (nlk:durable-turn-turn-id turn))
+      (error "~a ~a did not accept two requests that carried this turn's images and would not take ~a either; work from the file another way, or (select-model ...) one whose input includes video"
+             *provider* *model* (uiop:native-namestring resolved)))
+    (attach-turn-images (nlk:durable-turn-turn-id turn)
+                        (list (cons media-type (cl-base64:usb8-array-to-base64-string octets)))
+                        :anchor (json-value *executing-tool-call-id* :text))
+    (display-fact "video" (video-fact resolved octets))
+    (format nil "[video: ~a, ~a, ~:d bytes; shown to you from the next round until this turn ends, its frames as your server samples them, its sound not read]"
+            (uiop:native-namestring resolved) media-type (length octets))))
 
 ;;; A picture sent with a prompt reaches the model as the turn's attachment
 ;;; and leaves with the turn (turn.lisp *TURN-IMAGES*); the operator's own
@@ -3121,7 +3217,7 @@ nothing, which is no fence's to repeat."
  "eval"
  (list :description
        (concatenate 'string
-                    "Evaluate Common Lisp forms in the live image and return their printed values; only the last value prints in full. (sh \"ls -la\") runs a shell command and returns its output. (edit path ($ \"old\") ($ \"new\")) with strings {\"old\": \"<the text now in the file>\", \"new\": \"<its replacement>\"} replaces the one occurrence of old in the file; (write-file path ($ \"text\")) with strings {\"text\": \"<the whole file>\"} writes a whole file, parents created. $ takes an entry's name, never the text itself. (look path) shows you an image file. In a Lisp string a backslash only escapes the next character (\"\\n\" reads as n), so text dense with backslashes, double quotes or newlines goes in the strings object, whichever verb takes it, or raw in the form itself: #>END ends its line, the text follows exactly as written, and a line starting with END closes it - (write-file \"a.py\" #>PY, the file's lines, PY); a shell command carrying a heredoc goes there whole: strings {\"script\": \"...\"} with (sh ($ \"script\")). A snippet's opening ;; line is its note, kept past eviction: write what you would resume from. When you use eval for work, begin the form with one concise leading ;; progress comment naming what you are about to do; this comment becomes the live activity label in channel cards and the TUI."
+                    "Evaluate Common Lisp forms in the live image and return their printed values; only the last value prints in full. (sh \"ls -la\") runs a shell command and returns its output. (edit path ($ \"old\") ($ \"new\")) with strings {\"old\": \"<the text now in the file>\", \"new\": \"<its replacement>\"} replaces the one occurrence of old in the file; (write-file path ($ \"text\")) with strings {\"text\": \"<the whole file>\"} writes a whole file, parents created. $ takes an entry's name, never the text itself. (look path) shows you an image or video file. In a Lisp string a backslash only escapes the next character (\"\\n\" reads as n), so text dense with backslashes, double quotes or newlines goes in the strings object, whichever verb takes it, or raw in the form itself: #>END ends its line, the text follows exactly as written, and a line starting with END closes it - (write-file \"a.py\" #>PY, the file's lines, PY); a shell command carrying a heredoc goes there whole: strings {\"script\": \"...\"} with (sh ($ \"script\")). A snippet's opening ;; line is its note, kept past eviction: write what you would resume from. When you use eval for work, begin the form with one concise leading ;; progress comment naming what you are about to do; this comment becomes the live activity label in channel cards and the TUI."
                     #+linux " A snippet's last form, when it uses only known memory reads and simple control forms - no unexamined functions or macros, verb, file, process, socket, assignment or definition - is watched: it runs again after each later snippet and comes back as one line only when its value changes."
                     " (help :eval) has the rest.")
        :parameters
