@@ -4211,6 +4211,23 @@ ATTACH-VISIBLE-IMAGES puts in front of the round."
     (is (< added (floor payload 4))
         (format nil "and not the ~:d its characters would" (floor payload 4)))))
 
+(deftest an-attached-video-costs-a-video-not-the-length-of-its-base64 ()
+  ;; The image's rule for a film, at a film's flat charge: megabytes of
+  ;; base64 read as text would evict the whole history for one clip.
+  (let* ((payload 4000000)                      ; a 3MB clip, base64
+         (plain (compiled-context (list (nle::message "user" "look"))))
+         (with-video (compiled-context
+                      (list (nle::message "user" "look")
+                            (nle::message "user"
+                                          (vector (nle::make-video-content-part
+                                                   (format nil "data:video/mp4;base64,~a"
+                                                           (make-string payload :initial-element #\A))))))))
+         (added (- (nle::compiled-context-estimated-tokens with-video)
+                   (nle::compiled-context-estimated-tokens plain))))
+    (is (< (abs (- added nle::+video-estimated-tokens+)) 64)
+        (format nil "the video added ~:d tokens, not the ~:d a video costs"
+                added nle::+video-estimated-tokens+))))
+
 (deftest a-length-finish-under-our-own-shrunk-cap-is-a-context-edge-cut ()
   ;; Without this, when the window math sets max_tokens low and the model
   ;; returns exactly that many tokens, the cut is read as the model
@@ -9714,6 +9731,20 @@ signals is a decider that cannot be reached. Every other call goes out."
              (nle::turn-images "registry-turn")))
   (nle::forget-turn-images "registry-turn")
   (is (null (nle::turn-images "registry-turn"))))
+
+(deftest an-attachment-whose-bytes-open-a-video-goes-as-a-video ()
+  ;; The session API's images field and a LOOK reach the turn by one door
+  ;; (ATTACH-TURN-IMAGES): there the bytes name a film, whatever type it
+  ;; came under, and nothing re-encodes it. A picture is fitted as before.
+  (let ((film (cl-base64:usb8-array-to-base64-string (iso-media-octets "qt  "))))
+    ;; Named by its bytes, its bytes as they are; bytes that open nothing
+    ;; keep the type they came under.
+    (is (equal (cons "video/quicktime" film) (nle::fitted-attachment (cons "image/png" film))))
+    (is (equal (cons "video/mp4" "QUJD") (nle::fitted-attachment (cons "video/mp4" "QUJD"))))
+    (nle::forget-turn-images "video-turn")
+    (nle::attach-turn-images "video-turn" (list (cons "application/octet-stream" film)))
+    (is (equal `((nil ("video/quicktime" . ,film))) (nle::turn-images "video-turn")))
+    (nle::forget-turn-images "video-turn")))
 
 (deftest run-attaches-images-to-the-turn-it-started (with-session-store ("turn-images"))
   (let ((seen '())

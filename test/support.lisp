@@ -957,6 +957,16 @@ RESULT — IS-CARRYING's check shapes, so a bare form may read RESULT too."
 (defun octets (&rest bytes)
   (coerce bytes 'nlk:octets))
 
+(defun iso-media-octets (brand)
+  "The head of an ISO base media file whose ftyp box names major BRAND, a
+four-character string, then an empty free box: 32 bytes, as many as a test
+of what a video is needs. \"isom\" is an MP4's."
+  (coerce (concatenate 'list '(0 0 0 24) (map 'list #'char-code "ftyp")
+                       (map 'list #'char-code brand) '(0 0 2 0)
+                       (map 'list #'char-code "isomiso2") '(0 0 0 8)
+                       (map 'list #'char-code "free"))
+          'nlk:octets))
+
 (defun make-pipe ()
   "A pipe, as (values READ-END WRITE-END): each what SB-SYS:MAKE-FD-STREAM
 takes -- a descriptor, or on Windows a handle."

@@ -195,6 +195,40 @@ the window a LOOK's image lands in at the round after the call."
       ((gethash "type" part) "input_image" "responses: an input_image part")
       ((gethash "image_url" part) "data:image/png;base64,QUJD"))))
 
+(deftest every-lane-carries-a-tool-video-in-its-own-video-shape ()
+  ;; A video is placed as an image is, behind its round, and each lane that
+  ;; has a video shape carries it there: the chat wire as a video_url part
+  ;; (what Basalt and vLLM read), GenAI as inlineData under the video's own
+  ;; type. Messages and Responses have no inline video and leave it out.
+  (flet ((context (provider)
+           (local-context (tool-round-messages)
+                          :provider-config (test-provider-config :provider provider)
+                          :visible-images '(("call-look" ("video/mp4" . "QUJD"))))))
+    (is-let* ((messages (gethash "messages" (nle::request-body (context "openai-completions"))))
+              (last (alexandria:last-elt messages))
+              (part (aref (gethash "content" last) 0)))
+      ((length messages) = 6 "chat: a video alone is no empty message to leave out")
+      ((gethash "role" last) "user") ((gethash "type" part) "video_url")
+      ((gethash "url" (gethash "video_url" part)) "data:video/mp4;base64,QUJD"))
+    (is-let* ((contents (gethash "contents" (nle::google-request-body (context "google"))))
+              (inline (gethash "inlineData" (aref (gethash "parts" (alexandria:last-elt contents)) 0))))
+      ((gethash "mimeType" inline) "video/mp4" "google: inlineData under the video's type")
+      ((gethash "data" inline) "QUJD"))
+    ;; Neither Messages nor Responses carries the video anywhere.
+    (is (not (search "QUJD" (nlk:encode-json-object (nle::anthropic-request-body (context "anthropic"))))))
+    (is (not (search "QUJD" (nlk:encode-json-object (nle::responses-request-body (context "openai-responses"))))))))
+
+(deftest a-lane-with-no-video-shape-leaves-a-video-out ()
+  ;; MAP-CONTENT-PARTS hands a video only to a lane that names a leaf for it:
+  ;; one that does not never sends it dressed as an image.
+  (let ((content (vector (nle::make-text-content-part "see")
+                         (nle::make-video-content-part "data:video/mp4;base64,QUJD"))))
+    (is (equal '("see")
+               (nle::map-content-parts content :text-fn #'identity :image-fn #'identity)))
+    (is (equal '("see" "data:video/mp4;base64,QUJD")
+               (nle::map-content-parts content :text-fn #'identity :image-fn #'identity
+                                               :video-fn #'identity)))))
+
 ;;; =========================================================================
 ;;; Wire-safe tool arguments (the truncated-call replay-poisoning class)
 ;;; =========================================================================
@@ -1683,7 +1717,10 @@ then the home), or (PATH TEXT)."
       (is (equal '((nil (:withheld . "old") (:withheld . "1 new"))) groups)))
     (withholding ('() "~d")
       (is (zerop count) "no groups, nothing withheld")
-      (is (null groups) "and nothing invented"))))
+      (is (null groups) "and nothing invented"))
+    (withholding ('(("call-look" ("video/mp4" . "QUJD") ("image/png" . "QUJD"))) "~d withheld")
+      (is (= 2 count) "a video is withheld as an image is")
+      (is (equal '(("call-look" (:withheld . "2 withheld"))) groups)))))
 
 (deftest context-compile-places-a-withheld-note-where-the-image-stood ()
   (is-let* ((messages (tool-round-messages))

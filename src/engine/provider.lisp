@@ -803,6 +803,17 @@ a note in its place (turn.lisp CALL-PROVIDER)."
                   (and entry (catalog-model-inputs entry)))))
     (if inputs (and (find "image" inputs :test #'equal) t) :unknown)))
 
+(defun model-reads-video-p (model-id &optional (provider *provider*))
+  "Whether MODEL-ID takes video input, by the same models.dev row
+MODEL-READS-IMAGES-P reads: T when its modalities.input names video, NIL when
+the row names other inputs only, :UNKNOWN when no row or no modalities are
+published — tried, and a refusal withheld, as an image is."
+  ;; A local server's model (Basalt's, a vLLM's) has no row, which is the
+  ;; case video is for: unknown, and the server's answer decides.
+  (let ((inputs (let ((entry (models-catalog-entry model-id provider)))
+                  (and entry (catalog-model-inputs entry)))))
+    (if inputs (and (find "video" inputs :test #'equal) t) :unknown)))
+
 (defun declared-effort-levels (model-id provider)
   "The reasoning ladder MODEL-ID declares for PROVIDER, or NIL when no
 namespace names one."
@@ -1241,6 +1252,16 @@ four characters of VALUE's JSON text."
 (defparameter +image-estimated-tokens+ 1600
   "What one attached image costs the context budget, whatever its bytes.")
 
+;;; A video is the same problem many times over: megabytes of base64 that
+;;; chars/4 would read as millions of tokens. What a server makes of one is
+;;; frames, each about an image's worth, and how many it samples is its own
+;;; (Basalt's fps and max_frames, a duration we never read). Ten images' worth
+;;; is a guess at a short clip, an upper bound for most and a floor for a long
+;;; film; the observed ratio corrects it from the server's own count, as it
+;;; does an image's.
+(defparameter +video-estimated-tokens+ (* 10 +image-estimated-tokens+)
+  "What one attached video costs the context budget, whatever its bytes.")
+
 (defun compiled-context-estimated-tokens (context)
   "The request-shaped token estimate for CONTEXT: frozen system prompt,
 the head message, messages and tool schemas — the same terms
@@ -1251,16 +1272,19 @@ text it serializes to."
   ;; output ceiling each ask for this every round; a 100k-token window walked
   ;; once a turn per message answers them all from the sum.
   ;; An image part costs the flat ceiling in place of the characters already counted for its
-  ;; base64; every message of durable history carries none (attachments live on the visible
-  ;; turn only, context.lisp ATTACH-VISIBLE-IMAGES).
+  ;; base64, a video part its own (+VIDEO-ESTIMATED-TOKENS+); every message of durable history
+  ;; carries none (attachments live on the visible turn only, context.lisp ATTACH-VISIBLE-IMAGES).
   (let ((memo context.memo) (messages context.messages))
     (+ (estimate-json-tokens context.system-prompt memo)
        (if-let (head context.head-message) (estimate-json-tokens head) 0)
        (estimate-json-tokens messages memo)
        (loop for message across messages
              sum (loop for part in (message-content-parts (gethash "content" message))
-                       when (equal "image_url" (content-part-type part))
-                         sum (- +image-estimated-tokens+ (estimate-json-tokens part memo))))
+                       for flat = (nlk:dispatch (content-part-type part) equal
+                                    ("image_url" +image-estimated-tokens+)
+                                    ("video_url" +video-estimated-tokens+))
+                       when flat
+                         sum (- flat (estimate-json-tokens part memo))))
        (estimate-json-tokens (or context.tools #()) memo))))
 
 (defun join-user-message (messages message)
@@ -5921,12 +5945,15 @@ BINDINGS, which a lane may shadow with its own spelling of one."
        (declare (ignorable config effort tools choice))
        ,@body)))
 
-(defun map-content-parts (content &key text-fn image-fn drop-empty-text-p &aux (blocks '()))
+(defun map-content-parts (content &key text-fn image-fn video-fn drop-empty-text-p &aux (blocks '()))
   "CONTENT's typed parts as a list of lane blocks: text parts through TEXT-FN
 (always a string — \"\" when the wire carried a non-string), image_url parts
-through IMAGE-FN, and, when no part survived, (CONTENT-TEXT CONTENT) through
-TEXT-FN as the one block, the same text rule applied."
-  ;; A NIL from either leaf drops that part. DROP-EMPTY-TEXT-P skips empty
+through IMAGE-FN, video_url parts through VIDEO-FN, and, when no part
+survived, (CONTENT-TEXT CONTENT) through TEXT-FN as the one block, the same
+text rule applied."
+  ;; A NIL from any leaf drops that part, and a lane with no VIDEO-FN drops
+  ;; every video: a wire with no video shape never sees one dressed as an
+  ;; image. DROP-EMPTY-TEXT-P skips empty
   ;; text parts (the gen_ai.zig addGeminiTextPart rule). The lanes'
   ;; empty-content policies differ in exactly that — one input_text part, or
   ;; no parts at all — so the same flag that drops an empty text part drops
@@ -5940,7 +5967,10 @@ TEXT-FN as the one block, the same text rule applied."
           ((equal type "text") (add (text-block (or (json-value part :text "text") ""))))
           ((equal type "image_url")
            (when-let (url (json-value part :string "image_url" "url"))
-             (add (funcall image-fn url)))))))
+             (add (funcall image-fn url))))
+          ((equal type "video_url")
+           (when-let (url (and video-fn (json-value part :string "video_url" "url")))
+             (add (funcall video-fn url)))))))
     (or (nreverse blocks)
         (when-let (block (text-block (content-text content))) (list block)))))
 

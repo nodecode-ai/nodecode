@@ -46,7 +46,7 @@ becomes of an assistant message's reasoning_content: :CARRY passes it on,
 
 (defun empty-user-message-p (message)
   "Whether MESSAGE goes on the chat wire as a user message with nothing in it:
-no text and no image."
+no text, no image and no video."
   ;; A channel room records an answer no new message asked for (a background
   ;; evaluation's wake, a turn a restart resumed) with "" for its user half,
   ;; and every lane forked off the room carries it. A strict chat endpoint
@@ -59,6 +59,7 @@ no text and no image."
        (null (map-content-parts (gethash "content" message)
                                 :text-fn #'identity
                                 :image-fn #'identity
+                                :video-fn #'identity
                                 :drop-empty-text-p t))))
 
 (defun request-body (context)
