@@ -582,12 +582,18 @@ execs belong to history."
          ;; still.
          (beneath (if thought-rows (1+ (length thought-rows)) 0))
          ;; Over the bar, canvas keeps the running turn's run and the row
-         ;; off it as tall as they have stood (RUN-LIFT).
-         (lift (if status (run-lift model (if (and spaced (not blank-above)) 1 0)) 0))
-         (pad (if (and status (plusp budget))
-                  (max 0 (- (min (1+ budget) (live-mark model (nth-value 2 (bar-lane model)) :under beneath))
-                            beneath))
-                  0)))
+         ;; off it as tall as they have stood (RUN-LIFT). Neither holds a
+         ;; row the run needs to stay in sight (FIT-LIVE-HOLDS).
+         (over (if (and spaced (not blank-above)) 1 0))
+         ((lift pad)
+          (fit-live-holds model
+                          (if status (run-lift model over) 0)
+                          (if (and status (plusp budget))
+                              (max 0 (- (min (1+ budget) (live-mark model (nth-value 2 (bar-lane model)) :under beneath))
+                                        beneath))
+                              0)
+                          (+ over (if status 1 0) kept (if omission 1 0) beneath)
+                          beneath)))
     (flet ((lane (bar rows more blank under fill)
              (append (and spaced (not blank-above) (list blank))
                      (make-list lift :initial-element fill) (and status (list bar))

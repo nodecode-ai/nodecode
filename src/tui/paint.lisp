@@ -147,9 +147,13 @@ nothing."
                  width)))
 
 
-(defun run-lift (model over &aux (block (find-if (lambda (row) (and (tool-group-p row) (live-run-rows row)))
-                                                 (seventh (chat-model-projection-cache model))
-                                                 :key #'display-block-row :from-end t)))
+(defun live-run-block (model)
+  "The running turn's run in MODEL's projection: its display block, or NIL."
+  (find-if (lambda (row) (and (tool-group-p row) (live-run-rows row)))
+           (seventh (chat-model-projection-cache model))
+           :key #'display-block-row :from-end t))
+
+(defun run-lift (model over &aux (block (live-run-block model)))
   "The canvas rows over the live bar that keep the running turn's run in
 MODEL's projection, with the OVER rows between it and the bar, as tall as
 they have stood this turn."
@@ -178,6 +182,60 @@ STARTED), this VALUE included: the rows under the bar, :UNDER."
   (unless (and marks (eql turn (car marks)))
     (setf marks (setf (live-marks model) (list turn))))
   (setf (getf (cdr marks) key) (max value (getf (cdr marks) key 0))))
+
+(defun lower-live-mark (model key value &aux (marks (live-marks model)))
+  "Bring MODEL's live mark under KEY down to VALUE: the rows the band took back."
+  (when marks
+    (setf (getf (cdr marks) key) (min value (getf (cdr marks) key 0)))))
+
+(defun live-run-room (model fixed &aux (block (live-run-block model))
+                                       (refs (sixth (chat-model-projection-cache model))))
+  "=> (values ROOM GROUP): the rows a window following MODEL's tail leaves the
+canvas of its live block, with the running turn's run, GROUP, in sight from
+its first row and FIXED other rows of the block under it -- under the
+prompt the band pins over them -- or NIL with no run."
+  ;; The room is short only where the run and the block overflow the band,
+  ;; and there the prompt standing last over the run pins as it does with
+  ;; more rows under it than the band shows (PROMPT-PIN-ROWS).
+  (when block
+    (loop with group = (display-block-row block)
+          with prompt = nil and from = nil and to = nil
+          for ref in refs
+          for index from 0
+          for up = (row-groups ref)
+          when (or (eq ref group) (eq up group) (and up (eq (row-groups up) group)))
+            return (let ((height (transcript-band-height model)))
+                     (values (- height
+                                (if from
+                                    (multiple-value-call #'+
+                                      (prompt-pin-rows height (- to from (if (= height 1) 1 0)) nil t))
+                                    0)
+                                (- (length refs) index) fixed)
+                             group))
+          when (transcript-user-prompt-row-p ref)
+            do (unless (eq ref prompt) (setf prompt ref from index))
+               (setf to (1+ index)))))
+
+(defun fit-live-holds (model lift pad fixed beneath)
+  "=> (values LIFT PAD): RUN-LIFT's canvas over the live bar and the PAD rows
+under its thought, cut to the room the band has for them (LIVE-RUN-ROOM)
+with FIXED other rows of the live block standing, BENEATH of them under
+the bar."
+  ;; Without this, a round or a thought taller than the band left its canvas
+  ;; for the rest of the turn: the band following the tail showed the bar on
+  ;; canvas and the run scrolled out over it, the work going on out of
+  ;; sight. The canvas under the thought goes last, so the bar keeps its
+  ;; row, and the marks keep only what stands, so a round or a thought
+  ;; shorter still takes no room back.
+  (bind (((room group) (and (plusp (+ lift pad)) (live-run-room model fixed))))
+    (if (null room)
+        (values lift pad)
+        (let* ((room (max 0 room))
+               (under (min pad room))
+               (over (min lift (- room under))))
+          (when (< over lift) (decf (live-run-rows group) (- lift over)))
+          (when (< under pad) (lower-live-mark model :under (+ beneath under)))
+          (values over under)))))
 
 (defun live-status-line (model width)
   "The live turn bar (Zig transcriptStatusSummaryForKind .started): spinner

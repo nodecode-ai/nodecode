@@ -529,40 +529,47 @@ canvas gap stands for."
   (let ((next (and (< end window.count) (first (band-window-range window end (1+ end))))))
     (+ end (if (and next (blank-band-row-p next)) 1 0))))
 
+(defun prompt-pin-rows (height full below tail)
+  "=> (values ROWS SPACER): the rows of a prompt block FULL rows tall that a
+band HEIGHT rows tall pins, and the canvas gap under them, with BELOW rows
+under the block -- NIL: more than the band has room for -- and TAIL, live
+chrome ending the content."
+  ;; The cap is for a band the rows under the prompt fill. Rows they
+  ;; leave go to the prompt: whole when it fits over them with its
+  ;; gap, else as many as fit over them with the closing pad and gap.
+  ;; A capped pin over a short answer left the band half empty with
+  ;; `[+4 lines omitted]' at its top.
+  (let* ((rows (min full height
+                    (cond ((null below) +max-pinned-prompt-rows+)
+                          ((<= (+ full 1 below) height) full)
+                          (t (max +max-pinned-prompt-rows+ (- height 2 below))))))
+         ;; A truncated pin keeps its filled closing pad and a canvas gap.
+         (spacer (if (plusp rows) (min (- height rows) (if (< rows full) 2 1)) 0)))
+    ;; A band the pin would fill lets it go while live chrome -- the
+    ;; bar -- ends the content: the work going on outranks the question.
+    (if (and tail (>= (+ rows spacer) height))
+        (values 0 0)
+        (values rows spacer))))
+
 (defun band-window-prompt-header (window span)
   "The prompt header's START, pinned ROWS, SPACER and omitted body rows."
   ;; Both ends own padding, not prompt text. If body text would be cut,
   ;; reserve the last two pinned rows for the marker and final wrapped body
   ;; line. Count only hidden body rows, once here for every consumer.
-  (let* ((height (band-window-height window))
+  (bind ((height (band-window-height window))
          (start (+ (car span) (if (= height 1) 1 0)))
-         (full (- (cdr span) start))
          ;; The rows under the prompt, read only when they could leave the
          ;; band room: the scroll range asks on every offset read, and the
          ;; separator lookup walks the row list.
          (below (when (<= (- window.count (cdr span)) height)
                   (- window.count (band-window-after-prompt window span))))
-         ;; The cap is for a band the rows under the prompt fill. Rows they
-         ;; leave go to the prompt: whole when it fits over them with its
-         ;; gap, else as many as fit over them with the closing pad and gap.
-         ;; A capped pin over a short answer left the band half empty with
-         ;; `[+4 lines omitted]' at its top.
-         (rows (min full height
-                    (cond ((null below) +max-pinned-prompt-rows+)
-                          ((<= (+ full 1 below) height) full)
-                          (t (max +max-pinned-prompt-rows+ (- height 2 below))))))
-         ;; A truncated pin keeps its filled closing pad and a canvas gap.
-         (spacer (if (plusp rows)
-                     (min (- height rows) (if (< (+ start rows) (cdr span)) 2 1)) 0))
-         ;; A band the pin would fill lets it go while live chrome -- the
-         ;; bar -- ends the content: the work going on outranks the question.
-         (rows (if (and window.tail (>= (+ rows spacer) height)) 0 rows))
+         ((rows spacer) (prompt-pin-rows height (- (cdr span) start) below window.tail))
          (omitted (if (and (plusp rows) (> (1- (cdr span)) (+ start rows)))
                       (- (- (cdr span) (car span) 2)
                          (+ (max 0 (- rows 2 (if (= start (car span)) 1 0)))
                             (if (>= rows 2) 1 0))) 0)))
     ;; This one budget feeds the scroll range, painted pieces and pointer lane.
-    (values start rows (if (plusp rows) spacer 0) omitted)))
+    (values start rows spacer omitted)))
 
 (defun blank-band-row-p (row)
   "Whether the painted band ROW shows no character, whatever it fills."
@@ -714,25 +721,29 @@ status's under it or in its place (COMPOSER-STATUS-LINES), to the growth cap."
 (nlk:define-side-table status-blocks (:weakness :key)
   "Model -> (painted plain refs), the live block's three lanes at the band's tail.")
 
-(defun sync-viewport-geometry (model &aux (height (chat-model-term-height model))
-                                          (rows (composer-visible-rows model)))
+(defun sync-viewport-geometry (model)
   "Fit the transcript viewport under the composer's current height and under
-an open dialog's docked panel."
+an open dialog's docked panel (TRANSCRIPT-BAND-HEIGHT)."
+  (setf (band-window-height (chat-model-band model)) (transcript-band-height model)))
+
+(defun transcript-band-height (model &aux (height (chat-model-term-height model))
+                                          (rows (composer-visible-rows model)))
+  "The rows the transcript band shows under the composer's current height and
+under an open dialog's docked panel."
   ;; The composer grows and shrinks as the operator edits and the panel docks
   ;; over the composer; the transcript band yields the rows (the Zig ChatShell
   ;; reflow plus reserveTranscriptAboveDialog).
-  (setf (band-window-height (chat-model-band model))
-        (max 1 (- height (shell-overhead height rows)
-                  (multiple-value-bind (panel above) (docked-dialog-frame-rows model)
-                    (if (null panel)
-                        0
-                        (let ((height (max 4 height)))
-                          (max 0 (- (max 1 (- height (shell-overhead height rows)))
-                                    (nth-value 2 (docked-dialog-above-bands above)))))))
-                  ;; The dropdown panel's rows below the composer (the
-                  ;; Zig composer lift: the band yields them so the
-                  ;; frame keeps its height).
-                  (or (composer-dropdown-geometry model) 0)))))
+  (max 1 (- height (shell-overhead height rows)
+            (multiple-value-bind (panel above) (docked-dialog-frame-rows model)
+              (if (null panel)
+                  0
+                  (let ((height (max 4 height)))
+                    (max 0 (- (max 1 (- height (shell-overhead height rows)))
+                              (nth-value 2 (docked-dialog-above-bands above)))))))
+            ;; The dropdown panel's rows below the composer (the
+            ;; Zig composer lift: the band yields them so the
+            ;; frame keeps its height).
+            (or (composer-dropdown-geometry model) 0))))
 
 (defun initialize-chat-model-ui (model)
   "Initialize terminal widgets without choosing the model's state owner."
