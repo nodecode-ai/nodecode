@@ -20,6 +20,35 @@ fixed head, one tool output a round, a fixed tail of tools; EDIT sets round
                                              (loop for line below 40 append (list line n))))))
            (make-string 2000 :initial-element #\t))))
 
+(deftest a-request-body-is-planned-while-another-thread-holds-the-store (with-temp-store ())
+  ;; A turn rebuilding the body its round repeats sat inside the store lock
+  ;; while it copied, and every other thread waited behind it -- the window,
+  ;; which reads the log to draw, among them (four seconds of stalls in four
+  ;; minutes). The plan is made on a read-only connection of its own, off the
+  ;; lock; only the row is written under it.
+  (nlk:keep-request-body "a" "t1" 0 (history-body 4))
+  (let* ((held (sb-thread:make-semaphore))
+         (body (history-body 5))
+         (holder (sb-thread:make-thread
+                  (lambda ()
+                    (bt2:with-recursive-lock-held (nlk::*store-lock*)
+                      (sb-thread:signal-semaphore held)
+                      (sleep 1)))
+                  :name "store-lock-holder"))
+         planned ms)
+    (sb-thread:wait-on-semaphore held)
+    (let ((t0 (get-internal-real-time)))
+      (setf planned (nlk::with-store-reader ()
+                      (nlk::with-store-handle (handle)
+                        (nlk::plan-request-body handle "a" body)))
+            ms (/ (* 1000 (- (get-internal-real-time) t0)) internal-time-units-per-second)))
+    (sb-thread:join-thread holder)
+    (let ((out (make-array (length body) :element-type '(unsigned-byte 8))))
+      (nlk::apply-delta (getf planned :delta) (history-body 4) (length (history-body 4)) out)
+      (is (integerp (getf planned :base-id)) "a body is planned with the lock held elsewhere")
+      (is (equalp body out) "and the delta it planned rebuilds the body byte for byte")
+      (is (< ms 400) "and it did not wait for the lock"))))
+
 (deftest a-request-body-delta-rebuilds-from-the-body-before-it ()
   (let ((empty (make-array 0 :element-type '(unsigned-byte 8)))
         (three (history-body 3))

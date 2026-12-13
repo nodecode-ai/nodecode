@@ -231,26 +231,56 @@ kept whole; NIL for no such row."
           (error "request body ~d rebuilt to ~d bytes that are not ~a" id length sha256))
         (values octets (and (rest chain) (subseq base 0 base-length)))))))
 
+(defun request-body-head (handle session-id)
+  "The row a body kept now for SESSION-ID would follow: (ID ROOT CHAIN), or NIL."
+  (first (sql-rows handle
+                    "select id, root, chain from request_bodies
+                      where id = coalesce((select max(id) from request_bodies where session_id = ?),
+                                          (select max(id) from request_bodies))"
+                    session-id)))
+
+(defun plan-request-body (handle session-id octets)
+  "What KEEP-REQUEST-BODY writes for OCTETS, as a plist: the row it is a delta
+against (BASE-ID, ROOT, CHAIN), whether it is kept whole, and the DELTA with
+SIZE. Reads and copies only; the caller decides where the lock is held."
+  (destructuring-bind (&optional base-id root chain) (request-body-head handle session-id)
+    (let* ((size (length octets))
+           (whole (or (null base-id) (> (+ chain size) *request-chain-bytes*)))
+           (delta (encode-delta (if whole
+                                    (make-array 0 :element-type '(unsigned-byte 8))
+                                    (rebuild-request-body handle base-id))
+                                octets)))
+      (list :size size :whole whole :delta delta
+            :base-id base-id :root root :chain chain))))
+
+(defun request-body-base-live-p (handle base-id)
+  "Whether the row a plan's delta was made against is still there to rebuild it
+from: the cap and a session's deletion drop rows between a plan and its write."
+  (and base-id
+       (not (null (sqlite:execute-single handle "select 1 from request_bodies where id = ?" base-id)))))
+
 (defun keep-request-body (session-id turn-id round octets &key cap)
   "Keep OCTETS, the exact body round ROUND of TURN-ID in SESSION-ID sent, as
 a delta against the body kept before it; then, while the kept bodies take
 more than CAP bytes, drop the chains whose newest row is oldest. => the id
 of its row."
+  ;; The rebuild of the body this one repeats and the delta itself are made
+  ;; before the store lock is taken. A turn rebuilding a long chain did it
+  ;; inside the lock, so every other thread -- the window, reading the log to
+  ;; draw, among them -- waited out a copy that can take tens of
+  ;; milliseconds; only the row needs the lock.
   (check-strings session-id turn-id)
   (check-type octets octets)
-  (with-store-transaction (handle)
-    (destructuring-bind (&optional base-id root chain)
-        (first (sql-rows handle
-                         "select id, root, chain from request_bodies
-                           where id = coalesce((select max(id) from request_bodies where session_id = ?),
-                                               (select max(id) from request_bodies))"
-                         session-id))
-      (let* ((size (length octets))
-             (whole (or (null base-id) (> (+ chain size) *request-chain-bytes*)))
-             (delta (encode-delta (if whole
-                                      (make-array 0 :element-type '(unsigned-byte 8))
-                                      (rebuild-request-body handle base-id))
-                                  octets)))
+  (let ((plan (with-store-reader ()
+                (with-store-handle (handle) (plan-request-body handle session-id octets)))))
+    (with-store-transaction (handle)
+      (unless (or (null (getf plan :base-id))
+                  (request-body-base-live-p handle (getf plan :base-id)))
+        ;; The base went between the plan and the write: make it again here,
+        ;; against what the transaction can see, rather than write a delta
+        ;; nothing could rebuild.
+        (setf plan (plan-request-body handle session-id octets)))
+      (destructuring-bind (&key base-id root chain size whole delta) plan
         (sqlite:execute-non-query
          handle
          "insert into request_bodies (session_id, turn_id, round, sha256, size, base, root, chain, bytes, delta)
