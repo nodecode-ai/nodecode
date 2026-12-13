@@ -586,7 +586,7 @@ keys, HOME as a folder."
          (loop for (name . value) in variables
                do (format out "Environment=~a~%"
                           (unit-quoted (format nil "~a=~a" name value))))
-         (format out "Restart=always~%RestartSec=5~%KillMode=mixed~%")
+         (format out "Restart=always~%RestartSec=5~%KillMode=mixed~%OOMPolicy=continue~%")
          (format out "TimeoutStopSec=60~%~%")
          (format out "[Install]~%WantedBy=default.target~%")))
       ;; no journal under launchd: stdout and stderr go to GATEWAY-LOG-PATH; the marker is line two
@@ -914,46 +914,63 @@ processes. => (values OUTPUT ERROR-OUTPUT STATUS)."
 (defparameter *keep-wait-seconds* 3
   "How long KEEP-SHELL-JOBS waits for the user manager to move what it asked for.")
 
+(defun systemd-unit-root-cgroup (group)
+  "Resolve GROUP to its enclosing *.service unit cgroup when GROUP names a
+delegated subgroup leaf (for example, under DelegateSubgroup=). Only resolves a
+*.service directly beneath the deepest *.slice so a *.scope under
+user@UID.service never climbs to the user manager service."
+  (when group
+    (let* ((trimmed (string-right-trim "/" group))
+           (parts (remove "" (uiop:split-string trimmed :separator "/") :test #'string=))
+           (slice-pos (position-if (lambda (part) (uiop:string-suffix-p part ".slice"))
+                                   parts :from-end t))
+           (unit-pos (and slice-pos (1+ slice-pos))))
+      (if (and unit-pos (< unit-pos (length parts))
+               (uiop:string-suffix-p (nth unit-pos parts) ".service"))
+          (format nil "/~{~a~^/~}" (subseq parts 0 (1+ unit-pos)))
+          group))))
+
 (defun keep-shell-jobs (&key (group (process-cgroup)) (main (sb-posix:getpid)))
   "Move each process tree a shell left running in the systemd control group
 GROUP -- every one beside MAIN's, the gateway's own -- to a scope of its own,
 so that the stop of GROUP's unit which a restart takes does not end it. => one
 plist a tree: :SCOPE, :PIDS, :COMMAND its root's, :KEPT once the tree left
 GROUP, :WHY when it did not."
-  (when (and (eq *service-manager* :systemd) group (plusp (length group)))
-    (let* ((parts (remove "" (uiop:split-string group :separator "/") :test #'string=))
-           (unit (car (last parts)))
-           (slice (let ((above (car (last parts 2))))
-                    (and above (uiop:string-suffix-p above ".slice") (not (equal above unit)) above)))
-           (base (if (uiop:string-suffix-p unit ".service") (subseq unit 0 (- (length unit) 8)) unit))
-           (jobs (loop for tree in (detached-trees (group-processes group) main)
-                       for root = (first tree)
-                       for name = (format nil "~a-job-~d.scope" base root)
-                       for command = (process-command root)
-                       collect (multiple-value-bind (out err status)
-                                   (handler-case
-                                       (start-scope name tree :slice slice
-                                                    :description (format nil "~@[~a, ~]kept from ~a's restart"
-                                                                         command unit))
-                                     (error (condition) (values "" (princ-to-string condition) nil)))
-                                 (list :scope name :pids tree :command command :kept nil
-                                       :why (and (not (eql status 0))
-                                                 (or (answer-line err out) "the user manager did not answer")))))))
-      ;; The scope starts as a job of the manager's: wait for it to take the
-      ;; processes, or the stop that follows ends them all the same.
-      (loop with deadline = (+ (get-internal-real-time)
-                               (* *keep-wait-seconds* internal-time-units-per-second))
-            do (dolist (job jobs)
-                 (unless (or (getf job :why) (getf job :kept))
-                   (setf (getf job :kept)
-                         (notany (lambda (pid) (group-holds-p group (process-cgroup pid)))
-                                 (getf job :pids)))))
-            until (or (every (lambda (job) (or (getf job :why) (getf job :kept))) jobs)
-                      (> (get-internal-real-time) deadline))
-            do (sleep 0.05))
-      (dolist (job jobs jobs)
-        (unless (or (getf job :kept) (getf job :why))
-          (setf (getf job :why) (format nil "still in ~a after ~ds" unit *keep-wait-seconds*)))))))
+  (let ((group (systemd-unit-root-cgroup group)))
+    (when (and (eq *service-manager* :systemd) group (plusp (length group)))
+      (let* ((parts (remove "" (uiop:split-string group :separator "/") :test #'string=))
+             (unit (car (last parts)))
+             (slice (let ((above (car (last parts 2))))
+                      (and above (uiop:string-suffix-p above ".slice") (not (equal above unit)) above)))
+             (base (if (uiop:string-suffix-p unit ".service") (subseq unit 0 (- (length unit) 8)) unit))
+             (jobs (loop for tree in (detached-trees (group-processes group) main)
+                         for root = (first tree)
+                         for name = (format nil "~a-job-~d.scope" base root)
+                         for command = (process-command root)
+                         collect (multiple-value-bind (out err status)
+                                     (handler-case
+                                         (start-scope name tree :slice slice
+                                                      :description (format nil "~@[~a, ~]kept from ~a's restart"
+                                                                           command unit))
+                                       (error (condition) (values "" (princ-to-string condition) nil)))
+                                   (list :scope name :pids tree :command command :kept nil
+                                         :why (and (not (eql status 0))
+                                                   (or (answer-line err out) "the user manager did not answer")))))))
+        ;; The scope starts as a job of the manager's: wait for it to take the
+        ;; processes, or the stop that follows ends them all the same.
+        (loop with deadline = (+ (get-internal-real-time)
+                                 (* *keep-wait-seconds* internal-time-units-per-second))
+              do (dolist (job jobs)
+                   (unless (or (getf job :why) (getf job :kept))
+                     (setf (getf job :kept)
+                           (notany (lambda (pid) (group-holds-p group (process-cgroup pid)))
+                                   (getf job :pids)))))
+              until (or (every (lambda (job) (or (getf job :why) (getf job :kept))) jobs)
+                        (> (get-internal-real-time) deadline))
+              do (sleep 0.05))
+        (dolist (job jobs jobs)
+          (unless (or (getf job :kept) (getf job :why))
+            (setf (getf job :why) (format nil "still in ~a after ~ds" unit *keep-wait-seconds*))))))))
 
 (defun kept-jobs-text (jobs)
   "What KEEP-SHELL-JOBS did, JOBS, in one line, or NIL when it found none."
