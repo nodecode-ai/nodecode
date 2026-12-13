@@ -1486,13 +1486,19 @@ journalctl until it is interrupted."
          (nodecode-dir (merge-pathnames "src/nodecode/" root))
          (top-asd (merge-pathnames "lisptron.asd" root))
          (nc-asd (merge-pathnames "src/nodecode/lisptron-nodecode.asd" root)))
+    (mapc #'asdf:register-immutable-system (asdf:already-loaded-systems))
+    (dolist (m '("SB-BSD-SOCKETS" "SB-POSIX" "SB-INTROSPECT" "SB-CLTL2" "SB-ROTATE-BYTE" "SB-MD5"))
+      (when (find-package m)
+        (pushnew m *modules* :test #'string-equal)))
     (pushnew root asdf:*central-registry* :test #'equal)
     (when (probe-file nodecode-dir)
       (pushnew nodecode-dir asdf:*central-registry* :test #'equal))
-    (let ((*read-default-float-format* 'single-float))
-      (when (probe-file top-asd) (asdf:load-asd top-asd))
-      (when (probe-file nc-asd) (asdf:load-asd nc-asd))
-      (asdf:load-system "lisptron-nodecode"))))
+    (nlk::muffled-load
+     (lambda ()
+       (let ((*read-default-float-format* 'single-float))
+         (when (probe-file top-asd) (asdf:load-asd top-asd))
+         (when (probe-file nc-asd) (asdf:load-asd nc-asd))
+         (asdf:load-system "lisptron-nodecode"))))))
 
 (defun ui-main (words store-path)
   "Run the native desktop window in its own OS process: read-only WAL store +
