@@ -169,7 +169,10 @@ durable that never was."))
   ;; costs 1.4 ms on this store -- more than the read it serves -- and the
   ;; window reads a room's transcript and its alerts while drawing a frame,
   ;; so the connection is kept, not made per call.
-  (readers (make-hash-table :test #'eq :weakness :key) :type hash-table))
+  (readers (make-hash-table :test #'eq :weakness :key) :type hash-table)
+  ;; True when opened via OPEN-STORE-READONLY: query_only connection with no
+  ;; writer lease, so a separate client process can read WAL alongside the owner.
+  (read-only nil :type boolean))
 
 (defvar *store* nil
   "The image's durable store, or NIL. OPEN-STORE sets it; CLOSE-STORE clears it.")
@@ -191,6 +194,10 @@ durable that never was."))
   (and store
        store.handle
        (= store.owner-pid (sb-posix:getpid))))
+
+(defun store-read-only-p (&optional (store *store*))
+  "True when STORE is open in read-only WAL mode without a writer lease."
+  (and (store-open-p store) store.read-only))
 
 (defun require-open-store (&optional (store *store*))
   "Return STORE's handle, or signal STORE-NOT-OPEN -- STORE-BROKEN while a
@@ -816,6 +823,41 @@ store."
                              :path (uiop:native-namestring full)
                              :reason (or (sqlite:sqlite-error-message condition) "a damaged database")))
             (t (error condition))))))))
+
+(defun open-store-readonly (&key (path *default-store-path*))
+  "Open the durable store at PATH in read-only WAL mode without taking a writer
+lease or lock file, so a separate client process (such as a native UI process)
+can read events and sessions directly alongside a live writer."
+  (bt2:with-recursive-lock-held (*store-lock*)
+    (when (store-open-p *store*)
+      (if (equal (namestring (store-path *store*)) (namestring path))
+          (return-from open-store-readonly *store*)
+          (error 'store-already-open :path (store-path *store*)
+                                     :requested-path path)))
+    (let ((full (merge-pathnames path)))
+      (unless (probe-file full)
+        (error 'store-unreadable :path (uiop:native-namestring full)
+                                 :reason "database file does not exist"))
+      (handler-case
+          (let ((handle (sqlite:connect full :busy-timeout 5000)))
+            (handler-case
+                (progn
+                  (sqlite:execute-non-query handle "pragma query_only = on")
+                  (let ((store (make-store :path full :handle handle
+                                           :lease-path nil :lock-fd nil
+                                           :read-only t)))
+                    (setf *store* store)
+                    (unless *save-hook-installed*
+                      (push (lambda () (ignore-errors (close-store))) sb-ext:*save-hooks*)
+                      (setf *save-hook-installed* t))
+                    store))
+              (error (condition)
+                (ignore-errors (sqlite:disconnect handle))
+                (error condition))))
+        (sqlite:sqlite-error (condition)
+          (error 'store-unreadable
+                 :path (uiop:native-namestring full)
+                 :reason (or (sqlite:sqlite-error-message condition) "sqlite error")))))))
 
 (defun close-store (&optional (store *store*))
   "Close STORE's handle and clear it."

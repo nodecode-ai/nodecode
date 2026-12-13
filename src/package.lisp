@@ -208,7 +208,7 @@ renderer, the program loop.")
    #:validate-invocation #:invocation-json-object #:invocation-error
    ;; --- store lifecycle (A3) ---
    ;; History lives in the event log. The image holds the active turn only.
-   #:open-store #:close-store #:store-path #:store-open-p #:after-commit
+   #:open-store #:open-store-readonly #:close-store #:store-path #:store-open-p #:store-read-only-p #:after-commit
    ;; --- durable session-state KV + harness sections (C1) ---
    #:session-state-put #:session-state-get
    #:session-state-delete #:prune-session-state-events #:reclaim-store-pages

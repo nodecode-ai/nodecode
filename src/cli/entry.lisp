@@ -371,6 +371,9 @@ Zig launcher gives the same thing."
                   :label "snapshots [VERB]"
                   :arguments "[restore NAME | delete NAME | rename NAME NEW]"
                   :detail "Bare, in a terminal, it opens the shell on the list of snapshots -- Enter switches the organism to one, or back to fresh from files; F2 renames one; Delete removes one -- and prints the list where there is no terminal. restore NAME has the next launch that owns the organism boot that snapshot in place of the folder, once (with one running, it exits once no turn is in flight for it); delete removes one; rename gives one a new name. A snapshot boots only on the build that took it: one from another build is refused, naming it.")
+   (nlk:make-verb "ui" "open the native desktop window in a dedicated UI process"
+                  :arguments "[--lisptron PATH] [--port PORT] [--token TOKEN] [--channel NAME] [--startup-id ID]"
+                  :detail "Runs the native lisptron window in its own OS process with a read-only WAL store connection and a loopback gateway link to the running organism, isolating UI frames and input from agent GC and eval threads.")
    (nlk:make-verb "web" "open this home's organism in a browser tab"
                   :arguments "[--print]"
                   :detail "Prints the page's link and opens it where there is a display. The operator token rides after the link's #, which a browser never sends to a server: keep the link to yourself. Needs the organism running (nodecode, or nodecode gateway on) and the web cell: turn web on in /cells. --print prints the link alone and opens nothing: the line a program reads, the desktop app among them.")
@@ -687,7 +690,7 @@ CHILD SESSION-ID STORE-PATH EPHEMERAL SETUP PROFILE PRISTINE LAUNCH)."
                  ;; and the launch parser has no business reading them — the
                  ;; verbs the operating system answers, which run before any
                  ;; folder loads, print, and exit.
-                 ((member name '("add" "profile" "secrets" "sandbox" "gateway" "update" "web" "generations" "rollback" "snapshot" "snapshots")
+                 ((member name '("add" "profile" "secrets" "sandbox" "gateway" "update" "web" "ui" "generations" "rollback" "snapshot" "snapshots")
                           :test #'string=)
                   (setf child (list (intern (string-upcase name) :keyword) args)
                         args nil))
@@ -1239,6 +1242,7 @@ condition's report, exit 1."
           (:snapshot (image-main (cons "save" (second child))))
           (:snapshots (image-main (second child)))
           (:web (answer-and-quit (web-text (second child))))
+          (:ui (ui-main (second child) store-path))
           ;; what it waits on is said on stderr while it waits (CALL-SAYING-WAITS)
           (:add (answer-and-quit (call-saying-waits (lambda () (add-text (second child))))
                   (gateway-http-error (refusal)
@@ -1444,6 +1448,91 @@ journalctl until it is interrupted."
          (t (values (nlk:gateway-text words :command (nlk:gateway-command-name) :live #'gateway-live-facts)
                     0 :output)))
    (nlk:gateway-usage-error (refusal) (values (princ-to-string refusal) 2 :error))))
+
+(defun parse-ui-args (words)
+  "Parse argv WORDS for `nodecode ui' into a plist (:HELP :LISPTRON :PORT :TOKEN :CHANNEL :STARTUP-ID)."
+  (let ((rest (copy-list words))
+        (help nil) (lisptron nil) (port nil) (token nil) (channel "stable") (startup-id nil))
+    (flet ((need (flag)
+             (unless rest (launch-usage-error "ui ~a needs a value" flag))
+             (pop rest)))
+      (loop while rest
+            for w = (pop rest)
+            do (cond ((member w '("--help" "-h" "help") :test #'string=) (setf help t))
+                     ((string= w "--lisptron") (setf lisptron (need w)))
+                     ((string= w "--port")
+                      (let ((p (parse-integer (need w) :junk-allowed t)))
+                        (unless (and p (<= 1 p 65535))
+                          (launch-usage-error "ui --port must be 1..65535"))
+                        (setf port p)))
+                     ((string= w "--token") (setf token (need w)))
+                     ((string= w "--channel") (setf channel (need w)))
+                     ((string= w "--startup-id") (setf startup-id (need w)))
+                     (t (launch-usage-error "ui: unknown argument ~a" w)))))
+    (list :help help :lisptron lisptron :port port :token token
+          :channel channel :startup-id startup-id)))
+
+(defun resolve-ui-lisptron-root (explicit)
+  "Find the lisptron source directory from EXPLICIT, $NODECODE_LISPTRON, or the native cell link."
+  (let ((cand (or explicit
+                  (uiop:getenv "NODECODE_LISPTRON")
+                  (namestring (merge-pathnames "cells/nodecode-native/lisptron/" (nlk:home))))))
+    (and cand (probe-file cand) (truename (uiop:ensure-directory-pathname cand)))))
+
+(defun load-ui-lisptron (root)
+  "Load lisptron-nodecode from ROOT into this dedicated UI process."
+  (let* ((root (uiop:ensure-directory-pathname root))
+         (nodecode-dir (merge-pathnames "src/nodecode/" root)))
+    (pushnew root asdf:*central-registry* :test #'equal)
+    (when (probe-file nodecode-dir)
+      (pushnew nodecode-dir asdf:*central-registry* :test #'equal))
+    (let ((*read-default-float-format* 'single-float))
+      (asdf:load-system "lisptron-nodecode"))))
+
+(defun ui-main (words store-path)
+  "Run the native desktop window in its own OS process: read-only WAL store +
+loopback gateway link to the running organism."
+  (let ((opts (handler-case (parse-ui-args words)
+                (launch-usage-error (e)
+                  (print-answer-and-quit (princ-to-string e) 2 :error)))))
+    (when (getf opts :help)
+      (print-answer-and-quit
+       (nlk:verb-help-text (nlk:find-verb "ui" *launch-verbs*) :command "nodecode")
+       0 :output))
+    (let* ((root (resolve-ui-lisptron-root (getf opts :lisptron)))
+           (port (or (getf opts :port) (live-published-endpoint store-path) (organism-port)))
+           (token (or (getf opts :token) (gateway-configured-operator-token))))
+      (unless root
+        (print-answer-and-quit "ui: lisptron tree not found (pass --lisptron PATH or install the desktop app)" 1 :error))
+      (unless port
+        (print-answer-and-quit "ui: no running organism found for this home (start `nodecode serve' or pass --port)" 1 :error))
+      (unwind-protect
+           (progn
+             (when (probe-file store-path)
+               (nlk:open-store-readonly :path store-path))
+             (load-ui-lisptron root)
+             (let ((pkg (find-package "LISPTRON.NODECODE")))
+               (unless pkg
+                 (print-answer-and-quit "ui: lisptron-nodecode package did not load" 1 :error))
+               (let ((tr (find-symbol "*ORGANISM-TRANSPORT*" pkg))
+                     (ep (find-symbol "*ORGANISM-ENDPOINT*" pkg))
+                     (open-fn (or (find-symbol "OPEN-REMOTE-CHAT" pkg)
+                                  (find-symbol "OPEN-CHAT" pkg)))
+                     (open-p (find-symbol "CHAT-OPEN-P" pkg)))
+                 (when tr (setf (symbol-value tr) :remote))
+                 (when ep (setf (symbol-value ep)
+                                (list :port port :token token :store-path store-path
+                                      :channel (getf opts :channel)
+                                      :startup-id (getf opts :startup-id))))
+                 (unless (and open-fn (fboundp open-fn))
+                   (print-answer-and-quit "ui: OPEN-CHAT not found in lisptron.nodecode" 1 :error))
+                 (funcall open-fn)
+                 (handler-case
+                     (loop while (and open-p (fboundp open-p) (funcall open-p))
+                           do (sleep 0.2))
+                   (sb-sys:interactive-interrupt () nil)))))
+        (ignore-errors (nlk:close-store)))
+      (uiop:quit 0))))
 
 (defun web-text (words)
   "`nodecode web': the page's link for the organism serving this home, opened

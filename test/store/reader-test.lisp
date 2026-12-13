@@ -53,3 +53,34 @@
     (nlk::with-store-reader ()
       (nlk::with-store-handle (inner)
         (is (eq handle inner) "inside a transaction the reader scope keeps the transaction's connection")))))
+
+
+(deftest open-store-readonly-reads-alongside-locked-writer (with-session-store ("s-ro"))
+  (nlk:record-event "s-ro" "probe" (list :n 42))
+  (let* ((writer nlk::*store*)
+         (path (nlk:store-path writer))
+         (lease (nlk::store-lease-path writer)))
+    (is (probe-file lease) "writer holds a lease sidecar")
+    ;; Simulate a second client process opening the same WAL database read-only
+    ;; while the writer holds the exclusive .lock file and .owner sidecar.
+    (let ((nlk::*store* nil))
+      (unwind-protect
+           (let ((ro (nlk:open-store-readonly :path path)))
+             (is (nlk:store-open-p ro) "read-only store is open")
+             (is (nlk:store-read-only-p ro) "read-only predicate is true")
+             (is (null (nlk::store-lock-fd ro)) "read-only store takes no lock fd")
+             (is (null (nlk::store-lease-path ro)) "read-only store owns no lease sidecar")
+             (is (plusp (nlk:events :session-id "s-ro" :as :count)) "read-only store reads committed rows via WAL")
+             (is (plusp (nlk::with-store-reader () (nlk:events :session-id "s-ro" :as :count))) "with-store-reader works on a read-only store")
+             (is (signals-error error (nlk::with-store-handle (h) (sqlite:execute-non-query h "create table ro_probe (a)"))) "query_only refuses writes on the read-only connection"))
+        (nlk:close-store)))
+    (is (probe-file lease) "closing read-only store leaves writer lease untouched")
+    (nlk:record-event "s-ro" "probe" (list :n 43))
+    (is (>= (nlk:events :session-id "s-ro" :as :count) 2) "writer keeps writing cleanly after read-only store closes")))
+
+(deftest open-store-readonly-refuses-missing-file ()
+  (let ((missing (merge-pathnames "no-such-store-readonly.db" (uiop:temporary-directory)))
+        (nlk::*store* nil))
+    (ignore-errors (delete-file missing))
+    (is (signals-error nlk::store-unreadable (nlk:open-store-readonly :path missing)) "missing database signals store-unreadable")
+    (is (not (probe-file missing)) "does not create an empty database file")))
