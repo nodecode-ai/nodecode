@@ -625,6 +625,37 @@ past *EVAL-HEAP-SOFT-FRACTION* of the heap."))
 evaluation: heap exhaustion inside a collection is fatal, and the evaluation
 holding the data is the one that can let go.")
 
+(defparameter *eval-cpu-runaway-seconds* 300
+  "On-CPU thread seconds past which eval-guard unwinds a single evaluation as
+a runaway loop. Waiting on sleep, I/O or a shell child consumes near-zero
+thread CPU, so sleeping watchers and long shell builds are unaffected;
+NIL disables the CPU bound.")
+
+(defvar *eval-cpu-start* nil
+  "Thread CPU seconds when the current guarded evaluation began, or NIL.")
+
+(defvar *eval-cpu-tripped* nil
+  "Inside a guarded evaluation, a one-element list whose car is true once a
+CPU runaway verdict has been signalled on this thread (avoids double-firing
+during unwind cleanups unless it crosses 1.5x the limit).")
+
+#+linux
+(sb-alien:define-alien-type eval-timespec
+  (sb-alien:struct eval-timespec (sec sb-alien:long) (nsec sb-alien:long)))
+
+#+linux
+(sb-alien:define-alien-routine ("clock_gettime" %eval-clock-gettime) sb-alien:int
+  (clk sb-alien:int) (ts (* eval-timespec)))
+
+(defun eval-thread-cpu-seconds ()
+  "CPU seconds consumed by the current thread (CLOCK_THREAD_CPUTIME_ID), or NIL."
+  #+linux
+  (sb-alien:with-alien ((ts eval-timespec))
+    (when (zerop (%eval-clock-gettime 3 (sb-alien:addr ts)))
+      (+ (float (sb-alien:slot ts 'sec) 1d0)
+         (* 1d-9 (sb-alien:slot ts 'nsec)))))
+  #-linux nil)
+
 (defun runaway-frame-name ()
   "The function most present among this thread's top frames, or NIL when
 none repeats: the name of the recursion, for the verdict."
@@ -745,7 +776,18 @@ verdict when there is one."
                                          (floor used 1024) (floor span 1024) name))
                                 ((> heap (* *eval-heap-soft-fraction* cap))
                                  (format nil "heap runaway: ~:d MB of ~:d MB in use during this evaluation — unwound before heap exhaustion, which is fatal inside a collection. Hold less at once."
-                                         (floor heap 1048576) (floor cap 1048576))))))))
+                                         (floor heap 1048576) (floor cap 1048576)))
+                                ((and *eval-cpu-runaway-seconds*
+                                      (plusp *eval-cpu-runaway-seconds*)
+                                      *eval-cpu-start*
+                                      (let* ((now (eval-thread-cpu-seconds))
+                                             (elapsed (and now (- now *eval-cpu-start*)))
+                                             (tripped (and *eval-cpu-tripped* (car *eval-cpu-tripped*)))
+                                             (bound (if tripped (* 1.5d0 *eval-cpu-runaway-seconds*) *eval-cpu-runaway-seconds*)))
+                                        (when (and elapsed (> elapsed bound))
+                                          (when *eval-cpu-tripped* (setf (car *eval-cpu-tripped*) t))
+                                          (format nil "CPU runaway: ~,1f s of thread CPU in one evaluation (limit ~,1f s)~@[, in ~a~] — unwound (likely an infinite loop). Bound the loop or yield."
+                                                  elapsed (float *eval-cpu-runaway-seconds* 1d0) (runaway-frame-name)))))))))))
     (error 'eval-runaway :what verdict)))
 
 ;;; --- the guard covers every evaluation, and needs no gateway ----------------
@@ -826,7 +868,9 @@ worker."
   (let ((self (bt2:current-thread))
         ;; Bound outside the UNWIND-PROTECT, so it still holds while a
         ;; verdict's unwind runs the cleanups inside.
-        (*runaway-climb* (list nil)))
+        (*runaway-climb* (list nil))
+        (*eval-cpu-start* (or *eval-cpu-start* (eval-thread-cpu-seconds)))
+        (*eval-cpu-tripped* (or *eval-cpu-tripped* (list nil))))
     (bt2:with-lock-held (*eval-guard-lock*)
       (push self *evaluating-threads*))
     (unwind-protect (funcall thunk)
@@ -1350,6 +1394,8 @@ running evaluation's live preview, which the model's next look at it reads
   (let ((stream (make-instance 'eval-output-stream
                                :registry registry :process process))
         (*current-exec-process* process)
+        (*eval-cpu-start* (eval-thread-cpu-seconds))
+        (*eval-cpu-tripped* (list nil))
         (*sh-chunk* (lambda (text) (note-exec-preview process text))))
     (flet ((finish (exit-code value &optional metadata)
              ;; what the form printed lands before its exit; a no-op once flushed
@@ -2318,7 +2364,11 @@ must not hand it on as its own."
                                     +session-id-variable+))
                           environment)))
 
-(defun sh (command &key directory timeout)
+(defparameter *sh-default-timeout-seconds* 300
+  "Default wall-clock ceiling (seconds) for SH when :TIMEOUT is omitted.
+Pass :TIMEOUT NIL explicitly for an unbounded command.")
+
+(defun sh (command &key directory (timeout *sh-default-timeout-seconds*))
   "Run COMMAND — a string through the shell's -c (*SHELL*: bash where the
 machine has it, else /bin/sh; Git for Windows' sh.exe on Windows), a list as argv with no shell — and answer its output: stdout and stderr merged as they arrived, with a
 final [exit N] line when the status is not 0; the status is the second

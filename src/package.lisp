@@ -397,7 +397,7 @@ renderer, the program loop.")
    #:*system-prompt* #:help #:set-help-topic #:*tools* #:register-tool
    #:define-memory #:define-skill #:index
    #:unregister-tool #:eval-string
-   #:sh #:$ #:edit #:write-file #:look
+   #:sh #:*sh-default-timeout-seconds* #:*eval-cpu-runaway-seconds* #:$ #:edit #:write-file #:look
    ;; --- the agent's own prompt, rules and soul: each verb answers its
    ;; file's path, a handle for edit and write-file (turn.lisp) ---
    #:system-prompt #:agents-md #:soul-md
