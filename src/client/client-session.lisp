@@ -1917,6 +1917,7 @@ quietly."
                 (setf *serving* t
                       sb-ext:*exit-timeout* 1)
                 (watch-front)
+                (await-watchdog-first-pass (nlk::systemd-watchdog-window))
                 ;; Park; the gateway runs on hunchentoot threads and this
                 ;; process lives until killed or asked (SERVE-NEXT). The
                 ;; heartbeat is deliberately on this owner thread.

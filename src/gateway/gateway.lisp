@@ -1858,42 +1858,101 @@ has no owning turn."
              :anchor-position position)))))))
 
 (defvar *background-exec-watcher* nil)
-(defstruct watchdog-progress completed-at seen http-failed)
+(defstruct watchdog-progress completed-at seen http-failed
+  (ready (bt2:make-semaphore :name "watchdog-ready") :read-only t))
 (defvar *gateway-watchdog-progress* nil
   "This watcher's progress. A retired worker may finish late, but only in its own record.")
 
+(defun gateway-socket-note (stream text)
+  "On Linux socket streams (including the systemd journal), try once and
+return true even if the buffer is full. Never retry a dropped note by writing
+through the blocking stream. Leave other destinations to their usual logger."
+  #-linux (declare (ignore stream text))
+  #+linux
+  (when (typep stream 'sb-sys:fd-stream)
+    (let ((fd (sb-sys:fd-stream-fd stream)))
+      (when (sb-posix:s-issock (sb-posix:stat-mode (sb-posix:fstat fd)))
+        ;; Borrow, never wrap or close the stream's fd. Per-call flags do
+        ;; not change the blocking mode for any other writer.
+        (let ((bytes (sb-ext:string-to-octets text :external-format :utf-8)))
+          (sb-sys:with-pinned-objects (bytes)
+            (sockint::send fd (sb-sys:vector-sap bytes) (length bytes)
+                           (logior sockint::msg-dontwait sockint::msg-nosignal))))
+        t))))
+
+(defun watchdog-store-failure (remaining)
+  "NIL on an operational read, otherwise the phase that failed. Bound only
+lock acquisition: never interrupt SQLite or abandon a worker in native code."
+  (handler-case
+      (let ((nlk::*store-reader* nil))
+        (or (bt2:with-recursive-lock-held (nlk::*store-lock* :timeout remaining)
+              (when (integerp (nlk:events :as :value :columns '("coalesce(max(log_position), 0)")))
+                (return-from watchdog-store-failure nil))
+              :store-read)
+            :store-busy))
+    ((or error sb-sys:deadline-timeout) () :store-read)))
+
+(defun await-watchdog-first-pass (window)
+  "Wait briefly on boot for the watcher's first pass before the first pulse,
+so startup does not burn an attempt on a thread scheduling race."
+  (let ((progress *gateway-watchdog-progress*))
+    (when (and window progress (null (watchdog-progress-completed-at progress)))
+      (bt2:wait-on-semaphore (watchdog-progress-ready progress)
+                             :timeout (min 1.0d0 (/ window 6))))))
+
 (defun gateway-watchdog-pulse (&optional (seconds (nlk::systemd-watchdog-window)))
   "Refresh an armed serving watchdog only after HTTP, the shared store and a new
-watcher pass prove live. A native store wait is bounded by the external watchdog."
-  (let ((progress *gateway-watchdog-progress*))
-    (when (and seconds progress *gateway-bound-port* (not (watchdog-progress-http-failed progress)))
-      (let ((began (get-internal-real-time)) (budget (/ seconds 3)))
-        ;; No redirects, pool, helper thread or provider-contacting doctor call.
-        ;; One failed request latches unhealthy: do not pile up stuck workers.
-        (unless (ignore-errors
-                  (multiple-value-bind (body status headers clipped)
-                      (nlk:http :get (format nil "http://127.0.0.1:~d/healthz" *gateway-bound-port*)
-                                :timeout budget :max-bytes 1024 :max-redirects 0)
-                    (declare (ignore headers))
-                    (and (eql status 200) (not clipped)
-                         (let ((answer (nlk:decode-json body :whole t)))
-                           (and (hash-table-p answer) (eq t (gethash "ok" answer))
-                                (equal "gateway" (gethash "component" answer)))))))
-          (setf (watchdog-progress-http-failed progress) t)
-          (return-from gateway-watchdog-pulse nil))
-        ;; The operational connection, not WITH-STORE-READER's independent one.
-        ;; This is a read, not a requirement that events advance: idle is healthy.
-        (when (ignore-errors
-                (let ((nlk::*store-reader* nil))
-                  (integerp (nlk:events :as :value :columns '("coalesce(max(log_position), 0)")))))
+watcher pass prove live. Bound only lock acquisition: a stuck native read is
+still bounded by the external watchdog."
+  (let ((progress *gateway-watchdog-progress*) (port *gateway-bound-port*))
+    (when (and seconds progress port (not (watchdog-progress-http-failed progress)))
+      (let* ((began (get-internal-real-time))
+             (gc (nlk:gc-run-time))
+             (gc-real (nlk:gc-real-time))
+             (budget (/ seconds 3))
+             (ticks (* budget internal-time-units-per-second))
+             (end (+ began ticks)))
+        (flet ((miss (reason)
+                 ;; Record the phase without the response, condition or store data.
+                 (ignore-errors
+                  (let ((note (format nil "gateway-watchdog missed=~(~a~) elapsed-us=~d gc-us=~d gc-real-us=~d~%"
+                                      reason (- (get-internal-real-time) began)
+                                      (- (nlk:gc-run-time) gc) (- (nlk:gc-real-time) gc-real))))
+                    (unless (gateway-socket-note sb-sys:*stderr* note)
+                      (write-string note sb-sys:*stderr*))))
+                 (return-from gateway-watchdog-pulse nil)))
+          ;; No redirects, pool, helper thread or provider-contacting doctor call.
+          ;; One failed request latches unhealthy: do not pile up stuck workers.
+          (unless (handler-case
+                      (multiple-value-bind (body status headers clipped)
+                          (nlk:http :get (format nil "http://127.0.0.1:~d/healthz" port)
+                                    :timeout budget :max-bytes 1024 :max-redirects 0)
+                        (declare (ignore headers))
+                        (and (eql status 200) (not clipped)
+                             (let ((answer (nlk:decode-json body :whole t)))
+                               (and (hash-table-p answer) (eq t (gethash "ok" answer))
+                                    (equal "gateway" (gethash "component" answer))))))
+                    ((or error sb-sys:deadline-timeout) () nil))
+            (setf (watchdog-progress-http-failed progress) t)
+            (miss :http))
+          ;; The operational connection, not WITH-STORE-READER's independent one.
+          ;; This is a read, not a requirement that events advance: idle is healthy.
+          (let ((remaining (- end (get-internal-real-time))))
+            (unless (plusp remaining) (miss :http-late))
+            (let ((reason (watchdog-store-failure (/ remaining internal-time-units-per-second))))
+              (when reason (miss reason))))
           (let ((completed (watchdog-progress-completed-at progress))
                 (seen (watchdog-progress-seen progress))
-                (now (get-internal-real-time)) (ticks (* budget internal-time-units-per-second)))
-            (when (and (eq progress *gateway-watchdog-progress*) completed
-                       (or (null seen) (> completed seen))
-                       (<= 0 (- now completed) ticks) (< (- now began) ticks))
-              (setf (watchdog-progress-seen progress) completed)
-              (nlk:systemd-watchdog))))))))
+                (now (get-internal-real-time)))
+            (unless (eq progress *gateway-watchdog-progress*)
+              (miss :retired))
+            (unless (< now end)
+              (miss :store-late))
+            (unless (and completed (or (null seen) (> completed seen))
+                         (<= 0 (- now completed) ticks))
+              (miss :watcher))
+            (setf (watchdog-progress-seen progress) completed)
+            (nlk:systemd-watchdog)))))))
 
 (defvar *exit-wake-lock* (bt2:make-lock :name "exit-wake"))
 
@@ -1974,7 +2033,10 @@ no prompt queued."
                           ;; evaluation in any image and reaches synchronous snippets this
                           ;; watcher never listed (exec.lisp ENSURE-EVAL-GUARD).
                           (background-exec-watcher-tick :wake t)
-                          (setf (watchdog-progress-completed-at progress) (get-internal-real-time)))
+                          (let ((first-pass (null (watchdog-progress-completed-at progress))))
+                            (setf (watchdog-progress-completed-at progress) (get-internal-real-time))
+                            (when first-pass
+                              (bt2:signal-semaphore (watchdog-progress-ready progress)))))
                         :wake 0.2)))))
 
 
