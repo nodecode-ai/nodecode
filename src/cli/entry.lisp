@@ -1473,9 +1473,10 @@ journalctl until it is interrupted."
           :channel channel :startup-id startup-id)))
 
 (defun resolve-ui-lisptron-root (explicit)
-  "Find the lisptron source directory from EXPLICIT, $NODECODE_LISPTRON, or the native cell link."
+  "Find the lisptron source directory from EXPLICIT, $NODECODE_LISPTRON, $LISPTRON_ROOT, or the native cell link."
   (let ((cand (or explicit
                   (uiop:getenv "NODECODE_LISPTRON")
+                  (uiop:getenv "LISPTRON_ROOT")
                   (namestring (merge-pathnames "cells/nodecode-native/lisptron/" (nlk:home))))))
     (and cand (probe-file cand) (truename (uiop:ensure-directory-pathname cand)))))
 
@@ -1526,11 +1527,19 @@ loopback gateway link to the running organism."
                                       :startup-id (getf opts :startup-id))))
                  (unless (and open-fn (fboundp open-fn))
                    (print-answer-and-quit "ui: OPEN-CHAT not found in lisptron.nodecode" 1 :error))
-                 (funcall open-fn)
-                 (handler-case
-                     (loop while (and open-p (fboundp open-p) (funcall open-p))
-                           do (sleep 0.2))
-                   (sb-sys:interactive-interrupt () nil)))))
+                 (unwind-protect
+                      (progn
+                        (funcall open-fn
+                                 :channel (getf opts :channel)
+                                 :startup-id (getf opts :startup-id))
+                        (handler-case
+                            (loop while (and open-p (fboundp open-p) (funcall open-p))
+                                  do (sleep 0.2))
+                          (sb-sys:interactive-interrupt () nil)))
+                   (dolist (stop-name (quote ("STOP-REMOTE-UI-CONTROL" "STOP-REMOTE-NATIVE-SYNC" "CLOSE-REMOTE-CONTROL-WS")))
+                     (let ((fn (find-symbol stop-name pkg)))
+                       (when (and fn (fboundp fn))
+                         (ignore-errors (funcall fn)))))))))
         (ignore-errors (nlk:close-store)))
       (uiop:quit 0))))
 
