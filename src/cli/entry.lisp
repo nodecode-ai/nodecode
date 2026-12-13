@@ -1483,11 +1483,15 @@ journalctl until it is interrupted."
 (defun load-ui-lisptron (root)
   "Load lisptron-nodecode from ROOT into this dedicated UI process."
   (let* ((root (uiop:ensure-directory-pathname root))
-         (nodecode-dir (merge-pathnames "src/nodecode/" root)))
+         (nodecode-dir (merge-pathnames "src/nodecode/" root))
+         (top-asd (merge-pathnames "lisptron.asd" root))
+         (nc-asd (merge-pathnames "src/nodecode/lisptron-nodecode.asd" root)))
     (pushnew root asdf:*central-registry* :test #'equal)
     (when (probe-file nodecode-dir)
       (pushnew nodecode-dir asdf:*central-registry* :test #'equal))
     (let ((*read-default-float-format* 'single-float))
+      (when (probe-file top-asd) (asdf:load-asd top-asd))
+      (when (probe-file nc-asd) (asdf:load-asd nc-asd))
       (asdf:load-system "lisptron-nodecode"))))
 
 (defun ui-main (words store-path)
@@ -1500,8 +1504,11 @@ loopback gateway link to the running organism."
       (print-answer-and-quit
        (nlk:verb-help-text (nlk:find-verb "ui" *launch-verbs*) :command "nodecode")
        0 :output))
-    (let* ((root (resolve-ui-lisptron-root (getf opts :lisptron)))
-           (port (or (getf opts :port) (live-published-endpoint store-path) (organism-port)))
+    (let* ((store-path (or store-path nlk:*default-store-path*))
+           (root (resolve-ui-lisptron-root (getf opts :lisptron)))
+           (port (or (getf opts :port)
+                     (and store-path (live-published-endpoint store-path))
+                     (organism-port)))
            (token (or (getf opts :token) (gateway-configured-operator-token))))
       (unless root
         (print-answer-and-quit "ui: lisptron tree not found (pass --lisptron PATH or install the desktop app)" 1 :error))
