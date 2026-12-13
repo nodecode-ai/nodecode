@@ -163,7 +163,13 @@ durable that never was."))
   ;; drains it). A slot, not a global, so the memory lives and dies with the
   ;; store it mirrors: a reopened store starts empty by construction. Its own
   ;; lock (SB-EXT:WITH-LOCKED-HASH-TABLE) guards it and the rings inside.
-  (committed (make-hash-table :test #'equal) :type hash-table))
+  (committed (make-hash-table :test #'equal) :type hash-table)
+  ;; The read-only connection each thread reads on, per thread (READER-FOR):
+  ;; weak keys, so a thread that ends takes its reader with it. Opening one
+  ;; costs 1.4 ms on this store -- more than the read it serves -- and the
+  ;; window reads a room's transcript and its alerts while drawing a frame,
+  ;; so the connection is kept, not made per call.
+  (readers (make-hash-table :test #'eq :weakness :key) :type hash-table))
 
 (defvar *store* nil
   "The image's durable store, or NIL. OPEN-STORE sets it; CLOSE-STORE clears it.")
@@ -257,12 +263,22 @@ own, off *STORE-LOCK*."
   ;; second writer.
   (if (or *store-reader* (not (eq *after-commit* :none)) (not (store-open-p)))
       (funcall function)
-      (let ((reader (sqlite:connect (store-path *store*) :busy-timeout 5000)))
-        (unwind-protect
-             (progn (sqlite:execute-non-query reader "pragma query_only = on")
-                    (let ((*store-reader* reader))
-                      (funcall function)))
-          (ignore-errors (sqlite:disconnect reader))))))
+      (let ((*store-reader* (reader-for *store*)))
+        (funcall function))))
+
+(defun reader-for (store)
+  "This thread's read-only connection to STORE, opened once and kept (the
+store's READERS), so a scope that reads inside a frame pays neither the store
+lock nor a connect. A thread that ends drops its reader with it; CLOSE-STORE
+drops them all."
+  ;; A closed reader -- the store was closed under this thread's feet, or its
+  ;; connection failed -- is replaced rather than returned.
+  (let ((reader (gethash (bt2:current-thread) (store-readers store))))
+    (when (and reader (ignore-errors (sqlite:execute-single reader "select 1") t))
+      (return-from reader-for reader))
+    (let ((reader (sqlite:connect (store-path store) :busy-timeout 5000)))
+      (sqlite:execute-non-query reader "pragma query_only = on")
+      (setf (gethash (bt2:current-thread) (store-readers store)) reader))))
 
 (defmacro with-store-reader (() &body body)
   "Run BODY with its store reads on a read-only connection of their own,
@@ -821,6 +837,11 @@ store."
            ;; held across fork would never be released in the child.
            (bt2:with-recursive-lock-held (*store-lock*)
              (when store.handle (ignore-errors (sqlite:disconnect store.handle)))
+             ;; The thread readers too: they are connections on the file this
+             ;; handle closed.
+             (loop for reader being the hash-values of (store-readers store)
+                   do (ignore-errors (sqlite:disconnect reader)))
+             (clrhash (store-readers store))
              (setf store.handle nil))
            (release-store-lease store))))
   (when (eq store *store*)

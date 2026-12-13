@@ -149,6 +149,27 @@ carrying INPUT, then BINDINGS, LET* bindings that may name TURN."
 (deftest opening-the-same-path-twice-reuses-the-handle (with-temp-store (store))
   (is (eq store (nlk:open-store :path store.path)) "second open returns the same store"))
 
+(deftest a-thread-reads-on-one-connection-of-its-own (with-temp-store ())
+  ;; The window reads a room's transcript and its alert counts while it draws
+  ;; a frame, and opening a read-only connection per read cost 1.4 ms -- more
+  ;; than the read itself. A thread keeps one.
+  (let (first second pragma (handle (nlk::require-open-store)))
+    (nlk::with-store-reader () (setf first nlk::*store-reader*))
+    (nlk::with-store-reader ()
+      (setf second nlk::*store-reader*
+            pragma (sqlite:execute-single nlk::*store-reader* "pragma query_only")))
+    (is (and first (eq first second)) "a thread reads on one connection, kept")
+    (is (not (eq first handle)) "and it is not the store's own connection")
+    (is (eql 1 pragma) "and it cannot write")))
+
+(deftest closing-the-store-lets-its-thread-readers-go (with-temp-store (store))
+  ;; A connection left open on a closed store is a file handle the next store
+  ;; at that path cannot use, so CLOSE-STORE drops them all.
+  (nlk::with-store-reader () (nlk:events :limit 1))
+  (is (plusp (hash-table-count (nlk::store-readers store))) "a reader is open")
+  (nlk:close-store store)
+  (is (zerop (hash-table-count (nlk::store-readers store))) "and closing the store lets it go"))
+
 (deftest a-refused-fixture-does-not-close-the-open-store (with-temp-store (store))
   ;; The refusal alone is not enough: the fixture's cleanup used to close the
   ;; default *STORE* unconditionally, displacing through the back door what
