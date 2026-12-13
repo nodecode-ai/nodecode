@@ -1504,7 +1504,7 @@ loopback gateway link to the running organism."
       (print-answer-and-quit
        (nlk:verb-help-text (nlk:find-verb "ui" *launch-verbs*) :command "nodecode")
        0 :output))
-    (let* ((store-path (or store-path nlk:*default-store-path*))
+    (let* ((store-path (or store-path nlk::*default-store-path*))
            (root (resolve-ui-lisptron-root (getf opts :lisptron)))
            (port (or (getf opts :port)
                      (and store-path (live-published-endpoint store-path))
