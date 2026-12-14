@@ -2281,3 +2281,53 @@ on unwind, so a settle test leaves the image as it found it."
         ;; a running turn's claim does not wait
         (is (equal (list later) (nle::claim-exit-wakes registry "wake-alone" turn-id)))
         (is (null (gethash "wake-alone" nle::*exit-wake-holds*)) "and drops the hold")))))
+
+
+#+linux
+(deftest eval-runaway-cpu-loop-is-unwound-cleanly (with-exec-registry (registry))
+  (let* ((nle:*eval-cpu-runaway-seconds* 0.15)
+         (stop nil)
+         (scanner (nlk:spawn "cpu-runaway-scanner"
+                    (loop until stop
+                          do (nle::scan-eval-runaways registry)
+                             (sleep 0.02))))
+         (caught nil))
+    (unwind-protect
+         (handler-case
+             (nle::call-with-evaluation-guarded
+              (lambda ()
+                (let ((x 0))
+                  (declare (notinline +))
+                  (loop (setf x (logand (+ x 1) #xfffffff))))))
+           (nle::eval-runaway (e) (setf caught e)))
+      (setf stop t)
+      (ignore-errors (bt2:join-thread scanner)))
+    (is caught "CPU spin loop unwound with eval-runaway")
+    (is (search "CPU runaway" (princ-to-string caught)) (princ-to-string caught))))
+
+(deftest sh-default-timeout-bounds-runaway-command ()
+  (let ((nle:*sh-default-timeout-seconds* 0.4)
+        (marker "49.1")
+        (start (get-internal-real-time)))
+    (multiple-value-bind (output status)
+        (nle:sh (format nil "echo started; sleep ~a; echo never" marker))
+      (is (search "started" output) "keeps output before default timeout")
+      (is (search "[timed out after 0.4 s: the process tree was killed]" output) output)
+      (is (not (search "never" output)) "nothing past default bound ran")
+      (is (not (eql 0 status)) "timed-out command exits non-zero")
+      (is (< (/ (- (get-internal-real-time) start) internal-time-units-per-second) 10) "returned promptly at default timeout"))
+    (is (not (sleep-running-p marker)) "child process tree killed at default timeout")
+    (is (equal "ok" (nle:sh "printf ok" :timeout nil)) "explicit :timeout nil still works")))
+
+(deftest ui-cli-args-and-headless-launch ()
+  (let ((parsed (nle::parse-ui-args
+                 '("--lisptron" "/tmp/lt" "--port" "18888" "--token" "tok"
+                   "--channel" "nightly" "--startup-id" "act-1"))))
+    (is (equal "/tmp/lt" (getf parsed :lisptron)))
+    (is (eql 18888 (getf parsed :port)))
+    (is (equal "tok" (getf parsed :token)))
+    (is (equal "nightly" (getf parsed :channel)))
+    (is (equal "act-1" (getf parsed :startup-id))))
+  (is (signals-error nle::launch-usage-error (nle::parse-ui-args '("--bogus"))))
+  (is (signals-error nle::launch-usage-error (nle::parse-ui-args '("--port" "0"))))
+  (is (null (nle::terminal-refusal '(:ui nil) nil '("ui"))) "nodecode ui requires no controlling terminal"))

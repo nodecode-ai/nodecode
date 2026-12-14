@@ -625,6 +625,37 @@ past *EVAL-HEAP-SOFT-FRACTION* of the heap."))
 evaluation: heap exhaustion inside a collection is fatal, and the evaluation
 holding the data is the one that can let go.")
 
+(defparameter *eval-cpu-runaway-seconds* 300
+  "On-CPU thread seconds past which eval-guard unwinds a single evaluation as
+a runaway loop. Waiting on sleep, I/O or a shell child consumes near-zero
+thread CPU, so sleeping watchers and long shell builds are unaffected;
+NIL disables the CPU bound.")
+
+(defvar *eval-cpu-start* nil
+  "Thread CPU seconds when the current guarded evaluation began, or NIL.")
+
+(defvar *eval-cpu-tripped* nil
+  "Inside a guarded evaluation, a one-element list whose car is true once a
+CPU runaway verdict has been signalled on this thread (avoids double-firing
+during unwind cleanups unless it crosses 1.5x the limit).")
+
+#+linux
+(sb-alien:define-alien-type eval-timespec
+  (sb-alien:struct eval-timespec (sec sb-alien:long) (nsec sb-alien:long)))
+
+#+linux
+(sb-alien:define-alien-routine ("clock_gettime" %eval-clock-gettime) sb-alien:int
+  (clk sb-alien:int) (ts (* eval-timespec)))
+
+(defun eval-thread-cpu-seconds ()
+  "CPU seconds consumed by the current thread (CLOCK_THREAD_CPUTIME_ID), or NIL."
+  #+linux
+  (sb-alien:with-alien ((ts eval-timespec))
+    (when (zerop (%eval-clock-gettime 3 (sb-alien:addr ts)))
+      (+ (float (sb-alien:slot ts 'sec) 1d0)
+         (* 1d-9 (sb-alien:slot ts 'nsec)))))
+  #-linux nil)
+
 (defun runaway-frame-name ()
   "The function most present among this thread's top frames, or NIL when
 none repeats: the name of the recursion, for the verdict."
@@ -745,7 +776,18 @@ verdict when there is one."
                                          (floor used 1024) (floor span 1024) name))
                                 ((> heap (* *eval-heap-soft-fraction* cap))
                                  (format nil "heap runaway: ~:d MB of ~:d MB in use during this evaluation — unwound before heap exhaustion, which is fatal inside a collection. Hold less at once."
-                                         (floor heap 1048576) (floor cap 1048576))))))))
+                                         (floor heap 1048576) (floor cap 1048576)))
+                                ((and *eval-cpu-runaway-seconds*
+                                      (plusp *eval-cpu-runaway-seconds*)
+                                      *eval-cpu-start*
+                                      (let* ((now (eval-thread-cpu-seconds))
+                                             (elapsed (and now (- now *eval-cpu-start*)))
+                                             (tripped (and *eval-cpu-tripped* (car *eval-cpu-tripped*)))
+                                             (bound (if tripped (* 1.5d0 *eval-cpu-runaway-seconds*) *eval-cpu-runaway-seconds*)))
+                                        (when (and elapsed (> elapsed bound))
+                                          (when *eval-cpu-tripped* (setf (car *eval-cpu-tripped*) t))
+                                          (format nil "CPU runaway: ~,1f s of thread CPU in one evaluation (limit ~,1f s)~@[, in ~a~] — unwound (likely an infinite loop). Bound the loop or yield."
+                                                  elapsed (float *eval-cpu-runaway-seconds* 1d0) (runaway-frame-name)))))))))))
     (error 'eval-runaway :what verdict)))
 
 ;;; --- the guard covers every evaluation, and needs no gateway ----------------
@@ -826,7 +868,9 @@ worker."
   (let ((self (bt2:current-thread))
         ;; Bound outside the UNWIND-PROTECT, so it still holds while a
         ;; verdict's unwind runs the cleanups inside.
-        (*runaway-climb* (list nil)))
+        (*runaway-climb* (list nil))
+        (*eval-cpu-start* (or *eval-cpu-start* (eval-thread-cpu-seconds)))
+        (*eval-cpu-tripped* (or *eval-cpu-tripped* (list nil))))
     (bt2:with-lock-held (*eval-guard-lock*)
       (push self *evaluating-threads*))
     (unwind-protect (funcall thunk)
@@ -1350,27 +1394,39 @@ running evaluation's live preview, which the model's next look at it reads
   (let ((stream (make-instance 'eval-output-stream
                                :registry registry :process process))
         (*current-exec-process* process)
+        (*eval-cpu-start* (eval-thread-cpu-seconds))
+        (*eval-cpu-tripped* (list nil))
         (*sh-chunk* (lambda (text) (note-exec-preview process text))))
     (flet ((finish (exit-code value &optional metadata)
-             ;; what the form printed lands before its exit; a no-op once flushed
-             (ignore-errors (flush-line-output stream))
-             (finish-background-eval registry process exit-code value metadata)))
+             ;; Defer any late soft abort until status is :EXITED so it cannot
+             ;; unwind FINISH-BACKGROUND-EVAL outside the handler-case under
+             ;; --disable-debugger (interrupt-running checks :RUNNING after).
+             (sb-sys:without-interrupts
+               ;; what the form printed lands before its exit; a no-op once flushed
+               (ignore-errors (flush-line-output stream))
+               (finish-background-eval registry process exit-code value metadata))))
       (unwind-protect
           (handler-case
-              (multiple-value-bind (value-text error-p metadata)
-                  (funcall thunk stream)
-                (flush-line-output stream)
-                (finish (if error-p 1 0) value-text metadata))
+              (handler-case
+                  (multiple-value-bind (value-text error-p metadata)
+                      (funcall thunk stream)
+                    (flush-line-output stream)
+                    (finish (if error-p 1 0) value-text metadata))
+                (background-eval-interrupt (interrupt)
+                  (finish 130 (background-eval-interrupt-message interrupt)))
+                ;; The last-resort net. EVAL-FORM-PRINTED already answers form
+                ;; errors as text; what lands here is the seam's own failure —
+                ;; a condition whose report re-signals when printed, or a cancel
+                ;; re-signaled with no worker unwind above it. Nothing may escape
+                ;; this thread: under --disable-debugger an unhandled condition
+                ;; in any thread quits the whole image (gateway.lisp invariant).
+                (serious-condition (c)
+                  (finish 1 (format nil "ERROR: ~a" (nlk:safe-condition-report c)))))
+            ;; A late soft abort arriving after the inner handler-case unwound but
+            ;; before FINISH entered WITHOUT-INTERRUPTS still lands here before the
+            ;; unwind-protect termination fallback runs.
             (background-eval-interrupt (interrupt)
-              (finish 130 (background-eval-interrupt-message interrupt)))
-            ;; The last-resort net. EVAL-FORM-PRINTED already answers form
-            ;; errors as text; what lands here is the seam's own failure —
-            ;; a condition whose report re-signals when printed, or a cancel
-            ;; re-signaled with no worker unwind above it. Nothing may escape
-            ;; this thread: under --disable-debugger an unhandled condition
-            ;; in any thread quits the whole image (gateway.lisp invariant).
-            (serious-condition (c)
-              (finish 1 (format nil "ERROR: ~a" (nlk:safe-condition-report c)))))
+              (finish 130 (background-eval-interrupt-message interrupt))))
         ;; A terminated thread (EVAL-INTERRUPT :FORCE) unwinds through here
         ;; without reaching either arm above; after either, the exit is already
         ;; set and FINISH-BACKGROUND-EVAL leaves it as it is.
@@ -2318,7 +2374,11 @@ must not hand it on as its own."
                                     +session-id-variable+))
                           environment)))
 
-(defun sh (command &key directory timeout)
+(defparameter *sh-default-timeout-seconds* 300
+  "Default wall-clock ceiling (seconds) for SH when :TIMEOUT is omitted.
+Pass :TIMEOUT NIL explicitly for an unbounded command.")
+
+(defun sh (command &key directory (timeout *sh-default-timeout-seconds*))
   "Run COMMAND — a string through the shell's -c (*SHELL*: bash where the
 machine has it, else /bin/sh; Git for Windows' sh.exe on Windows), a list as argv with no shell — and answer its output: stdout and stderr merged as they arrived, with a
 final [exit N] line when the status is not 0; the status is the second
@@ -2380,9 +2440,8 @@ after N s] line."
                            :directory (or directory (ambient-session-directory :present t))
                            :environment (session-shell-environment)
                            :error-output :output)))
-      (when snippet (setf (exec-process-child-pid snippet) pid
-                          (exec-process-stalled-ticks snippet) 0))
       (let* ((timed-out nil)
+             (cancelled-by-turn nil)
              (timer (and timeout
                          (thread-timer (lambda ()
                                          (when (pid-live-p pid)
@@ -2398,11 +2457,15 @@ after N s] line."
                          (kill-process-tree pid)
                          (ignore-errors (wait-for-child pid process)))
                        (ignore-errors (close output-stream)))
+          (when snippet (setf (exec-process-child-pid snippet) pid
+                              (exec-process-stalled-ticks snippet) 0))
           (bind (((captured cut)
                   (let ((kill-tree (lambda () (signal-shell-tree pid))))
                     (nlk::call-with-cancellation-waker
                      *current-durable-turn*
-                     kill-tree
+                     (lambda ()
+                       (setf cancelled-by-turn t)
+                       (funcall kill-tree))
                      (lambda ()
                        (call-with-exec-stop-waker
                         *current-exec-process*
@@ -2423,10 +2486,12 @@ after N s] line."
             ;; The status on the evaluation, as the verdict its exit is shown
             ;; with: a surface reads the field, never the [exit N] line.
             (when snippet (setf (exec-process-shell-exit snippet) status))
-            (when (and snippet (exec-process-stopped snippet))
-              (apply #'error 'background-eval-interrupt
-                     (let ((msg (getf (exec-process-stopped snippet) :message)))
-                       (and msg (list :message msg)))))
+            (cond ((and snippet (exec-process-stopped snippet))
+                   (apply #'error 'background-eval-interrupt
+                          (let ((msg (getf (exec-process-stopped snippet) :message)))
+                            (and msg (list :message msg)))))
+                  (cancelled-by-turn
+                   (error 'background-eval-interrupt :message "interrupted by user")))
             (values (if (eql status 0)
                         answer
                         (format nil "~a~&[exit ~a]" answer status))
