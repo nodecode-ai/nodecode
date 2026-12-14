@@ -1398,25 +1398,35 @@ running evaluation's live preview, which the model's next look at it reads
         (*eval-cpu-tripped* (list nil))
         (*sh-chunk* (lambda (text) (note-exec-preview process text))))
     (flet ((finish (exit-code value &optional metadata)
-             ;; what the form printed lands before its exit; a no-op once flushed
-             (ignore-errors (flush-line-output stream))
-             (finish-background-eval registry process exit-code value metadata)))
+             ;; Defer any late soft abort until status is :EXITED so it cannot
+             ;; unwind FINISH-BACKGROUND-EVAL outside the handler-case under
+             ;; --disable-debugger (interrupt-running checks :RUNNING after).
+             (sb-sys:without-interrupts
+               ;; what the form printed lands before its exit; a no-op once flushed
+               (ignore-errors (flush-line-output stream))
+               (finish-background-eval registry process exit-code value metadata))))
       (unwind-protect
           (handler-case
-              (multiple-value-bind (value-text error-p metadata)
-                  (funcall thunk stream)
-                (flush-line-output stream)
-                (finish (if error-p 1 0) value-text metadata))
+              (handler-case
+                  (multiple-value-bind (value-text error-p metadata)
+                      (funcall thunk stream)
+                    (flush-line-output stream)
+                    (finish (if error-p 1 0) value-text metadata))
+                (background-eval-interrupt (interrupt)
+                  (finish 130 (background-eval-interrupt-message interrupt)))
+                ;; The last-resort net. EVAL-FORM-PRINTED already answers form
+                ;; errors as text; what lands here is the seam's own failure —
+                ;; a condition whose report re-signals when printed, or a cancel
+                ;; re-signaled with no worker unwind above it. Nothing may escape
+                ;; this thread: under --disable-debugger an unhandled condition
+                ;; in any thread quits the whole image (gateway.lisp invariant).
+                (serious-condition (c)
+                  (finish 1 (format nil "ERROR: ~a" (nlk:safe-condition-report c)))))
+            ;; A late soft abort arriving after the inner handler-case unwound but
+            ;; before FINISH entered WITHOUT-INTERRUPTS still lands here before the
+            ;; unwind-protect termination fallback runs.
             (background-eval-interrupt (interrupt)
-              (finish 130 (background-eval-interrupt-message interrupt)))
-            ;; The last-resort net. EVAL-FORM-PRINTED already answers form
-            ;; errors as text; what lands here is the seam's own failure —
-            ;; a condition whose report re-signals when printed, or a cancel
-            ;; re-signaled with no worker unwind above it. Nothing may escape
-            ;; this thread: under --disable-debugger an unhandled condition
-            ;; in any thread quits the whole image (gateway.lisp invariant).
-            (serious-condition (c)
-              (finish 1 (format nil "ERROR: ~a" (nlk:safe-condition-report c)))))
+              (finish 130 (background-eval-interrupt-message interrupt))))
         ;; A terminated thread (EVAL-INTERRUPT :FORCE) unwinds through here
         ;; without reaching either arm above; after either, the exit is already
         ;; set and FINISH-BACKGROUND-EVAL leaves it as it is.
@@ -2430,9 +2440,8 @@ after N s] line."
                            :directory (or directory (ambient-session-directory :present t))
                            :environment (session-shell-environment)
                            :error-output :output)))
-      (when snippet (setf (exec-process-child-pid snippet) pid
-                          (exec-process-stalled-ticks snippet) 0))
       (let* ((timed-out nil)
+             (cancelled-by-turn nil)
              (timer (and timeout
                          (thread-timer (lambda ()
                                          (when (pid-live-p pid)
@@ -2448,11 +2457,15 @@ after N s] line."
                          (kill-process-tree pid)
                          (ignore-errors (wait-for-child pid process)))
                        (ignore-errors (close output-stream)))
+          (when snippet (setf (exec-process-child-pid snippet) pid
+                              (exec-process-stalled-ticks snippet) 0))
           (bind (((captured cut)
                   (let ((kill-tree (lambda () (signal-shell-tree pid))))
                     (nlk::call-with-cancellation-waker
                      *current-durable-turn*
-                     kill-tree
+                     (lambda ()
+                       (setf cancelled-by-turn t)
+                       (funcall kill-tree))
                      (lambda ()
                        (call-with-exec-stop-waker
                         *current-exec-process*
@@ -2473,10 +2486,12 @@ after N s] line."
             ;; The status on the evaluation, as the verdict its exit is shown
             ;; with: a surface reads the field, never the [exit N] line.
             (when snippet (setf (exec-process-shell-exit snippet) status))
-            (when (and snippet (exec-process-stopped snippet))
-              (apply #'error 'background-eval-interrupt
-                     (let ((msg (getf (exec-process-stopped snippet) :message)))
-                       (and msg (list :message msg)))))
+            (cond ((and snippet (exec-process-stopped snippet))
+                   (apply #'error 'background-eval-interrupt
+                          (let ((msg (getf (exec-process-stopped snippet) :message)))
+                            (and msg (list :message msg)))))
+                  (cancelled-by-turn
+                   (error 'background-eval-interrupt :message "interrupted by user")))
             (values (if (eql status 0)
                         answer
                         (format nil "~a~&[exit ~a]" answer status))
