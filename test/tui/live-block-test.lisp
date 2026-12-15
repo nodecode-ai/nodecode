@@ -83,6 +83,35 @@ fact landed, and its RESULT when given."
       (rendering model (setf model.turn-in-flight nil))
       (is (null (bar)) "a finished turn takes the block with it"))))
 
+(deftest the-live-block-holds-no-canvas-its-run-needs-to-stay-in-sight ()
+  ;; A round and a thought taller than the band held their canvas for the
+  ;; rest of the turn: the band following the tail showed the bar on canvas
+  ;; and the run scrolled out over it.
+  (with-frame-model (model 100 24 :session-id "fitted-holds")
+    (flet ((frame ()
+             (nle::compose-frame model)
+             (nle::frame-plain-rows model))
+           (row-of (text rows)
+             (position-if (lambda (row) (search text row)) rows)))
+      (fold-model model (nle::ingest-message-fact "user" "go" :turn-id "t1"))
+      (mark-turn-in-flight model :render t)
+      (paint-model model (nle::ingest-message-fact "assistant" "" :reasoning "**Reading** the files" :turn-id "t1"))
+      (loop for index below 8
+            do (paint-model model (round-call index (format nil "c~d" index) (format nil "Read file ~d" index) "1")))
+      (paint-model model
+        (nle::ingest-message-fact "assistant" "" :reasoning (format nil "**Counting** the lines~%~%~{~a~^ ~}" (loop repeat 30 collect "every line of the files counted once")) :turn-id "t1"))
+      (frame)
+      (paint-model model (round-call 0 "d" "Count the lines"))
+      (let* ((rows (frame))
+             (bar (row-of " esc " rows)))
+        (is (row-of "Ran 9 commands" rows) "over a shorter round the run's title stays in the band")
+        (is (row-of "Count the lines" rows) "with the round under it")
+        (is (and bar (< (row-of "Count the lines" rows) bar)) "over the bar")
+        (paint-model model (nle::ingest-message-fact "assistant" "" :reasoning "**Done** counting" :turn-id "t1"))
+        (let ((rows (frame)))
+          (is (row-of "Ran 9 commands" rows) "and over a shorter thought")
+          (is (eql bar (row-of " esc " rows)) "which leaves the bar where it was"))))))
+
 (deftest a-finished-call-of-the-standing-round-keeps-its-output ()
   (let* ((args "{\"form\":\";; Tick twice\\n(progn (print 1) (print 2))\"}")
          (state (bg-state (bg-item-delta 0 "eval" args)
