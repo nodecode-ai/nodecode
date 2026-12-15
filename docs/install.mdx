@@ -168,6 +168,17 @@ Run `nodecode` to start. Next: [Quickstart](quickstart.mdx).
 </Mistake>
 </Mistakes>
 
+{/* source: .github/workflows/release.yml */}
+## Verify the download
+
+Every archive of a release from 0.1.24 on is attested with GitHub's build provenance: the sha256 of the file, the commit the release workflow built it from and the run that built it, signed by GitHub. With the [GitHub CLI](https://cli.github.com/) installed, and the archive in the folder you downloaded it to:
+
+```sh
+gh attestation verify nodecode-9608b582e-x86_64-linux.tar.gz --repo nodecode-ai/nodecode
+```
+
+It prints the name and sha256 of the file and `Verification succeeded!`, or exits non-zero when the archive is not the one the workflow attested. Releases up to 0.1.23 carry only the `.sha256` file beside the archive.
+
 {/* source: src/tools/install.sh */}
 ## Requirements
 
