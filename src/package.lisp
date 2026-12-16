@@ -467,7 +467,7 @@ renderer, the program loop.")
    #:keep-running
    ;; --- the shared operator config (provider.lisp): the one reader, the
    ;; one writer, and the model-facing pair over them ---
-   #:read-shared-config #:config-get #:config-set
+   #:read-shared-config #:config-get #:config-set #:retry-read
    ;; --- a failure below HTTP in words (provider.lisp): the one reading of
    ;; a refused port, a name not found, a TLS refusal, for any dialer ---
    #:transport-failure-label

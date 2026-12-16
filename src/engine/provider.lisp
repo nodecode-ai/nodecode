@@ -3312,23 +3312,33 @@ root that reach it."
                            ((secret-path-p (append keys above)) *redacted-secret*)
                            (t (redact-url-credentials leaf))))))
 
+(define-error config-read-error (error) (path diagnostic)
+  (:documentation "CONFIG-GET could not read the shared config file at PATH.")
+  (:report "the shared config does not read: ~a" diagnostic)
+  (:export))
+
 (defun config-get (&optional path)
   "The shared operator config (~/.nodecode/config.jsonc) at PATH -- a list
 of member keys from the root, or a single key -- as the eval snippet prints
 it: an object is a keyword plist, an array a vector, null :NULL; NIL when
-nothing is there."
+nothing is there. On CONFIG-READ-ERROR a handler can repair the file and
+invoke RETRY-READ to read it afresh."
   ;; No path is the whole document. A member named like a secret (*api_key,
   ;; *token, *secret, *password) reads as "[set]": the config is read here for
   ;; what it says, and a token is never echoed into a transcript. What follows
   ;; from that: a section read here cannot be written back whole -- CONFIG-SET
   ;; refuses the sentinel rather than spend the keys -- so change one member
-  ;; at a time, or :remove one. A config that does not parse signals with the
-  ;; parser's own text.
-  (multiple-value-bind (config error-text) (read-shared-config)
-    (when error-text
-      (error "the shared config does not read: ~a" error-text))
-    (let ((steps (config-path path config)))
-      (nlk:json-plist (redact-secrets (apply #'json-value config :any steps) steps)))))
+  ;; at a time, or :remove one.
+  (loop
+    (multiple-value-bind (config error-text) (read-shared-config)
+      (unless error-text
+        (let ((steps (config-path path config)))
+          (return (nlk:json-plist (redact-secrets (apply #'json-value config :any steps) steps)))))
+      (restart-case (error 'config-read-error :path *shared-config-path* :diagnostic error-text)
+        (retry-read ()
+          :report "Read the shared config again from disk."
+          ;; A repair need not have changed the file's size or write date.
+          (setf *shared-config-memo* nil))))))
 
 (defun config-set (path value)
   "Write VALUE into the shared operator config at PATH and answer the diff

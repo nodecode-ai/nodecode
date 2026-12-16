@@ -7642,6 +7642,32 @@ cloudflare-workers-ai's and databricks' do: one in the path, one the host.")
   (is (handler-case (progn (nle:config-set '("a") 1) nil)
         (error (e) (search "not writable" (princ-to-string e))))))
 
+(deftest config-get-reports-the-file-and-the-reader-diagnostic
+    (with-temp-shared-config ("{not json" path))
+  (let ((condition (signals-error nle:config-read-error (nle:config-get)))
+        (diagnostic (nth-value 1 (nle:read-shared-config))))
+    (when condition
+      (is (equal path (nle:config-read-error-path condition)))
+      (is (equal diagnostic (nle:config-read-error-diagnostic condition)))
+      (is (equal (format nil "the shared config does not read: ~a" diagnostic)
+                 (princ-to-string condition))))))
+
+(deftest config-get-can-retry-a-repaired-file
+    (with-temp-shared-config ("{\"goal\":{\"turns\":?}}" path))
+  ;; Keep the memo key identical: only RETRY-READ can dislodge the failure.
+  (set-file-times path 1000)
+  (let ((nle::*shared-config-memo* nil)
+        (repaired nil))
+    (flet ((repair (condition)
+             (unless repaired
+               (setf repaired t)
+               (overwrite-in-place (nle:config-read-error-path condition)
+                                   "{\"goal\":{\"turns\":3}}" 1000)
+               (invoke-restart (find-restart 'nle:retry-read condition)))))
+      (is (eql 3 (handler-bind ((nle:config-read-error #'repair))
+                   (nle:config-get '("goal" "turns")))))
+      (is repaired))))
+
 (deftest config-set-refuses-a-dotted-name-nothing-would-read ()
   ;; A model asked to raise goal.check_seconds wrote (config-set
   ;; "goal.check_seconds" 1920): one top-level member named with dots, which
