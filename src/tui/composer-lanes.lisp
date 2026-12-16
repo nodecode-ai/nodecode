@@ -51,20 +51,8 @@ holds; a new token asks for the lane's rows again."
       (ask-lane-rows model lane)))
   (lane-suggestion-rows token (cdr (assoc lane (chat-model-lane-rows model) :test #'string-equal))))
 
-;;; One fetcher per model at most: it fetches whichever lane was asked for
-;;; last, so a burst of tokens never queues a fetch per keystroke.
-
-(defvar *lane-asks* (make-hash-table :test #'eq)
-  "MODEL -> the lane its composer asked rows for last, not yet taken.")
-
-(defvar *lane-fetchers* (make-hash-table :test #'eq)
-  "The models whose lane fetcher is running.")
-
-(defvar *lane-results* (make-hash-table :test #'eq)
-  "MODEL -> ((LANE . ROWS) ...): fetches that answered and have not landed.")
-
-(defvar *lane-lock* (bt2:make-lock :name "composer-lanes")
-  "One lock for the three tables.")
+(defvar *lane-completions* (make-completion-queue "nodecode-composer-lanes" :key-test #'string-equal)
+  "Pending completion requests and answers from cell-provided lanes.")
 
 (defun fetch-lane-rows (model lane)
   "LANE's rows as MODEL's gateway answers them now, (TEXT . DETAIL) each."
@@ -74,37 +62,24 @@ holds; a new token asks for the lane's rows again."
         for text = (json-value row :text "text")
         when text collect (cons text (or (json-value row :string "detail") ""))))
 
-(defun hand-over-lane-rows (model lane rows)
+(defun hand-over-lane-rows (model lane rows &optional (queue *lane-completions*))
   "Leave LANE's ROWS for MODEL's next tick to land."
-  (bt2:with-lock-held (*lane-lock*)
-    (setf (gethash model *lane-results*)
-          (acons lane rows (remove lane (gethash model *lane-results*)
-                                   :key #'car :test #'string-equal)))))
+  (publish-completion queue model lane rows))
 
-(defun ask-lane-rows (model lane &aux (program (chat-model-program model)))
-  "Fetch LANE's rows for MODEL on the fetcher thread, starting it if none
-runs, and tick the loop when they land. NIL without a program."
-  (when program
-    (when (bt2:with-lock-held (*lane-lock*)
-            (setf (gethash model *lane-asks*) lane)
-            (unless (gethash model *lane-fetchers*)
-              (setf (gethash model *lane-fetchers*) t)))
-      (spawn "nodecode-composer-lanes"
-        (loop for asked = (bt2:with-lock-held (*lane-lock*)
-                            (or (prog1 (gethash model *lane-asks*) (remhash model *lane-asks*))
-                                (progn (remhash model *lane-fetchers*) nil)))
-              while asked
-              ;; A fetch that fails keeps the rows in hand: they are a preview.
-              do (with-handlers ((error () nil))
-                   (hand-over-lane-rows model asked (fetch-lane-rows model asked))
-                   (nlt:send program (nlt:make-tick-msg))))))
+(defun ask-lane-rows (model lane &aux (queue *lane-completions*))
+  "Fetch LANE's rows off-loop. A failure keeps the preview rows in hand."
+  (when (chat-model-program model)
+    (queue-completion queue model lane
+                      (lambda (model lane program)
+                        (with-handlers ((error () nil))
+                          (hand-over-lane-rows model lane (fetch-lane-rows model lane) queue)
+                          (nlt:send program (nlt:make-tick-msg)))))
     t))
 
 (defun land-lane-rows (model)
   "Install the lane rows fetched since the last frame into MODEL. => whether
 any landed."
-  (let ((landed (bt2:with-lock-held (*lane-lock*)
-                  (prog1 (gethash model *lane-results*) (remhash model *lane-results*)))))
+  (let ((landed (drain-completions *lane-completions* model)))
     (loop for (lane . rows) in (reverse landed)
           do (setf (chat-model-lane-rows model)
                    (acons lane rows (remove lane (chat-model-lane-rows model)

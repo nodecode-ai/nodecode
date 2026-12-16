@@ -134,39 +134,43 @@ was when that answer was made, else BODY, stored back under the fresh fields."
         editor.offset 0)
   (%editor-touch editor))
 
+(defun %editor-replace-range (editor r1 c1 r2 c2 parts &optional in-place)
+  "Replace the logical range with the nonempty list PARTS, returning the
+insertion end as (values ROW COL). Mutate PARTS, not the old text."
+  (let* ((head (subseq (aref editor.lines r1) 0 c1))
+         (tail (subseq (aref editor.lines r2) c2))
+         (last (last parts))
+         (col (+ (length (car last)) (if (eq last parts) c1 0))))
+    (if (eq last parts)
+        (setf (car parts) (concatenate 'string head (car parts) tail))
+        (setf (car parts) (concatenate 'string head (car parts))
+              (car last) (concatenate 'string (car last) tail)))
+    ;; A same-line splice has always reused its line vector.
+    (if in-place
+        (setf (aref editor.lines r1) (car parts))
+        (%editor-set-lines editor r1 (1+ r2) parts))
+    (%editor-touch editor)
+    (values (+ r1 (length parts) -1) col)))
+
 (defun editor-insert (editor text)
-  "Insert TEXT at the caret and leave the caret after it; a newline in TEXT
-splits the line."
-  ;; Trimmed to CHAR-LIMIT when one is set — the budget counts characters,
-  ;; newlines excluded. Marked text is replaced. => EDITOR.
+  "Replace the mark if present, then insert TEXT, leaving the caret after it."
   (editor-delete-selection editor)
   (let ((text (if (plusp editor.char-limit)
                   (let ((used (reduce #'+ editor.lines :key #'length)))
                     (subseq text 0 (min (length text) (max 0 (- editor.char-limit used)))))
                   text)))
     (when (plusp (length text))
-      ;; The caret's line becomes TEXT's lines, the text before the caret
-      ;; heading the first and the text after it closing the last.
-      (let* ((row editor.row)
-             (current (aref editor.lines row))
-             (tail (subseq current editor.col))
-             (parts (frame-lines text)))
-        (setf (first parts) (concatenate 'string (subseq current 0 editor.col) (first parts))
-              (car (last parts)) (concatenate 'string (car (last parts)) tail))
-        (%editor-set-lines editor row (1+ row) parts)
-        (setf editor.row (+ row (length parts) -1)
-              editor.col (- (length (car (last parts))) (length tail)))
-        (%editor-touch editor))))
+      (let ((row editor.row) (col editor.col))
+        (multiple-value-bind (row col) (%editor-replace-range editor row col row col (frame-lines text))
+          (setf editor.row row editor.col col)))))
   editor)
 
 ;;; --- deletion ------------------------------------------------------------
 
 (defun %editor-splice (editor start end &optional (text ""))
   "Replace characters START..END of the caret's line with TEXT."
-  (let ((line (%editor-current-line editor)))
-    (setf (aref editor.lines editor.row)
-          (concatenate 'string (subseq line 0 start) text (subseq line end))))
-  (%editor-touch editor))
+  (%editor-replace-range editor editor.row start editor.row end (list text) t)
+  editor)
 
 (defun editor-delete-before (editor count &aux (col editor.col) (start (max 0 (- col count))))
   "Delete the COUNT characters before the caret on its line, the caret at
@@ -288,12 +292,8 @@ marked."
   (multiple-value-bind (r1 c1 r2 c2) (editor-selection editor)
     (forget-editor-mark editor)
     (when r1
-      (%editor-set-lines editor r1 (1+ r2)
-                         (list (concatenate 'string (subseq (aref editor.lines r1) 0 c1)
-                                            (subseq (aref editor.lines r2) c2))))
-      (setf editor.row r1
-            editor.col c1)
-      (%editor-touch editor)
+      (%editor-replace-range editor r1 c1 r2 c2 (list ""))
+      (setf editor.row r1 editor.col c1)
       t)))
 
 ;;; --- visual rows ---------------------------------------------------------
@@ -346,24 +346,22 @@ inside the content. => the visual map."
         (max 0 (min offset (max 0 (- (length visuals) height)))))
   visuals)
 
-(defun editor-visible-lines (editor &aux (visuals (%editor-settle editor)))
-  "The visible rows, exactly EDITOR-HEIGHT strings: each visual row's text,
-blank past the content. Settles the window around the caret first."
-  (loop for i from 0 below (editor-height editor)
-        for vi = (+ editor.offset i)
+(defun %map-editor-window (editor fn &optional padding &aux (visuals (%editor-settle editor)))
+  "Call FN with (LINE START END LOGICAL-ROW Y) for every visible row,
+or collect PADDING where no text stands."
+  (loop for y below (editor-height editor) for vi from editor.offset
         collect (if (< vi (length visuals))
                     (destructuring-bind (row start end) (aref visuals vi)
-                      (subseq (aref editor.lines row) start end))
-                    "")))
+                      (funcall fn (aref editor.lines row) start end row y))
+                    padding)))
 
-(defun editor-visible-ranges (editor &aux (visuals (%editor-settle editor)))
-  "The visible rows as EDITOR-VISIBLE-LINES lays them out, each (LINE START
-END): the logical line it shows and the span of it; NIL past the content."
-  (loop for i from 0 below (editor-height editor)
-        for vi = (+ editor.offset i)
-        collect (when (< vi (length visuals))
-                  (destructuring-bind (row start end) (aref visuals vi)
-                    (list (aref editor.lines row) start end)))))
+(defun editor-visible-lines (editor)
+  "The settled window's text rows, with empty strings past content."
+  (%map-editor-window editor (nlk:lambda-ignoring (line start end row y) (subseq line start end)) ""))
+
+(defun editor-visible-ranges (editor)
+  "The same window as (LINE START END) spans, with NIL past content."
+  (%map-editor-window editor (nlk:lambda-ignoring (line start end row y) (list line start end))))
 
 (defun editor-hidden-lines (editor &aux (visuals (%editor-settle editor))
                                         (top editor.offset)
@@ -395,23 +393,17 @@ in display columns from the left edge, Y in rows from the top visible row."
       (values (text-display-width (subseq line start col)) y))))
 
 (defun editor-visible-marks (editor)
-  "=> ((Y FIRST LAST) ...): each visible row the mark covers, Y from the top
-visible row, FIRST and LAST the display columns of its first and last marked
-cell, inclusive."
+  "The mark's (Y FIRST LAST) cells in the settled window, both ends inclusive."
   (multiple-value-bind (r1 c1 r2 c2) (editor-selection editor)
     (when r1
-      (loop with visuals = (%editor-settle editor)
-            for y from 0 below (editor-height editor)
-            for vi = (+ editor.offset y)
-            while (< vi (length visuals))
-            nconc (destructuring-bind (row start end) (aref visuals vi)
-                    (let* ((line (aref editor.lines row))
-                           (from (max start (if (= row r1) c1 0)))
-                           (to (min end (if (= row r2) c2 (length line)))))
-                      (when (and (<= r1 row r2) (< from to))
-                        (let ((first (text-display-width (subseq line start from))))
-                          (list (list y first (+ first -1 (text-display-width
-                                                           (subseq line from to)))))))))))))
+      (delete nil
+              (%map-editor-window
+               editor (lambda (line start end row y)
+                        (let ((from (max start (if (= row r1) c1 0)))
+                              (to (min end (if (= row r2) c2 (length line)))))
+                          (when (and (<= r1 row r2) (< from to))
+                            (let ((first (text-display-width (subseq line start from))))
+                              (list y first (+ first -1 (text-display-width (subseq line from to)))))))))))))
 
 (defun editor-position-at (editor x y)
   "=> (ROW . COL): the place in the text the visible cell at display column X
@@ -509,10 +501,8 @@ moves."
            (cond ((< editor.col (length (aref editor.lines editor.row)))
                   (%editor-splice editor editor.col (1+ editor.col)))
                  ((< editor.row (1- (editor-line-count editor)))
-                  (%editor-set-lines editor editor.row (+ editor.row 2)
-                                     (list (concatenate 'string (aref editor.lines editor.row)
-                                                        (aref editor.lines (1+ editor.row)))))
-                  (%editor-touch editor))))
+                  (%editor-replace-range editor editor.row (length (%editor-current-line editor))
+                                         (1+ editor.row) 0 (list "")))))
           ;; Ctrl+J is the raw LF byte and Ctrl+M the raw CR byte: both are
           ;; the readline newline chord.
           ((or (eq key :enter) (and ctrl (or (chord #\m) (chord #\j))))

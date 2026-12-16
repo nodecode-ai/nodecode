@@ -190,6 +190,16 @@
   (is (equal (format nil "{\"a\": 1~c}" #\Page)
              (nlk::normalize-jsonc (format nil "{\"a\": 1,~c}" #\Page)))))
 
+(deftest normalize-jsonc-retains-the-original-string-when-clean ()
+  (let ((plain (copy-seq "{\"text\":\"/* not a comment */ and \\\"// neither\",\"data\":[1,2]}")))
+    (is (eq plain (nlk::normalize-jsonc plain)))))
+
+(deftest normalize-jsonc-edits-comments-on-either-side-of-a-comma ()
+  (let* ((quoted (shasht:write-json* "quote \" then // and /* */" :stream nil))
+         (source (format nil "[/* opening */~a /* before */,/* gone */ ~%2, /* x */ // y~% ]" quoted))
+         (expected (format nil "[~a , ~%2  ~% ]" quoted)))
+    (is (string= expected (nlk::normalize-jsonc source)))))
+
 (deftest normalize-jsonc-refuses-an-unterminated-block-comment ()
   (is (signals-error error (nlk::normalize-jsonc "{ /* never closed"))))
 

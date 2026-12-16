@@ -24,11 +24,6 @@
 (defun %gif-fail (control &rest arguments)
   (error 'gif-malformed :reason (apply #'format nil control arguments)))
 
-(declaim (inline %gif-u16))
-(defun %gif-u16 (data at)
-  (declare (type (simple-array (unsigned-byte 8) (*)) data) (type fixnum at))
-  (logior (aref data at) (ash (aref data (1+ at)) 8)))
-
 (defun %gif-sub-blocks (data pos end)
   "The data sub-blocks from POS in DATA, each a length byte and that many
 bytes, up to the empty one: => (values their bytes joined, the position past
@@ -123,7 +118,7 @@ for bytes it cannot read."
     (unless (and (>= end 13) (every (lambda (c i) (= (char-code c) (aref data i))) "GIF8" '(0 1 2 3))
                  (member (aref data 4) '(55 57)) (= (aref data 5) 97))
       (%gif-fail "its bytes do not open a GIF"))
-    (let ((screen-width (%gif-u16 data 6)) (screen-height (%gif-u16 data 8))
+    (let ((screen-width (image-uint data 6 2 t)) (screen-height (image-uint data 8 2 t))
           (pos 13) (transparent nil))
       (flet ((palette (flags what)
                ;; the palette FLAGS say follows at POS, read past; NIL when there is none
@@ -146,8 +141,8 @@ for bytes it cannot read."
                  (setf pos (nth-value 1 (%gif-sub-blocks data pos end)))))
               (#x2C
                (when (> (+ pos 10) end) (%gif-fail "its first frame's descriptor is cut short"))
-               (let* ((left (%gif-u16 data pos)) (top (%gif-u16 data (+ pos 2)))
-                      (width (%gif-u16 data (+ pos 4))) (height (%gif-u16 data (+ pos 6)))
+               (let* ((left (image-uint data pos 2 t)) (top (image-uint data (+ pos 2) 2 t))
+                      (width (image-uint data (+ pos 4) 2 t)) (height (image-uint data (+ pos 6) 2 t))
                       (flags (aref data (+ pos 8)))
                       (canvas-width (max screen-width (+ left width)))
                       (canvas-height (max screen-height (+ top height))))
@@ -203,11 +198,4 @@ CANVAS-WIDTH CANVAS-HEIGHT CHANNELS)."
     (values out canvas-width canvas-height channels)))
 
 (defun gif-pixels (octets)
-  "OCTETS, a GIF, its first frame decoded to RGB or RGBA PIXELS for
-FIT-IMAGE: *IMAGE-DECODERS*'s image/gif. Signals IMAGE-UNFIT, saying why,
-for bytes it cannot read -- and for any other error inside the decoder, so a
-file no one foresaw costs the picture, never the turn."
-  (handler-case (multiple-value-bind (data width height channels) (gif-decode octets)
-                  (%make-pixels width height channels data))
-    (error (e)
-      (error 'image-unfit :reason (format nil "the GIF does not decode here: ~a" e)))))
+  (decode-pixel-image #'gif-decode octets "GIF"))

@@ -79,6 +79,14 @@
   (let ((facts (classify "{\"connection\": {\"host\": \"db.example.test\", \"port\": 5432}}")))
     (is (null (fact-ids facts :mcp)) "and neither is an agent's own config")))
 
+(deftest import-mcp-classification-is-all-or-nothing ()
+  (let ((facts (classify "{\"mcpServers\": {\"one\": {\"command\": \"tool\"},
+                                              \"two\": {\"command\": \"tool\", \"unrelated\": true}}}")))
+    (is (null (fact-ids facts :mcp)) "the first plausible server cannot claim a mixed map"))
+  (let ((facts (classify "{\"mcp\": {\"one\": {\"command\": \"tool\"},
+                                      \"two\": {\"url\": \"https://two.example.test\"}}}")))
+    (is (equal '("one" "two") (fact-ids facts :mcp)))))
+
 (deftest import-shape-reads-a-model-pick-however-it-is-written ()
   (flet ((pick (text)
            (let ((fact (first (remove :model (classify text) :key #'nik:fact-kind :test-not #'eq))))

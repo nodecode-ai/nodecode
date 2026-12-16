@@ -1012,12 +1012,16 @@ so a streamed item and its durable fact are one row, never two."
        (t (gateway-append-fact st event)))
       log-position)
      verdict)))
-(defun frames-events (frames)
-  "The events canonical accumulated FRAMES carry, oldest first."
-  (coerce (loop for frame across (if (vectorp frames) frames #())
-                for event = (and (hash-table-p frame) (gethash "event" frame))
-                when event collect event)
-          'vector))
+(defun frames-events (frames &optional (tail #()))
+  "Events in FRAMES, oldest first, followed by TAIL (a preview's newer
+pages and live events). Build the appendable history in one allocation."
+  (let* ((frames (if (vectorp frames) frames #()))
+         (events (make-array (+ (length frames) (length tail)) :adjustable t :fill-pointer 0)))
+    (loop for frame across frames
+          for event = (and (hash-table-p frame) (gethash "event" frame))
+          when event do (vector-push event events))
+    (loop for event across tail do (vector-push event events))
+    events))
 
 (defun fold-events (events &optional (state (initial-chat-state))
                     &aux (*folding-replay-p* t))

@@ -284,33 +284,23 @@ One table, so a tone cannot reach the palette with its overlay forgotten.")
 it text stands on is the light one."
   (< (relative-luminance rgb) 0.2d0))
 
+(defun first-legible-blend (foreground background grounds first target)
+  (loop for percent from first to 100
+        for candidate = (blend-rgb foreground background percent)
+        when (every (lambda (ground) (>= (contrast-ratio-x100 candidate ground) target)) grounds)
+          return candidate))
+
 (defun dim-color (foreground background &optional (grounds (list background)))
-  "Deepest blend of FOREGROUND toward BACKGROUND still clearing the contrast
-floor on every one of GROUNDS. Tones already at or below the floor return
-unchanged (Zig dimColor)."
-  ;; The Zig floor is 4.50:1 contrast, the strongest wash a 50% blend.
-  ;; BLEND-RGB counts the foreground's share where Zig's dimColor counts
-  ;; the background's, so the walk runs from half toward the tone. If it
-  ;; followed Zig's count, it would go deeper instead, and a tone whose
-  ;; half blend missed the floor would not dim at all.
-  (let ((target (reduce #'min grounds :initial-value 450
-                                      :key (lambda (ground) (contrast-ratio-x100 foreground ground)))))
-    (loop for percent from 50 to 100
-          for candidate = (blend-rgb foreground background percent)
-          when (every (lambda (ground) (>= (contrast-ratio-x100 candidate ground) target)) grounds)
-            return candidate)))
+  "Deepest blend toward BACKGROUND, no more than half, with the contrast
+each of GROUNDS had before or 4.50:1, whichever is lower."
+  (first-legible-blend foreground background grounds 50
+                       (reduce #'min grounds :initial-value 450
+                               :key (lambda (ground) (contrast-ratio-x100 foreground ground)))))
 
 (defun legible-rgb (color grounds toward)
-  "COLOR, or the least blend of it toward TOWARD that clears 4.50:1 contrast
-on every one of GROUNDS; TOWARD itself when no blend does."
-  ;; The floor DIM-COLOR dims down to, applied from below: a palette tone that
-  ;; starts under it is lifted just enough.
-  (loop for percent from 0 to 100
-        for candidate = (blend-rgb toward color percent)
-        when (every (lambda (ground) (>= (contrast-ratio-x100 candidate ground) 450))
-                    (remove nil grounds))
-          return candidate
-        finally (return toward)))
+  "COLOR, or its least blend toward TOWARD clearing 4.50:1 on GROUNDS;
+TOWARD itself when nothing clears."
+  (or (first-legible-blend toward color (remove nil grounds) 0 450) toward))
 
 ;;; SEG-RENDER dims through this on every painted frame, and DIM-COLOR walks
 ;;; up to fifty contrast probes (double-float EXPT per channel) per miss — a
@@ -865,6 +855,13 @@ its canvas and input-surface policy in the dumped image.")
 ;;; keys name snake fields, "error" names error_color, unknown keys are
 ;;; silently ignored (config.zig applyThemeColor).
 
+(defun theme-document-rows (text)
+  "The decoded themes entries. Shape checks for each entry belong to its reader."
+  (let ((root (nlk:decode-json (nlk::normalize-jsonc text))))
+    (unless (hash-table-p root)
+      (error "themes document root is not an object"))
+    (gethash "themes" root)))
+
 (defun theme-colors-for-name (name &key (bundled *bundled-themes-json*)
                                         (user nil))
   "The resolved color table for theme NAME: every matching entry in the
@@ -916,27 +913,24 @@ order (config.zig themeColorsForName)."
       ;; Every theme a document names NAME overlays in turn; a document without a
       ;; "themes" array matches nothing (config.zig applyThemeDocumentColors).
       (dolist (document (remove nil (list bundled user)))
-        (let ((root (nlk:decode-json (nlk::normalize-jsonc document))))
-          (unless (hash-table-p root)
-            (error "themes document root is not an object"))
-          (when-let (themes (gethash "themes" root))
-            (unless (and (vectorp themes) (not (stringp themes)))
-              (error "themes document \"themes\" is not an array"))
-            (loop for theme across themes
-                  do (unless (hash-table-p theme)
-                       (error "themes document entry is not an object"))
-                     (let ((theme-name (or (json-value theme :string "name")
-                                           (error "themes document entry has no name"))))
-                       (when (string= theme-name name)
-                         (setf matched t)
-                         (multiple-value-bind (transparent present)
-                             (gethash "transparent-background" theme)
-                           (when present
-                             (unless (member transparent '(t nil))
-                               (error "theme transparent-background is a boolean: ~s" transparent))
-                             (setf (gethash :transparent-background colors) transparent)))
-                         (when-let (object (json-value theme :object "colors"))
-                           (overlay object)))))))))
+        (when-let (themes (theme-document-rows document))
+          (unless (and (vectorp themes) (not (stringp themes)))
+            (error "themes document \"themes\" is not an array"))
+          (loop for theme across themes
+                do (unless (hash-table-p theme)
+                     (error "themes document entry is not an object"))
+                   (let ((theme-name (or (json-value theme :string "name")
+                                         (error "themes document entry has no name"))))
+                     (when (string= theme-name name)
+                       (setf matched t)
+                       (multiple-value-bind (transparent present)
+                           (gethash "transparent-background" theme)
+                         (when present
+                           (unless (member transparent '(t nil))
+                             (error "theme transparent-background is a boolean: ~s" transparent))
+                           (setf (gethash :transparent-background colors) transparent)))
+                       (when-let (object (json-value theme :object "colors"))
+                         (overlay object))))))))
     (unless matched
       (error "theme ~s not found in any themes document" name))
     colors))
@@ -946,13 +940,10 @@ order (config.zig themeColorsForName)."
 (config.zig themeCatalogFromDocuments)."
   (dolist (text (list *bundled-themes-json* user) (nreverse names))
     (when text
-      (let ((root (nlk:decode-json (nlk::normalize-jsonc text))))
-        (unless (hash-table-p root)
-          (error "themes document root is not an object"))
-        (loop for theme across (or (gethash "themes" root) #())
-              for name = (gethash "name" theme)
-              when (and (json-value name :text) (not (member name names :test #'string=)))
-                do (push name names))))))
+      (loop for theme across (or (theme-document-rows text) #())
+            for name = (gethash "name" theme)
+            when (and (json-value name :text) (not (member name names :test #'string=)))
+              do (push name names)))))
 
 ;;; --- an answer's two hues ---------------------------------------------------
 ;;; Every colour an answer adds is solved rather than picked: a hue, a
@@ -981,23 +972,27 @@ order (config.zig themeColorsForName)."
                   (/ d (- 1 (abs (- (* 2 l) 1))))
                   l)))))
 
-(defun solved-lightness (hue saturation target canvas &optional (lighter (dark-rgb-p canvas)))
-  "The lightness at which HUE at SATURATION stands TARGET:1 off CANVAS, on
-the side of it LIGHTER says: lighter than it, or darker. Unsaid, the side
-away from the canvas: lighter on a dark one. A target past that side's end
-solves to the end."
-  ;; A probe on the other side of the canvas is never far enough, however far
-  ;; it stands: near a low target both ends of the scale clear it.
+(defun theme-bisection (probes upper-p)
+  "The bounds on the transition where UPPER-P begins to hold over [0,1]."
   (loop with lo = 0d0 and hi = 1d0
-        repeat 40
-        do (let* ((mid (/ (+ lo hi) 2))
-                  (rgb (hsl-rgb hue saturation mid))
-                  (far (and (eq lighter (> (relative-luminance rgb) (relative-luminance canvas)))
-                            (>= (contrast-ratio rgb canvas) target))))
-             (if (eq lighter far)
-                 (setf hi mid)
-                 (setf lo mid)))
-        finally (return (if lighter hi lo))))
+        repeat probes
+        do (let ((mid (/ (+ lo hi) 2)))
+             (if (funcall upper-p mid) (setf hi mid) (setf lo mid)))
+        finally (return (values lo hi))))
+
+(defun solved-lightness (hue saturation target canvas &optional (lighter (dark-rgb-p canvas)))
+  "Lightness at which HUE and SATURATION reach TARGET:1 on LIGHTER's side
+of CANVAS, or the endpoint when that contrast cannot be reached."
+  (multiple-value-bind (lo hi)
+      (theme-bisection
+       40 (lambda (mid)
+            (let* ((rgb (hsl-rgb hue saturation mid))
+                   ;; A probe across the canvas doesn't count, even if
+                   ;; its contrast already clears the target.
+                   (far (and (eq lighter (> (relative-luminance rgb) (relative-luminance canvas)))
+                             (>= (contrast-ratio rgb canvas) target))))
+              (eq lighter far))))
+    (if lighter hi lo)))
 
 (defparameter +answer-ladder+
   '((:head 10d0 0.626d0) (:code 8d0 0.52d0) (:marks 6d0 0.4d0) (:id 4.7d0 0.3d0) (:lines 2.7d0 0.24d0))
@@ -1072,17 +1067,12 @@ strong accent, and LINK, its links' blue, on CANVAS."
 ;;; the theme turns onto that canvas, as far off it as it stood off the
 ;;; theme's own; what derives from those colours derives on it too.
 
-(defun washed-rgb (pole paper target &aux (lo 0d0) (hi 1d0))
+(defun washed-rgb (pole paper target)
   "PAPER washed toward POLE just far enough to stand TARGET:1 off it: POLE
 itself when nothing short of it does."
   (flet ((wash (share)
            (mapcar (lambda (p c) (round (+ (* share p) (* (- 1 share) c)))) pole paper)))
-    (loop repeat 30
-          do (let ((mid (/ (+ lo hi) 2)))
-               (if (>= (contrast-ratio (wash mid) paper) target)
-                   (setf hi mid)
-                   (setf lo mid))))
-    (wash hi)))
+    (wash (nth-value 1 (theme-bisection 30 (lambda (mid) (>= (contrast-ratio (wash mid) paper) target)))))))
 
 (defun turned-rgb (rgb from to ink)
   "RGB, drawn on canvas FROM with INK for its text, turned onto canvas TO:

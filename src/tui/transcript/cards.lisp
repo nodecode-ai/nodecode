@@ -574,6 +574,10 @@ mark: its metadata says `bare'."
   (and (transcript-row-p row) (eq :system-notice (transcript-row-kind row))
        (json-value (transcript-row-metadata row) :boolean "bare")))
 
+(defun image-card-llines (row width)
+  (when-let (image (row-image-plist row))
+    (cons (image-card-title-lline image row) (image-band-llines image row width))))
+
 (defun row-llines (row width)
   "The logical lines for ROW under the Zig row-chrome table."
   (unless (redundant-finish-divider-p row)
@@ -616,7 +620,7 @@ mark: its metadata says `bare'."
                               ;; A marker-only excerpt has no Markdown body to preview.
                               (body (or (first (markdown-llines (subseq raw start stop) :shadow t))
                                         (make-lline :tone :muted :italic t)))
-                              (prefix (lline-text (append-title-detail (title-phrases-lline (list (list "Think" "" nil nil))) ""))))
+                              (prefix (lline-text (verb-detail-lline "Think" ""))))
                          (list (copy-with lline body
                                  :text (concatenate 'string prefix
                                                     (if (lline-rule body) "─" (lline-text body)))
@@ -654,14 +658,12 @@ mark: its metadata says `bare'."
                                           (or row.error-p (row-load-errors row)
                                               (member row.tool-status '("stopped" "exited" "background") :test #'equal)))
                                  (tool-output-llines row width))
-                               (when-let (image (row-image-plist row))
-                                 (cons (image-card-title-lline image row) (image-band-llines image row width))))))
+                               (image-card-llines row width))))
                 ((and (eq *tool-detail* :standard) (not (detail-open-p (tool-row-expand-key row))))
                  (cons (tool-summary-lline row)
                        (fork-tree-llines row width :indent (- *transcript-detail-column*
                                                               (nth-value 2 (body-gutter :prose))))))
-                ((when-let (image (row-image-plist row))
-                   (cons (image-card-title-lline image row) (image-band-llines image row width))))
+                ((image-card-llines row width))
                 (t
                  (append (if (eq *tool-detail* :standard)
                              (cons (tool-summary-lline row) (opened-call-llines row))
@@ -670,11 +672,10 @@ mark: its metadata says `bare'."
                          (tool-output-llines row width)))))
              (:system-notice
               (if-let (summary (row-notice-summary row))
-                (let ((title (title-phrases-lline (list (list (json-value summary :string "name") "" nil nil))
-                                                  :verb-tone :success)))
-                  (append-title-detail title (json-value summary :text "comment"))
-                  (cons title (when (detail-open-p row)
-                                (system-notice-llines (trim-block-text row.text) nil))))
+                (cons (verb-detail-lline (json-value summary :string "name")
+                                         (json-value summary :text "comment") :success)
+                      (when (detail-open-p row)
+                        (system-notice-llines (trim-block-text row.text) nil)))
                 (let ((text (trim-block-text row.text)))
                   (if-let (label (row-notice-label row))
                     ;; A labelled notice's line: the label bold in the label lane where
@@ -861,6 +862,21 @@ row's previous render.")
 last render: the painted row each opens on, counted from the row's first, and
 the fact drawn there.")
 
+(defun noted-image-bands (row body width &key listed)
+  "Record image offsets relative to a card or its listed call. A listing
+may end with an exec block, not a logical line. Only a changed listing can
+invalidate a memoized card; the card also clears bands when images disappear."
+  (when (or (some (lambda (line) (and (lline-p line) line.image)) body)
+            (and (not listed) (row-image-bands row)))
+    (let ((bands (loop with at = 0
+                       for line in body while (lline-p line)
+                       when line.image collect (cons at line.image)
+                       do (incf at (length (lline-render line width))))))
+      (unless (and listed (equal bands (row-image-bands row)))
+        (setf (row-image-bands row) bands)
+        (when listed (forget-row-display-cache row)))))
+  body)
+
 (defun row-body-llines (row width)
   "ROW's logical lines at WIDTH, EQ-stable across renders (the ROW-LLINES-CACHE),
 its inline image bands noted for the placement (IMAGE-BAND-COVERING)."
@@ -875,13 +891,7 @@ its inline image bands noted for the placement (IMAGE-BAND-COVERING)."
                             for new in (row-llines-with-eviction row width)
                             for old = (pop prev)
                             collect (if (and old (lline-content-equal new old)) old new)))))
-    (when (or (find-if #'lline-image llines) (row-image-bands row))
-      (setf (row-image-bands row)
-            (loop with at = 0
-                  for line in llines
-                  when line.image collect (cons at line.image)
-                  do (incf at (length (lline-render line width))))))
-    llines))
+    (noted-image-bands row llines width)))
 
 (defun visible-transcript-state (model &aux (preview (chat-model-transcript-preview model)))
   "The state the transcript projects this frame: an open dialog's preview

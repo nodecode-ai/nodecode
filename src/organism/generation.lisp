@@ -793,20 +793,20 @@ KEEPS (FOLDER-KEEPS) come with a folder whose repository holds both
 revisions; HISTORY shares its touched-path reads."
   ;; A row moved when its identity did (ROW-IDENTITY): what a seal compares,
   ;; so a restoring commit that names an older tree is no move.
-  (multiple-value-bind (from-version from-rows) (generation-self from)
-    (multiple-value-bind (to-version to-rows) (generation-self to)
-      (append
-       (when (and from-version to-version (not (equal from-version to-version)))
-         (list (list :change :binary :from from-version :to to-version)))
-       (loop for name in (sort (distinct (mapcar (lambda (row) (getf row :name))
-                                                 (append from-rows to-rows)))
-                               #'string<)
-             for before = (row-named name from-rows)
-             for after = (row-named name to-rows)
-             nconc (cond ((null before) (list (list :change :added :row after)))
-                         ((null after) (list (list :change :removed :row before)))
-                         ((equal (row-identity before) (row-identity after)) nil)
-                         (t (list (row-move before after history)))))))))
+  (bind (((from-version from-rows) (generation-self from))
+         ((to-version to-rows) (generation-self to))
+         (names (distinct (loop for row in (append from-rows to-rows) collect (getf row :name)))))
+    (append
+     (when (and from-version to-version (not (equal from-version to-version)))
+       (list (list :change :binary :from from-version :to to-version)))
+     (loop for name in (sort names #'string<)
+           for before = (row-named name from-rows)
+           for after = (row-named name to-rows)
+           when (cond ((null before) (list :change :added :row after))
+                      ((null after) (list :change :removed :row before))
+                      ((not (equal (row-identity before) (row-identity after)))
+                       (row-move before after history)))
+             collect it))))
 
 (defun row-move (before after &optional history &aux (from (getf before :revision))
                                                      (to (getf after :revision)))
@@ -844,7 +844,7 @@ between the two revisions."
   (and (uiop:string-prefix-p "restored generation " subject)
        (parse-integer subject :start (length "restored generation ") :junk-allowed t)))
 
-(defun generation-parts (changes builtin &aux (parts '()) (groups '()))
+(defun generation-parts (changes builtin &aux parts moves)
   "CHANGES, what moved into one generation (GENERATION-CHANGES), as the parts
 its history says: (:binary FROM TO); (:added NAME ORIGIN), (:removed NAME
 ORIGIN); a layer's (:keeps NAME KEEPS), or (:restored N NAME) when they are a
@@ -860,8 +860,7 @@ TO)."
            (keeps (getf change :keeps)))
       (case (getf change :change)
         (:binary (push (list :binary (getf change :from) (getf change :to)) parts))
-        (:added (push (list :added name (getf row :origin)) parts))
-        (:removed (push (list :removed name (getf row :origin)) parts))
+        ((:added :removed) (push (list (getf change :change) name (getf row :origin)) parts))
         (:moved
          (cond ((equal (getf before :revision) (getf row :revision))
                 (push (list :edits name) parts))
@@ -869,14 +868,14 @@ TO)."
                 (push (let ((restored (some (lambda (keep) (restored-number (getf keep :subject))) keeps)))
                         (if restored (list :restored restored name) (list :keeps name keeps)))
                       parts))
-               (t (let* ((key (list (getf row :origin) (short-revision (getf before :revision))
-                                    (short-revision (getf row :revision))))
-                         (group (assoc key groups :test #'equal)))
-                    (if group (push name (cdr group)) (push (list key name) groups)))))))))
-  (loop for ((origin from to) . names) in (reverse groups)
+               (t (push (cons (list (getf row :origin) (short-revision (getf before :revision))
+                                    (short-revision (getf row :revision)))
+                              name)
+                        moves)))))))
+  (loop for ((origin from to) . names) in (ordered-groups (nreverse moves) #'car #'cdr)
         do (push (if (some (lambda (name) (member name builtin :test #'equal)) names)
                      (list :builtin (length names) origin from to)
-                     (list :moved (reverse names) origin from to))
+                     (list :moved names origin from to))
                  parts))
   (nreverse parts))
 
@@ -887,15 +886,11 @@ TO)."
         when (find-if (lambda (part) (member (first part) verbs)) parts) return kind
         finally (return "edits")))
 
-(defun parts-session (parts &aux (counts '()))
-  "The session most of the keeps in PARTS were signed by, or NIL."
-  (dolist (part parts)
-    (when (eq :keeps (first part))
-      (dolist (keep (third part))
-        (when-let (session (keep-session (getf keep :subject)))
-          (let ((entry (assoc session counts :test #'equal)))
-            (if entry (incf (cdr entry)) (push (cons session 1) counts)))))))
-  (car (first (stable-sort (nreverse counts) #'> :key #'cdr))))
+(defun parts-session (parts)
+  "The session most keeps in PARTS were signed by, first on ties, or NIL."
+  (let ((sessions (loop for (verb nil keeps) in parts when (eq verb :keeps)
+                        append (loop for keep in keeps when (keep-session (getf keep :subject)) collect it))))
+    (caar (stable-sort (ordered-groups sessions #'identity) #'> :key #'length))))
 
 (defun session-words (session-id title-of)
   "Where keeps of SESSION-ID were made, in words, its title read by TITLE-OF."
@@ -1173,8 +1168,7 @@ discarding them mends it."
 (defun stays-lines (steps)
   "The folders of STEPS a checkout holds, one line a checkout: they stay."
   (loop with stays = (remove :stays steps :key #'first :test-not #'eq)
-        for checkout in (distinct (mapcar #'third stays))
-        for names = (loop for (nil name where) in stays when (equal where checkout) collect name)
+        for (checkout . names) in (ordered-groups stays #'third #'second)
         collect (format nil "~a stay~:[s~;~] where the checkout at ~a has ~:[it~;them~]: ~
                              a restore never moves a checkout"
                         (names-text names) (rest names) (home-abbreviated checkout) (rest names))))

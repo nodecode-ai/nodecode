@@ -480,6 +480,11 @@ exit 0~%" ,report ,score))
         :before (list :name "nl" :kind "layer" :origin "own" :revision before)
         :keeps (mapcar (lambda (subject) (list :sha "abc1234" :subject subject)) keeps)))
 
+(deftest generation-keeps-first-session-on-a-tie ()
+  (let ((parts (nlk::generation-parts (list (layer-move '("a — session two" "b — session one"
+                                                        "c — session one" "d — session two"))) nil)))
+    (is (equal "two" (nlk::parts-session parts)))))
+
 (deftest the-history-folds-each-act-into-one-change-in-words ()
   ;; One session's keeps within the hour are one change; a restore's commit
   ;; reads as going back; nodecode moving alone is marked as such; the first

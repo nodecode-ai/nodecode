@@ -741,14 +741,11 @@ setting. => whether a page holds it."
   "Read what the release the organism runs changed, off the loop and apart
 from the sheet's one call at a time: the organism asks the release host for
 it, and a change made meanwhile waits on nothing."
-  (off-loop model
-            (lambda () (gateway-model-http-call model :get "/api/gateway/release" nil))
-            (lambda (model answer)
-              (if (not (eq settings (chat-model-dialog model)))
-                  :quiet
-                  (progn (setf settings.release answer)
-                         (settings-rebuild model settings)
-                         t)))))
+  (sheet-off-loop model settings
+                  (lambda () (gateway-model-http-call model :get "/api/gateway/release" nil))
+                  (lambda (model answer)
+                    (setf settings.release answer)
+                    (settings-rebuild model settings))))
 
 (defun settings-landed (model settings setting answer)
   "A write's ANSWER: the sections it says, and `Saved' with when it applies,
@@ -1401,11 +1398,9 @@ or NIL."
     (let ((top-line (max 0 (min settings.pane-top (1- focus-line)))))
       (setf top-line (min focus-line (max top-line (- last rows -1)))
             settings.pane-top top-line)
-      (loop for i from 0 below rows
-            for line = (nth (+ top-line i) lines)
-            for r = (+ top i)
-            while line
-            do (let* ((kind (first line))
+      (map-sheet-window lines top-line top rows
+        (lambda (line r)
+          (let* ((kind (first line))
                       (block (case kind
                                ((:row :control :change) (third line))
                                ((:doc :said :pick) (car (last line)))))
@@ -1490,7 +1485,7 @@ or NIL."
                         (sheet-hit settings r (- px 2) (max (+ px 2) (- end used))
                                       (focus-setting-action index))
                         (sheet-hit settings r (- px 2) (+ px pw 2) nil
-                                   :hover (hover-setting-action index))))))))
+                                   :hover (hover-setting-action index)))))))))
       (paint-scroll-marks canvas (+ px pw 1) top (+ top rows -1) top-line rows (length lines) ground))
     cursor))
 
@@ -1559,11 +1554,9 @@ reads as the tab the pane hangs from."
          (offset (max 0 (min settings.rail-top (1- item)) (- item rows -1))))
     (setf offset (min offset (max 0 (- (length entries) rows)))
           settings.rail-top offset)
-    (loop for i from 0 below rows
-          for entry = (nth (+ offset i) entries)
-          for r = (+ top i)
-          while entry
-          do (case (first entry)
+    (map-sheet-window entries offset top rows
+      (lambda (entry r)
+        (case (first entry)
                (:gap)
                (:head (canvas-put canvas 3 r (second entry) (sheet-ink :muted :ground rail)))
                (t
@@ -1579,7 +1572,7 @@ reads as the tab the pane hangs from."
                                              :ground ground :bold on))
                    (section-mark canvas (- width 3) r part ground on)
                    (sheet-hit settings r 0 width (open-section-action index)
-                              :hover (hover-section-action index))))))
+                              :hover (hover-section-action index)))))))
     (paint-scroll-marks canvas (- width 2) top (+ top rows -1) offset rows (length entries) rail)))
 
 (defun settings-failed-lines (settings width)

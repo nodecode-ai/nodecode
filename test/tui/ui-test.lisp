@@ -5432,6 +5432,18 @@ and the DELIVERY its handler declares."
     (is-shape path (pathname-name "nodecode-ephemeral-4242" "named by the process")
       (pathname-type "db") (pathname-directory (pathname-directory (uiop:temporary-directory))))))
 
+(deftest launch-help-and-child-ownership-keep-their-priority ()
+  ;; Help wins before a delegated verb, but the delegated verb owns its tail.
+  (is (equal '(:help "gateway") (second (launch-plan "--version" "--help" "gateway" "logs"))))
+  (is (equal '(:profile ("list" "--help")) (second (launch-plan "profiles" "list" "--help"))))
+  ;; UI owns its tail without refusing an earlier --store, unlike update.
+  (is (equal '(nil (:ui ("fixture")) nil "/tmp/fixture.sqlite" nil nil nil)
+             (launch-plan "--store" "/tmp/fixture.sqlite" "ui" "fixture")))
+  (is (search "update is a command of its own"
+              (launch-refusal "--store" "/tmp/fixture.sqlite" "update" "stable")))
+  ;; RPC's session id can begin with @, unlike resume's.
+  (is (equal '(:rpc "@fixture" 0) (second (launch-plan "rpc" "@fixture" "--cursor" "0")))))
+
 ;;; --- a recorded exchange rests on its own divider ---------------------------
 
 (deftest recorded-exchange-rests-on-a-recorded-divider ()

@@ -53,6 +53,20 @@
     (is (equal (list #\UPPER_HALF_BLOCK '(:fg #x0a0b0c) :keep) (aref (aref grid 1) 0)) "a last odd row over the cell's own ground")
     (is (null (aref (aref grid 1) 1)) "both clear: the cell is left alone")))
 
+(deftest block-grid-keeps-foreground-and-background-caches-separate ()
+  ;; Identical blocks share their conversions, but foreground and background
+  ;; have different SGR text for the same RGB.
+  (let* ((pixel #x40404a)
+         (asked nil)
+         (grid (nlt:half-block-grid (make-array 8 :initial-element pixel) 2 4
+                                    (lambda (color fg)
+                                      (push (list color fg) asked)
+                                      (if fg "ink" "ground")))))
+    (is (equal (list (list pixel t) (list pixel nil)) (reverse asked)))
+    (is (every (lambda (row)
+                 (every (lambda (cell) (equal (list #\UPPER_HALF_BLOCK "ink" "ground") cell)) row))
+               grid))))
+
 (deftest octants-and-sextants-are-unicode-s-own-patterns ()
   ;; Every octant mask draws: the block elements, Unicode's run from
   ;; U+1CD00 (BLOCK OCTANT-3 first, -2345678 last), and the eight kept in

@@ -176,7 +176,7 @@ EXIT-WAKE-MESSAGE, or calls from another provider after a mid-turn switch).")
          ;; text, then the terminal finish part.
          :close-order (:tools :reasoning :text)
          ;; The GenAI finishReason in the chat vocabulary (gen_ai.zig:772).
-         :finish-reason (let ((tool-calls-p (lane-assembly-tool-buffers asm)))
+         :finish-reason (let ((tool-calls-p asm.tool-buffers))
                           (cond ((null finish-raw) (and tool-calls-p "tool_calls"))
                                 ((equal finish-raw "STOP") (if tool-calls-p "tool_calls" "stop"))
                                 ((equal finish-raw "MAX_TOKENS") "length")
@@ -193,19 +193,15 @@ EXIT-WAKE-MESSAGE, or calls from another provider after a mid-turn switch).")
   ;; contract, and a [DONE] sentinel is a silent no-op.
   (:endpoint (google-stream-url config.endpoint config.model)
    :require-done nil)
-  ;; Counts land as they arrive; the raw prompt count refolds input every frame.
-  (let ((accum (lane-assembly-usage asm)))
-    (loop for (slot key) in '((output-tokens "candidatesTokenCount")
-                              (total-tokens "totalTokenCount")
-                              (reasoning-tokens "thoughtsTokenCount")
-                              (cached-input-tokens "cachedContentTokenCount"))
-          for reported = (json-value frame :integer "usageMetadata" key)
-          when reported do (setf (slot-value accum slot) reported))
-    (setf raw-prompt (or (json-value frame :integer "usageMetadata" "promptTokenCount")
-                         raw-prompt))
-    (when raw-prompt
-      (setf accum.input-tokens
-            (max 0 (- raw-prompt (or accum.cached-input-tokens 0))))))
+  ;; Refold raw prompt whenever either side of the split arrives.
+  (when-let (usage (json-value frame :object "usageMetadata"))
+    (flet ((count-of (key) (json-value usage :integer key)))
+      (setf raw-prompt (or (count-of "promptTokenCount") raw-prompt))
+      (merge-usage-counts asm.usage :input raw-prompt :inclusive-p t
+                                    :output (count-of "candidatesTokenCount")
+                                    :total (count-of "totalTokenCount")
+                                    :reasoning (count-of "thoughtsTokenCount")
+                                    :cached (count-of "cachedContentTokenCount"))))
   (loop for candidate across (json-array frame "candidates")
         when (hash-table-p candidate) do
     (loop for part across (json-array candidate "content" "parts")
@@ -235,13 +231,9 @@ EXIT-WAKE-MESSAGE, or calls from another provider after a mid-turn switch).")
            (let ((args (gethash "args" fc))
                  (id (format nil "tool-~d" tool-counter)))
              (when signature (setf (gethash id signatures) signature))
-             (open-tool-buffer
-              asm tool-counter
-              :id id
-              :name (or (json-value fc :string "name") "")
-              :arguments (cond
-                           ((hash-table-p args) (encode-json-object args))
-                           ((eq args :null) "null")
-                           (t "{}")))
+             (open-tool-buffer asm tool-counter :id id :name (json-value fc :string "name")
+                               :arguments (cond ((hash-table-p args) (encode-json-object args))
+                                                ((eq args :null) "null")
+                                                (t "{}")))
              (incf tool-counter))))))
     (setf finish-raw (or (json-value candidate :string "finishReason") finish-raw))))

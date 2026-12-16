@@ -573,17 +573,18 @@ for a row that is no tool call, or a tool that module has no words for."
       (setf (row-load-errors row) (append (row-load-errors row) (list text)))
       t)))
 
+(defun displayed-tool-status (row)
+  "A shell-load error overrides the tool's own status on every card."
+  (if (row-load-errors row) "error" row.tool-status))
+
 (defun tool-failure-text (row)
   "A tool's status suffix plus its explicit error code; shell-load errors remain live-only."
   ;; Only a code the result carries rides the word: without this, a stand-in
   ;; `EVAL-FAILED' behind `failed' would say the same thing twice.
-  (let* ((shell-error (row-load-errors row))
-         (status (if shell-error "error" (transcript-row-tool-status row)))
-         (code (and (equal "eval" (transcript-row-tool-name row))
-                    (if shell-error "SHELL-LOAD-FAILED"
-                        (json-value (transcript-row-metadata row) :text "error" "code")))))
-    (format nil "~a~@[ [~a]~]"
-            (tool-status-text status (row-exit-document row)) code)))
+  (let ((code (when (equal "eval" row.tool-name)
+                (if (row-load-errors row) "SHELL-LOAD-FAILED"
+                    (json-value row.metadata :text "error" "code")))))
+    (format nil "~a~@[ [~a]~]" (tool-status-text (displayed-tool-status row) (row-exit-document row)) code)))
 
 (defun exit-end (exited &optional words)
   "EXEC-END of EXITED, an exit's document -- with WORDS, EXEC-END-WORDS."
@@ -629,9 +630,7 @@ last line."
                        (t (list (make-lline :text (substitute #\Space #\Newline command)
                                             :tone :syntax-function
                                             :spans (command-token-spans command)))))))
-    (append-status-text (car (last llines))
-                        (if (row-load-errors row) "error" row.tool-status)
-                        status-text
+    (append-status-text (car (last llines)) (displayed-tool-status row) status-text
                         (json-value row.metadata :object "background_shell"))
     llines))
 
@@ -703,6 +702,10 @@ Compact labels hang under their detail; compound activity titles keep their layo
         (setf (lline-hang line) hang))))
   line)
 
+(defun verb-detail-lline (verb detail &optional (tone :tool))
+  "A single action and its muted detail, aligned like a compound title."
+  (append-title-detail (title-phrases-lline (list (list verb "" nil nil)) :verb-tone tone) detail))
+
 (defun append-status-text (title status status-text &optional exited)
   "Write STATUS-TEXT onto TITLE's end, spanned in the tone the tool STATUS
 earns — :danger for an error or for a call that ran on in the background and
@@ -772,17 +775,14 @@ none (a search, a play) is a tool call."
       (and (member name *shell-tool-names* :test #'equal) t)
       (and (tool-argument-text row.tool-args +tool-command-keys+) t)))
 
-(defun tool-summary-lline (row)
-  "The tool's own identity, note and status, even when its result includes
-edits; a call no words name, its name and what it was handed."
-  (let* ((name (or (json-value row.tool-name :text) "…"))
-         (title (title-phrases-lline (list (list (if (equal name "eval") "Eval" name) "" nil nil))))
-         (summary (or (tool-summary-words row) (tool-arguments-detail row.tool-args))))
-    (append-title-detail title summary)
-    (append-status-text title (if (row-load-errors row) "error" row.tool-status)
-                        (tool-failure-text row)
-                        (row-exit-document row))
-    title))
+(defun append-tool-status (line row)
+  (append-status-text line (displayed-tool-status row) (tool-failure-text row) (row-exit-document row)))
+
+(defun tool-summary-lline (row &aux (name (or (json-value row.tool-name :text) "…")))
+  "The tool identity, note and status even for an edit or a call with no words."
+  (append-tool-status (verb-detail-lline (if (equal name "eval") "Eval" name)
+                                        (or (tool-summary-words row) (tool-arguments-detail row.tool-args)))
+                      row))
 
 (defun fork-tree-llines (row width &key (indent 0))
   "Call ROW's forks, one line each on the rails /sessions draws, while the
@@ -836,9 +836,8 @@ line of its answer. NIL for a call that forked nothing."
                       (clip-lline line width))))))
 
 (defun tool-header-llines (row &aux (activity (row-activity row))
-                                    (status (if (row-load-errors row) "error" row.tool-status))
-                                    (exited (json-value row.metadata :object "background_shell"))
-                                    (status-text (tool-failure-text row)))
+                                    (open (detail-open-p (tool-row-expand-key row)))
+                                    (status (displayed-tool-status row)))
   "The tool card's header."
   ;; A call this image has words for (ROW-ACTIVITY) is titled by them, its
   ;; commands stand under the title while the title could not carry them
@@ -847,30 +846,26 @@ line of its answer. NIL for a call that forked nothing."
   ;; tool with no words keeps its name and raw arguments.
   (if (null activity)
       (if (tool-note row)
-          (append (list (tool-summary-lline row))
-                  (when (detail-open-p (tool-row-expand-key row))
-                    (tool-command-llines row)))
-          (tool-command-llines row :status-text status-text))
-      (let* ((title (if (activity-code-title-p activity)
-                        (make-lline :text activity.head :tone :syntax-function
-                                    :spans (command-token-spans activity.head))
-                        (if (activity-entries activity)
-                            (title-phrases-lline
-                             (activity-entries-phrases (activity-entries activity)
-                                                      :running (member status '("running" "background")
-                                                                       :test #'equal)))
-                            (tool-summary-lline row)))))
-        (when (activity-entries activity)
-          (append-title-detail title (tool-note row)))
-        ;; A code title has no entries (ACTIVITY-CODE-TITLE-P), so either arm, never both.
-        (when (or (activity-entries activity) (activity-code-title-p activity))
-          (append-status-text title status status-text exited))
+          (cons (tool-summary-lline row) (when open (tool-command-llines row)))
+          (tool-command-llines row :status-text (tool-failure-text row)))
+      (let* ((code (activity-code-title-p activity))
+             (entries (activity-entries activity))
+             (title (cond (code (make-lline :text activity.head :tone :syntax-function
+                                            :spans (command-token-spans activity.head)))
+                          (entries (title-phrases-lline
+                                    (activity-entries-phrases entries
+                                      :running (member status '("running" "background") :test #'equal))))
+                          (t (tool-summary-lline row)))))
+        (when entries (append-title-detail title (tool-note row)))
+        (when (or entries code)
+          (append-status-text title status (tool-failure-text row)
+                              (json-value row.metadata :object "background_shell")))
         (append-row-diff-stats title row)
         (append
          (list title)
          ;; `$ <command>' lines for the commands a closed card's title could not carry whole.
-         (when (and (not (detail-open-p (tool-row-expand-key row))) (eq :command activity.family))
-           (loop for (kind source) in (activity-entries activity)
+         (when (and (not open) (eq :command activity.family))
+           (loop for (kind source) in entries
                  when (and (eq :command kind) (stringp source) (plusp (length (nlk:trimmed source)))
                            (not (search source title.text)))
                    ;; The `$ ' line is the source's first line, trimmed — the head
@@ -879,13 +874,10 @@ line of its answer. NIL for a call that forked nothing."
                    ;; painted row cannot jump.
                    collect (make-lline :text (format nil "$ ~a" (nlk:trimmed (substitute #\Space #\Tab (first-line source))))
                                        :tone :muted :dim t :role :tool-cont)))
-         (when (detail-open-p (tool-row-expand-key row))
+         (when open
            (let ((snippet (tool-command-llines row)))
              ;; A one-line snippet already stands as its own title.
-             (unless (and (activity-code-title-p activity)
-                          (= 1 (length snippet))
-                          (equal (lline-text (first snippet))
-                                 activity.head))
+             (unless (and code (= 1 (length snippet)) (equal (lline-text (first snippet)) activity.head))
                (mapcar (lambda (line) (copy-with lline line :role :tool-cont :dim t))
                        snippet))))))))
 

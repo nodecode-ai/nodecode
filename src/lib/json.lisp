@@ -842,86 +842,38 @@ none."
                     (jsonc-refuse "unterminated block comment at ~a" index)))))))
 
 (defun normalize-jsonc (source)
-  "SOURCE as strict JSON: // and /* */ comments stripped and trailing commas
-dropped, both string-aware (config.zig normalizeJsonc)."
-  ;; One scanner for every JSONC document this image reads -- the operator
-  ;; config and the themes documents -- because a second copy is a second
-  ;; string/escape state machine to keep in step. Those rules live in
-  ;; JSONC-STRING-END and JSONC-COMMENT-END above; what stays here is the
-  ;; transduction only, which is why this function has no in-string state of
-  ;; its own and copies each string as one span.
-  ;;
-  ;; The comma is decided against the normalized text rather than against
-  ;; SOURCE: a comma is held back until the next significant character
-  ;; arrives, so a comment sitting between a trailing comma and its closer
-  ;; still lets the comma go. #\Page counts as whitespace while a comma is
-  ;; held.
-  (let ((n (length source))
-        (dirty nil))
-    (declare (type string source)
-             (type fixnum n))
-    ;; Fast zero-allocation pass: return SOURCE untouched when it carries no
-    ;; comments and no trailing commas, while still enforcing unterminated
-    ;; string and comment refusals.
-    (loop with i of-type fixnum = 0
-          with comma-pending = nil
-          while (< i n)
-          for character = (char source i)
-          do (cond
-               ((and (char= character #\/) (jsonc-comment-end source i n))
-                (setf dirty t)
-                (return))
-               ((jsonc-space-p character)
-                (incf i))
-               ((char= character #\,)
-                (setf comma-pending t)
-                (incf i))
-               ((and comma-pending (or (char= character #\}) (char= character #\])))
-                (setf dirty t)
-                (return))
-               ((char= character #\")
-                (setf comma-pending nil
-                      i (jsonc-string-end source i n)))
-               (t
-                (setf comma-pending nil)
-                (incf i))))
-    (unless dirty
-      (return-from normalize-jsonc source))
-    (with-output-to-string (out)
-      (let ((i 0)
-            (comma-pending nil)
-            (gap (make-array 32 :element-type 'character :adjustable t :fill-pointer 0)))
-        (declare (type fixnum i))
-        (flet ((flush (closed)
-                 ;; A held comma rides out unless the container closed on it;
-                 ;; the whitespace it was holding always does.
-                 (when comma-pending
-                   (unless closed (write-char #\, out))
-                   (when (plusp (fill-pointer gap))
-                     (write-string gap out)
-                     (setf (fill-pointer gap) 0))
-                   (setf comma-pending nil))))
-          (loop while (< i n)
-                for character = (char source i)
-                for comment = (and (char= character #\/) (jsonc-comment-end source i n))
-                do (let ((next (1+ i)))
-                     (cond
-                       (comment (setf next comment))
-                       ((jsonc-space-p character)
-                        (if comma-pending
-                            (vector-push-extend character gap)
-                            (write-char character out)))
-                       ((char= character #\,)
-                        (flush nil)
-                        (setf comma-pending t))
-                       (t
-                        (flush (or (char= character #\}) (char= character #\])))
-                        (when (char= character #\") (setf next (jsonc-string-end source i n)))
-                        (write-string source out :start i :end next)))
-                     (setf i next)))
-          ;; Nothing significant followed: the comma is data, not punctuation,
-          ;; and the parser downstream is the one that gets to refuse it.
-          (flush nil))))))
+  "Strip JSONC comments and trailing commas without rewriting strings or whitespace."
+  (let ((n (length source)) (from 0) out comma comments)
+    (labels ((drop-span (start end)
+               (unless out (setf out (make-string-output-stream)))
+               (write-string source out :start from :end start)
+               (setf from end))
+             (settle-comma (trailing-p)
+               (when trailing-p (drop-span comma (1+ comma)))
+               ;; Comments after a pending comma are edited in source order,
+               ;; after deciding if the comma itself goes.
+               (loop for (start . end) in (nreverse comments) do (drop-span start end))
+               (setf comma nil comments nil)))
+      (loop with i of-type fixnum = 0
+            while (< i n)
+            for ch = (char source i)
+            for comment = (and (char= ch #\/) (jsonc-comment-end source i n))
+            do (cond
+                 (comment
+                  (if comma (push (cons i comment) comments) (drop-span i comment))
+                  (setf i comment))
+                 ((jsonc-space-p ch) (incf i))
+                 (t
+                  (when comma (settle-comma (find ch "}]")))
+                  (case ch
+                    (#\, (setf comma i) (incf i))
+                    (#\" (setf i (jsonc-string-end source i n)))
+                    (t (incf i))))))
+      (when comma (settle-comma nil))
+      ;; The strict input path still returns the original object, with no copy.
+      (if out
+          (progn (write-string source out :start from) (get-output-stream-string out))
+          source))))
 
 ;;; --- the JSONC edit side ----------------------------------------------------
 ;;; Setting one member of an operator-owned document, every other byte

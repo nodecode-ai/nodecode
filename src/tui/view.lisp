@@ -179,18 +179,15 @@ in the rows shown."
              (cut (cons top bottom)))
         (when (< top bottom)
           (or (cdr (assoc cut (raster-entry-images entry) :test #'equal))
-              (let ((image (if (eq protocol :sixel)
-                               (nlt:make-terminal-image
-                                :protocol :sixel :width tw :height (- bottom top)
-                                :columns (ceiling tw cw) :rows (ceiling (- bottom top) ch)
-                                :data (nlt:sixel-data (raster-entry-indices entry)
-                                                      (raster-entry-palette entry)
-                                                      tw (- bottom top) :top top))
+              (let* ((height (- bottom top))
+                     (data (if (eq protocol :sixel)
+                               (nlt:sixel-data (raster-entry-indices entry)
+                                               (raster-entry-palette entry) tw height :top top)
                                (let ((grid (raster-entry-grid entry)))
-                                 (nlt:make-terminal-image
-                                  :protocol :blocks :width tw :height (- bottom top)
-                                  :columns (ceiling tw cw) :rows (ceiling (- bottom top) ch)
-                                  :data (subseq grid (floor top ch) (min (length grid) (ceiling bottom ch))))))))
+                                 (subseq grid (floor top ch) (min (length grid) (ceiling bottom ch))))))
+                     (image (nlt:make-terminal-image :protocol (if (eq protocol :sixel) :sixel :blocks)
+                                                    :width tw :height height :data data
+                                                    :columns (ceiling tw cw) :rows (ceiling height ch))))
                 ;; A band scrolling into view asks for one cut a row: the last
                 ;; few are kept, never every one it passed through.
                 (setf (raster-entry-images entry)

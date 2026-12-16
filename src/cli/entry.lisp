@@ -516,6 +516,20 @@ read one line alike."
                          (t t))))))
     (values request args)))
 
+(defparameter +launch-tail-verbs+
+  '(:add :profile :secrets :sandbox :gateway :update :web :generations :rollback :snapshot :snapshots)
+  "Standalone children that own their trailing words. UI also owns its
+tail but can follow launch flags; the standalone children cannot.")
+
+(defun launch-head-answer (args &aux topic help version)
+  "An early help or version answer, before a command that reads its own."
+  (loop for word in args for name = (launch-name word *launch-verbs*)
+        do (unless topic (setf topic name))
+        until (member name '("profile" "gateway" "help") :test #'equal)
+        do (when (nlk:help-flag-p word) (setf help t))
+           (when (equal word "--version") (setf version t)))
+  (cond (help (list :help topic)) (version (list :version))))
+
 (defun parse-launch-arguments (args &aux (profile nil) (prompt nil))
   "ARGS, the executable's command line, as the launch plan: (values SERVE
 CHILD SESSION-ID STORE-PATH EPHEMERAL SETUP PROFILE PRISTINE LAUNCH)."
@@ -566,20 +580,16 @@ CHILD SESSION-ID STORE-PATH EPHEMERAL SETUP PROFILE PRISTINE LAUNCH)."
                                                 value))
                           (setf profile value))
                    else collect arg))
-  (let ((head (subseq args 0 (position-if (lambda (word)
-                                            (member (launch-name word *launch-verbs*)
-                                                    '("profile" "gateway" "help")
-                                                    :test #'equal))
-                                          args))))
-    (when-let (child (cond ((some #'nlk:help-flag-p head)
-                            (list :help (some (lambda (word) (launch-name word *launch-verbs*))
-                                              args)))
-                           ((member "--version" head :test #'string=) (list :version))))
-      (return-from parse-launch-arguments (values nil child nil nil nil nil profile nil nil))))
+  (when-let (answer (launch-head-answer args))
+    (return-from parse-launch-arguments (values nil answer nil nil nil nil profile nil nil)))
   (let (session-id store-path serve child ephemeral setup pristine target prompt-file files images)
-    (flet ((value-for (refusal)
-             ;; The word a flag or a verb takes, or REFUSAL when the line ends first.
-             (or (pop args) (launch-usage-error refusal))))
+    (flet ((value-for (refusal) (or (pop args) (launch-usage-error refusal)))
+           (take-session (&optional allow-at &aux (word (first args)))
+             ;; A command is never a session id. Only resume reserves @FILE.
+             (when (and word (not (uiop:string-prefix-p "-" word))
+                        (or allow-at (not (char= (char word 0) #\@)))
+                        (not (launch-name word *launch-verbs*)))
+               (pop args))))
       (loop while args
             for arg = (pop args)
             for name = (launch-name arg *launch-verbs* *launch-options*)
@@ -619,8 +629,8 @@ CHILD SESSION-ID STORE-PATH EPHEMERAL SETUP PROFILE PRISTINE LAUNCH)."
                  ((string= name "setup") (setf setup t))
                  ((string= name "import")
                   (multiple-value-setq (setup args) (import-request args)))
-                 ((string= name "trial") (setf child (list :trial)))
-                 ((string= name "warm") (setf child (list :warm)))
+                 ((member name '("trial" "warm" "acp") :test #'string=)
+                  (setf child (list (intern (string-upcase name) :keyword))))
                  ((string= name "warm-dump")
                   (setf child (list :warm-dump (value-for "warm-dump needs a PATH"))))
                  ;; SESSION-ID is the id the line names, :PICK for a bare
@@ -632,37 +642,22 @@ CHILD SESSION-ID STORE-PATH EPHEMERAL SETUP PROFILE PRISTINE LAUNCH)."
                  ((member name '("resume" "--continue") :test #'string=)
                   (when session-id
                     (launch-usage-error "a launch opens one session: nodecode resume [SESSION-ID], or nodecode -c"))
-                  (setf session-id
-                        (cond ((string= name "--continue") :continue)
-                              ((let ((word (first args)))
-                                 (and word (not (uiop:string-prefix-p "-" word))
-                                      (not (char= (char word 0) #\@))
-                                      (not (launch-name word *launch-verbs*))))
-                               (pop args))
-                              (t :pick))))
+                  (setf session-id (if (string= name "--continue") :continue (or (take-session) :pick))))
                  ;; (:rpc SESSION-ID CURSOR): the session a program's commands go
                  ;; to when they name none, NIL for a fresh one, and the log
                  ;; position it resumes past. A command word after it is never
                  ;; a session id: `rpc serve' is refused.
                  ((string= name "rpc")
-                  (let* ((word (first args))
-                         (session (and word (not (uiop:string-prefix-p "-" word))
-                                       (not (launch-name word *launch-verbs*))
-                                       (pop args)))
+                  (let* ((session (take-session t))
                          (cursor (when (equal (first args) "--cursor")
                                    (pop args)
                                    (let ((value (value-for "--cursor needs N, the newest cursor read")))
                                      (or (ignore-errors (parse-integer value))
-                                         (launch-usage-error "--cursor takes a log position, not ~s"
-                                                             value))))))
+                                         (launch-usage-error "--cursor takes a log position, not ~s" value))))))
                     (when (and cursor (or (null session) (minusp cursor)))
                       (launch-usage-error "--cursor resumes a session past a log position: ~
                                              nodecode rpc SESSION-ID --cursor N"))
                     (setf child (list :rpc session cursor))))
-                 ;; (:acp): an ACP client's agent on stdio, its sessions
-                 ;; the client's to open.
-                 ((string= name "acp")
-                  (setf child (list :acp)))
                  ;; `gateway setup [CHANNEL]' is the shell, opened straight on
                  ;; the channel's setup sheet; `gateway setup --help' is the
                  ;; gateway verbs' help, like every verb's.
@@ -690,10 +685,8 @@ CHILD SESSION-ID STORE-PATH EPHEMERAL SETUP PROFILE PRISTINE LAUNCH)."
                  ;; and the launch parser has no business reading them — the
                  ;; verbs the operating system answers, which run before any
                  ;; folder loads, print, and exit.
-                 ((member name '("add" "profile" "secrets" "sandbox" "gateway" "update" "web" "ui" "generations" "rollback" "snapshot" "snapshots")
-                          :test #'string=)
-                  (setf child (list (intern (string-upcase name) :keyword) args)
-                        args nil))
+                 ((or (string= name "ui") (member name +launch-tail-verbs+ :test #'string-equal))
+                  (setf child (list (intern (string-upcase name) :keyword) args) args nil))
                  ((string= name "help")
                   (let ((word (pop args)))
                     (setf child (list* :help
@@ -730,18 +723,17 @@ CHILD SESSION-ID STORE-PATH EPHEMERAL SETUP PROFILE PRISTINE LAUNCH)."
     (setf files (nreverse files))
     (when (and prompt prompt-file)
       (launch-usage-error "a launch sends one first prompt: -- PROMPT or --prompt-file FILE"))
-    (when (or target prompt prompt-file files)
-      (when (or serve child)
-        (launch-usage-error "~a is the shell's: nodecode [-p NAME] [--provider P] [--model M] [--effort E] [@FILE...] -- PROMPT"
-                            (cond (target (format nil "--~(~a~)" (first target)))
-                                  (prompt-file "--prompt-file")
-                                  (files (format nil "@~a" (first files)))
-                                  (t "a first prompt"))))
-      (when (and target session-id)
-        (launch-usage-error "resume keeps the model ~a began on: /models in the shell picks another"
-                            (if (stringp session-id) session-id "the session")))
-      (when (and (eq session-id :pick) (or prompt prompt-file files))
-        (launch-usage-error "a bare resume opens the picker, and a first prompt needs its session: nodecode resume SESSION-ID -- PROMPT, or nodecode -c -- PROMPT")))
+    (cond ((and (or target prompt prompt-file files) (or serve child))
+           (launch-usage-error "~a is the shell's: nodecode [-p NAME] [--provider P] [--model M] [--effort E] [@FILE...] -- PROMPT"
+                               (cond (target (format nil "--~(~a~)" (first target)))
+                                     (prompt-file "--prompt-file")
+                                     (files (format nil "@~a" (first files)))
+                                     (t "a first prompt"))))
+          ((and target session-id)
+           (launch-usage-error "resume keeps the model ~a began on: /models in the shell picks another"
+                               (if (stringp session-id) session-id "the session")))
+          ((and (eq session-id :pick) (or prompt prompt-file files))
+           (launch-usage-error "a bare resume opens the picker, and a first prompt needs its session: nodecode resume SESSION-ID -- PROMPT, or nodecode -c -- PROMPT")))
     ;; Read now, before anything boots: a prompt that cannot be had stops
     ;; the launch here, with nothing started.
     (when prompt-file
@@ -772,8 +764,8 @@ CHILD SESSION-ID STORE-PATH EPHEMERAL SETUP PROFILE PRISTINE LAUNCH)."
       (launch-usage-error "~(~a~) is a command of its own: nodecode [-p NAME] ~:*~(~a~) ~a"
                           (first child)
                           (nlk:verb-arguments (nlk:find-verb (string-downcase (first child)) *launch-verbs*))))
-    (when (and child (member (first child) '(:login :machine-link :add :profile :secrets :sandbox :gateway :update :web :generations :rollback :snapshot :snapshots))
-               (or serve session-id store-path ephemeral setup))
+    (when (and (or serve session-id store-path ephemeral setup)
+               (or (member (first child) +launch-tail-verbs+) (member (first child) '(:login :machine-link))))
       (launch-usage-error "~a is a command of its own: nodecode [-p NAME] ~:*~a ..."
                           (substitute #\Space #\- (string-downcase (first child)))))
     (values serve child session-id store-path ephemeral setup profile pristine

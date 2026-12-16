@@ -47,47 +47,42 @@ has no session running."
       (maphash (lambda (id started) (setf (gethash id table) started)) next))
     (values table moved)))
 
-(defun refresh-sessions-dialog (model &key tick &aux (dialog model.dialog))
-  "Draw an open /sessions picker again over the running-session table: the
-directory rows re-laid from the fold, the running ones wearing the live
-spinner and their clock, the age column re-read at the paint, and the
-highlight reseated on the session it held."
-  ;; On a TICK the paint lands only
-  ;; when the spinner has moved to its next frame — the frame clock's own quantum
-  ;; (STATUS-MARK) — so a dialog over a directory of settled sessions costs the
-  ;; clock nothing, and the elapsed second rides the same paint.
-  ;;
-  ;; A box holding a query shows the gateway's conversation hits instead of
-  ;; the directory: those rows are not a listing and carry no live column, so
-  ;; this declines and leaves them as they are. => T when the rows were drawn
-  ;; again.
-  (when (and (picker-dialog-p dialog) (eq dialog.kind :sessions))
-    (let ((state (gethash dialog *session-search*)))
-      ;; A dialog whose directory read is still out holds no fold to lay
-      ;; again: its rows are the read's to produce.
-      (when (and state (getf state :fold) (string= "" (string-trim " " dialog.search)))
-        (let* ((activity (session-activity-table model))
-               (now-ms (iso-8601-ms (nlk::iso-now)))
-               (frame (and (plusp (hash-table-count activity))
-                           (floor now-ms *status-running-frame-ms*))))
-          (unless (and tick (equal frame (getf state :activity-frame)))
-            (let ((seat (picker-highlighted-value dialog)))
-              (setf (getf state :activity-frame) frame
-                    ;; The age column is a clock too: re-read it as the rows
-                    ;; are laid again, or a dialog left open says just now
-                    ;; hours later.
-                    (sessions-fold-now-ms (getf state :fold)) now-ms
-                    dialog.rows
-                    (sessions-fold-rows (getf state :fold) activity)
-                    ;; The running count's spinner turns with the rows'.
-                    dialog.context
-                    (sessions-dialog-context (getf state :fold) activity))
-              (picker-reseat-selection dialog seat)
-              ;; A tick's own frame repaints the chrome it asked for; the
-              ;; rest of the time nothing else would.
-              (when (and (not tick) model.band)
-                (render-state model))
-              t)))))))
+(defvar *session-search* (make-hash-table :test #'eq :weakness :key)
+  "Open /sessions dialog -> :FOLD (directory), :STAGED (box and :STAGED-AT),
+:FIRED (in-flight query), :ROWS-QUERY (what is shown) and :ACTIVITY-FRAME.")
+
+(defun sessions-state (dialog)
+  (and (picker-dialog-p dialog) (eq dialog.kind :sessions)
+       (gethash dialog *session-search*)))
+
+(defun sessions-listed-fold (dialog &optional (state (sessions-state dialog)))
+  "The fold available to arrows and activity. A pending directory has no
+fold yet, and conversation hits have neither branches nor a live column."
+  (and state (string= "" (string-trim " " dialog.search)) (getf state :fold)))
+
+(defun draw-sessions-directory (dialog fold activity)
+  "Draw the rows and their running count from the same snapshot."
+  (setf dialog.rows (sessions-fold-rows fold activity)
+        dialog.context (sessions-dialog-context fold activity)))
+
+(defun refresh-sessions-dialog (model &key tick &aux (dialog model.dialog)
+                                                   (state (sessions-state dialog)))
+  "Reseat the selection after live activity moves. Settled rows owe no tick;
+the elapsed time and the age column ride the spinner's own frame."
+  (when-let (fold (sessions-listed-fold dialog state))
+    (let* ((activity (session-activity-table model))
+           (now-ms (iso-8601-ms (nlk::iso-now)))
+           (frame (and (plusp (hash-table-count activity))
+                       (floor now-ms *status-running-frame-ms*))))
+      (unless (and tick (equal frame (getf state :activity-frame)))
+        (let ((seat (picker-highlighted-value dialog)))
+          (setf (getf state :activity-frame) frame
+                (sessions-fold-now-ms fold) now-ms)
+          (draw-sessions-directory dialog fold activity)
+          (picker-reseat-selection dialog seat))
+        ;; Ticks already repaint the chrome.
+        (when (and (not tick) model.band) (render-state model))
+        t))))
 
 (defun running-elapsed-ms (started now-ms &aux (started-ms (iso-8601-ms started)))
   "Milliseconds STARTED — the ISO stamp a running turn's own durable fact
@@ -149,34 +144,20 @@ left out, as the web page leaves it, and counts as no fork."
     (make-sessions-fold :entries entries :by-id by-id
                         :children children :now-ms now-ms)))
 
-(defun session-picker-descendant-starts (children activity)
-  "The running turns projected up their fork chains: id -> the ISO start of
-the newest turn running anywhere UNDER it, for every session in ENTRIES
-that is not running itself but has a running descendant — a fork or a spawn
-at any depth."
-  ;; A collapsed parent hides its branch whole, so this is how `▸ parent' says
-  ;; that something inside it is live without the operator opening it
-  ;; (SESSION-PICKER-ROW's dimmed mark). The walk reads the parent links off
-  ;; CHILDREN, the listing's own PARENT_ID edges (SESSION-PICKER-INDEX), so a
-  ;; listing a LIMIT cut short stops where its rows stop instead of inventing
-  ;; ancestry, and a cycle ends at the first repeat. NIL or empty ACTIVITY is
-  ;; no ancestors. => the table.
-  (let ((table (make-hash-table :test #'equal)))
-    (when (and activity (plusp (hash-table-count activity)))
-      (let ((parent (make-hash-table :test #'equal)))
-        (maphash (lambda (up kids) (dolist (kid kids) (setf (gethash kid parent) up))) children)
-        (loop for id being the hash-keys of activity using (hash-value started)
-              do (let ((seen (make-hash-table :test #'equal)))
-                   (loop for up = (gethash id parent) then (gethash up parent)
-                         while (and (stringp up) (not (gethash up seen)))
-                         do (setf (gethash up seen) t)
-                            (let ((held (gethash up table)))
-                              (when (or (null held) (string< held started))
-                                (setf (gethash up table) started))))))
-        ;; A session running its own turn wears the live mark, never the dim
-        ;; one: its own start is the clock its row paints.
-        (loop for id being the hash-keys of activity do (remhash id table))))
-    table))
+(defun session-picker-descendant-starts (by-id activity &aux (table (make-hash-table :test #'equal)))
+  "For each settled ancestor, the newest start in its branch, even if folded.
+Walk the listing's own parent links: a missing parent ends the branch."
+  (when activity
+    (loop for id being the hash-keys of activity using (hash-value started)
+          ;; A start already propagated to UP reached its parents too. This
+          ;; also stops a cycle without a separate seen table per live turn.
+          do (loop for up = (sessions-fold-parent by-id id) then (sessions-fold-parent by-id up)
+                   for held = (gethash up table)
+                   while (and up (or (null held) (string< held started)))
+                   do (setf (gethash up table) started)))
+    ;; A session running its own turn wears its own clock, never a dim one.
+    (loop for id being the hash-keys of activity do (remhash id table)))
+  table)
 
 (defun session-local-day (stamp &aux (ms (if (stringp stamp) (iso-8601-ms stamp) stamp)))
   "The local date STAMP -- an ISO instant, or epoch milliseconds -- falls on
@@ -202,7 +183,7 @@ It names the day and is never chosen; a rule runs from it to the edge."
                             :tone :scrollbar-rail))))
     row))
 
-(defun session-picker-rows (entries children open now-ms &optional activity)
+(defun session-picker-rows (entries children open now-ms &optional activity (by-id (session-picker-index entries)))
   "The sessions dialog's rows: the listing's own fork tree
 (SESSION-TREE-ORDER), laid out again from the wire ENTRIES with the dialog's
 fold — a session's forks are drawn only while its id is in OPEN, so a
@@ -213,37 +194,32 @@ actually on screen — under a heading for each day the sessions moved on."
   ;; (SESSION-PICKER-ROW's clock and spinner); NIL draws a directory of
   ;; settled rows. A fork lists under its session's day, whatever day it moved
   ;; on itself: the day is a top-level row's. => picker rows, in drawing order.
-  (let ((underway (session-picker-descendant-starts children activity))
-        (day nil)
-        (rows '()))
+  (let ((underway (session-picker-descendant-starts by-id activity))
+        (day nil) (heading nil) (rows '()))
     (loop for row in (nlk:session-tree-order
                       (mapcar #'session-picker-entry entries)
                       :expanded (lambda (id) (and (gethash id open) t)))
           for id = (getf row :id)
-          for kids = (gethash id children)
-          do (when (zerop (or (getf row :depth) 0))
-               (let ((moved (session-local-day (getf row :updated-at))))
-                 (when (and moved (not (equal moved day)))
-                   (setf day moved)
-                   (push (session-day-heading day now-ms) rows))))
-             (push (session-picker-row row now-ms
-                                       :children (and kids (length kids))
-                                       :day day
-                                       :started-at (and activity
-                                                        (gethash id activity))
+          for folder = (session-picker-directory by-id id)
+          for moved = (and (zerop (getf row :depth)) (session-local-day (getf row :updated-at)))
+          do (when (and moved (not (equal moved day)))
+               (setf day moved heading (session-day-heading day now-ms))
+               (push heading rows))
+             ;; A folder tab keeps only the day headings containing its rows.
+             (when heading (pushnew folder (day-heading-folders heading) :test #'equal))
+             (push (session-picker-row row now-ms :day day :folder folder
+                                       :children (length (gethash id children))
+                                       :started-at (and activity (gethash id activity))
                                        :descendant-started-at (gethash id underway))
                    rows))
     (nreverse rows)))
 
-(defun session-picker-prefix (row updated-at now-ms &key (field :label) (offset 0) prefix)
-  "Prefix ROW with PREFIX when non-NIL, otherwise its relative update age,
-muted by the shared picker renderer."
-  ;; A search's rows: its hits and the names that answer the query.
-  (prefix-picker-row row (or prefix
-                             (if (iso-8601-ms updated-at)
-                                 (relative-age-label updated-at now-ms)
-                                 "time unknown"))
-                     :field field :offset offset))
+(defun session-picker-prefix (row updated-at now-ms &key (field :label))
+  "The same muted age for a search hit, a matching name and a rename."
+  (prefix-picker-row row (if (iso-8601-ms updated-at)
+                             (relative-age-label updated-at now-ms)
+                             "time unknown")
+                     :field field))
 
 (defparameter +session-ledger-sources+ '("channel" "cron" "team")
   "The sources a /sessions row names in a chip: a session a room, a cron job
@@ -286,49 +262,35 @@ the AGE in a column of their own, the tree's INDENT and the NAME in the room
 the rest leaves, and flush right the FORKS it holds, its COUNT of messages
 and the SOURCE chip -- each dropping, the source first, when the row is too
 narrow for the name to keep a reading's width."
-  (lambda (selected room)
-    (let* ((plain (if selected :system :muted))
-           (title (if selected :dialog-accent :system))
-           (right (remove nil
-                          (list (and forks
-                                     (list (make-seg :text (format nil "~9@a" (format nil "~d fork~:p" forks))
-                                                     :tone plain)))
-                                (and count (plusp count)
-                                     (list (make-seg :text (format nil "~9@a" (format nil "~d msg~:p" count))
-                                                     :tone plain)))
-                                (and source
-                                     (list (make-seg :text (format nil " ~a " source)
-                                                     :tone (style-for-tone :sheet-chip)))))))
-           ;; The edge, a blank, the mark, a blank, the age, two blanks.
-           (lead 14))
-      (flet ((after (right) (if right (+ 2 (lane-width right)) 0)))
-        ;; The right lane gives way before the name's reading width does, the
-        ;; source first; then the name gives way, down to a word's width.
-        (loop while (and right (< (- room lead 28 (after right)) 0))
+  (lambda (selected room &aux (plain (if selected :system :muted)))
+    (flet ((number-cell (count control)
+             (when count (list (seg (format nil "~9@a" (format nil control count)) plain))))
+           (after (right) (if right (+ 2 (lane-width right)) 0)))
+      (let* ((right (remove nil (list (number-cell forks "~d fork~:p")
+                                      (number-cell (and count (plusp count) count) "~d msg~:p")
+                                      (when source
+                                        (list (seg (format nil " ~a " source) (style-for-tone :sheet-chip)))))))
+             ;; The edge, a blank, the mark, a blank, the age, two blanks.
+             (available (- room 14)))
+        ;; Give the name 28 columns before keeping the right lane.
+        (loop while (and right (< (- available (after right)) 28))
               do (setf right (butlast right)))
-        (let* ((right-width (lane-width right))
-               (title-width (max 8 (- room lead (after right))))
-               (left (append
-                      (list (selection-edge-seg selected plain)
-                            (make-seg :text " " :tone plain)
-                            (make-seg :text (if (plusp (length mark)) mark " ") :tone mark-tone)
-                            (make-seg :text " " :tone plain)
-                            (make-seg :text (format nil "~8@a" (clip-text-to-width age 8))
-                                      :tone (or age-tone plain))
-                            (make-seg :text "  " :tone plain)
-                            (make-seg :text indent :tone :muted)
-                            (let* ((room (max 0 (- title-width (text-display-width indent))))
-                                   (shown (clip-text-to-width name room)))
-                              (make-seg :text (concatenate 'string shown
-                                                           (make-string (max 0 (- room (text-display-width shown)))
-                                                                        :initial-element #\Space))
-                                        :tone title :bold selected))))))
+        (let* ((title-width (max 8 (- available (after right))))
+               (width (max 0 (- title-width (text-display-width indent))))
+               (shown (clip-text-to-width name width))
+               (left (list (selection-edge-seg selected plain)
+                           (seg " " plain)
+                           (seg (if (plusp (length mark)) mark " ") mark-tone)
+                           (seg " " plain)
+                           (seg (format nil "~8@a" (clip-text-to-width age 8)) (or age-tone plain))
+                           (seg "  " plain)
+                           (seg indent :muted)
+                           (seg (concatenate 'string shown (spaces (- width (text-display-width shown))))
+                                (if selected :dialog-accent :system) :bold selected))))
           (values (append left
                           (when right
-                            (cons (make-seg :text (make-string (max 2 (- room (segs-display-width left) right-width))
-                                                               :initial-element #\Space)
-                                            :tone plain)
-                                  (lane-segs right))))
+                            (let ((gap (max 2 (- room (segs-display-width left) (lane-width right)))))
+                              (cons (seg (spaces gap) plain) (lane-segs right)))))
                   (and selected :panel-lift)))))))
 
 (defun lane-width (lane)
@@ -344,7 +306,7 @@ narrow for the name to keep a reading's width."
         unless first collect (make-seg :text "  " :tone :muted)
         append cell))
 
-(defun session-picker-row (row now-ms &key children day started-at descendant-started-at)
+(defun session-picker-row (row now-ms &key children day (folder "") started-at descendant-started-at)
   "One /sessions row, a ledger line: its age -- a running turn's clock in its
 place -- its name, and flush right the forks it holds, its messages and where
 it came from. DAY is the date of the heading it lists under (SESSION-AGE-LABEL)."
@@ -360,19 +322,17 @@ it came from. DAY is the date of the heading it lists under (SESSION-AGE-LABEL).
                 (indent (tree-lane-prefix (getf row :fork) (getf row :lanes)))
                 (name (or (session-spoken title) id))
                 (elapsed (and started-at (running-elapsed-ms started-at now-ms)))
-                (underway (and (null elapsed) descendant-started-at
-                               (running-elapsed-ms descendant-started-at now-ms)))
-                (mark (cond (elapsed (status-mark elapsed))
-                            (underway (status-mark underway))
-                            (t "")))
-                (picker-row (make-picker-row :mark mark
-                                             :mark-tone (if elapsed :tool :muted)
+                (clock (or elapsed (and descendant-started-at
+                                        (running-elapsed-ms descendant-started-at now-ms))))
+                (mark (if clock (status-mark clock) ""))
+                (tone (if elapsed :tool :muted))
+                (picker-row (make-picker-row :key folder :mark mark :mark-tone tone
                                              :label (concatenate 'string indent name)
                                              :path (or wd "")
                                              :value id)))
       entry
       (setf (picker-row-paint picker-row)
-            (session-ledger-paint :mark mark :mark-tone (if elapsed :tool :muted)
+            (session-ledger-paint :mark mark :mark-tone tone
                                   :age (if elapsed
                                            (running-clock-label elapsed)
                                            (session-age-label updated now-ms day))
@@ -398,13 +358,10 @@ the gestures move — and NOW-MS, the age column's clock, read once at open."
 
 (nlk:access (fold sessions-fold))
 
-(defun sessions-fold-parent (by-id id &aux (parent (gethash "parent_id" (gethash id by-id))))
+(defun sessions-fold-parent (by-id id &aux (parent (json-value (gethash id by-id) :string "parent_id")))
   "The session ID hangs under in the listing BY-ID indexes, or NIL when it lists as
 a root: its PARENT_ID, one the listing's own rows answer to and not the id itself."
-  (and (stringp parent)
-       (not (equal parent id))
-       (gethash parent by-id)
-       parent))
+  (and parent (not (equal parent id)) (gethash parent by-id) parent))
 
 (defun sessions-dialog-context (fold activity)
   "The /sessions dialog's context label: how many sessions are running right
@@ -418,32 +375,15 @@ the ones listed."
               (length started))
       ""))
 
-(defun sessions-fold-directory (fold id &aux (seen (make-hash-table :test #'equal)))
-  "The folder ID's tree was opened in: the working directory of the session
-FOLD's listing hangs it from at the top, spelled as WORKSPACE-DIRECTORY
-spells a shell's (no trailing separator), or the empty string."
-  ;; A fork, a frame and a team seat belong to the folder their tree began in,
-  ;; whatever directory they run in themselves, so a tree is listed whole or
-  ;; not at all. A cycle ends at its first repeat.
-  (loop for up = (sessions-fold-parent fold.by-id id)
+(defun session-picker-directory (by-id id &aux (seen (make-hash-table :test #'equal)))
+  "ID's root folder without a trailing separator. Stop at a repeated parent."
+  (loop for up = (sessions-fold-parent by-id id)
         while (and up (not (gethash up seen)))
         do (setf (gethash id seen) t id up))
-  (string-right-trim "/\\" (or (json-value (gethash id fold.by-id) :string "working_directory") "")))
+  (string-right-trim "/\\" (or (json-value (gethash id by-id) :string "working_directory") "")))
 
 (defun sessions-fold-rows (fold &optional activity)
-  "FOLD's rows as the dialog holds them: SESSION-PICKER-ROWS over its
-listing and the sessions opened so far — a session's own nodes under it —
-the running sessions among them drawn live off ACTIVITY (the shell's
-running-session table). Each row's KEY is the folder its tree was opened in
-(SESSIONS-FOLD-DIRECTORY), the bucket the folder tab selects."
-  (let ((rows (session-picker-rows fold.entries fold.children fold.open fold.now-ms activity))
-        (heading nil))
-    (dolist (row rows rows)
-      (if (picker-row-heading row)
-          (setf heading row)
-          (let ((folder (sessions-fold-directory fold (picker-row-value row))))
-            (setf (picker-row-key row) folder)
-            (when heading (pushnew folder (day-heading-folders heading) :test #'equal)))))))
+  (session-picker-rows fold.entries fold.children fold.open fold.now-ms activity fold.by-id))
 
 (nlk:define-side-table day-heading-folders (:weakness :key)
   "A /sessions day heading -> the folders the sessions listed under it were
@@ -458,8 +398,7 @@ that brings it is out."
               :count (and fold (count here fold.entries
                                       :test #'equal
                                       :key (lambda (entry)
-                                             (sessions-fold-directory
-                                              fold (gethash "id" entry)))))
+                                             (session-picker-directory fold.by-id (gethash "id" entry)))))
               :value here
               ;; A day's heading stands while a row under it is this folder's.
               :match (lambda (row folder)
@@ -489,7 +428,11 @@ drives."
 
 ;;; --- a picked session attached ------------------------------------------------
 
-(defun attach-picked-session (model value &aux (session-id (if (consp value) (car value) value)))
+(defun picked-session-id (value)
+  "The session named by a directory ID or a (SESSION-ID . POSITION) search hit."
+  (if (consp value) (car value) value))
+
+(defun attach-picked-session (model value &aux (session-id (picked-session-id value)))
   "Enter on a /sessions row, VALUE its session id or a hit's
 (SESSION-ID . POSITION): attach to that session, or say MODEL already is."
   ;; POSITION, which a conversation-search row carries, is the durable log
@@ -542,25 +485,6 @@ row's VALUE the exec id, which is the interrupt gesture's argument."
                   collect (make-picker-row :label (if first (format nil "error: ~a" line) line)
                                            :tone :danger :value exec-id)))))
 
-(defun exec-view-context (band live)
-  "The view's header for BAND, its exec: running and how much it wrote while
-LIVE, else how it ended (the exit's document, EXEC-END-WORDS) -- `exited 2',
-not only that it did."
-  ;; The title beside it already names the exec (`Exec 1000'), so the context
-  ;; says only its state: it read `Exec 1000  exec 1000 · exited 2'.
-  (if live
-      (bind (((_ omitted total) (bg-row-output-lines band)))
-        (format nil " running · ~d line~:p~@[ · +~d hidden~] "
-                total (and (plusp omitted) omitted)))
-      (format nil " ~a "
-              (if-let (exited (bg-row-exited band))
-                (exit-end exited t)
-                "exited"))))
-
-(defun exec-view-command (model band)
-  "=> ROWS: the explicitly opened exec view shows its whole command."
-  (values (command-rows band.command (max 8 (docked-panel-room model.term-width)) :open t)))
-
 (defun exec-view-hints (live)
   "The explicit exec view's interrupt, close and scroll controls."
   (append (when live '(("ctrl+x" . "interrupt")))
@@ -571,11 +495,16 @@ not only that it did."
   "Re-read BAND, DIALOG's exec, into its rows, header and hints: live while
 the band holds it, and once it left, how it ended with the interrupt gesture
 gone. => T when the panel moved."
-  (bind ((context (exec-view-context band live))
-         (command (exec-view-command model band))
+  ;; Read the band once: its header counts exactly the output the panel shows.
+  (bind (((lines omitted total) (bg-row-output-lines band))
+         (exit (unless live (bg-row-exited band)))
+         (context (if live
+                      (format nil " running · ~d line~:p~@[ · +~d hidden~] "
+                              total (and (plusp omitted) omitted))
+                      (format nil " ~a " (if exit (exit-end exit t) "exited"))))
+         (command (command-rows band.command (max 8 (docked-panel-room model.term-width)) :open t))
          (hints (exec-view-hints live))
-         (new (exec-view-rows (bg-band-row-shell-session-id band) (bg-row-output-lines band)
-                              (and (not live) (json-value (bg-row-exited band) :string "error")))))
+         (new (exec-view-rows band.shell-session-id lines (json-value exit :string "error"))))
     (unless live
       (setf dialog.on-delete nil))
     (unless (and (equal (mapcar #'picker-row-label rows) (mapcar #'picker-row-label new))
@@ -584,15 +513,12 @@ gone. => T when the panel moved."
                  (equal hints dialog.footer-hints))
       ;; The tail stays pinned only while the operator was already
       ;; there; a scrolled-up reader is not yanked back by new output.
-      (let ((at-tail (>= dialog.selection
-                         (1- (length rows)))))
-        (setf dialog.rows new
-              dialog.context context
-              dialog.summary-rows command
-              dialog.footer-hints hints)
-        (when at-tail
-          (setf dialog.selection
-                (1- (length dialog.rows)))))
+      (when (>= dialog.selection (1- (length rows)))
+        (setf dialog.selection (1- (length new))))
+      (setf dialog.rows new
+            dialog.context context
+            dialog.summary-rows command
+            dialog.footer-hints hints)
       t)))
 
 (defun open-exec-view (model exec-id &aux (live (find-band-row model.state nil exec-id))
@@ -652,7 +578,7 @@ interrupts it -- or how one that ended here ended, with its last lines."
                                              "running"
                                              (exit-end (bg-row-exited row) t)))
                          :value (bg-band-row-shell-session-id row)))
-          (lambda (model id) (open-exec-view model id))
+          #'open-exec-view
           :kind :execs
           :hint "enter expand  esc close  ↑↓ navigate"
           :empty-label "No execs"))))))
@@ -706,7 +632,7 @@ live from here."
   model)
 
 (defun sessions-preview-arm (model value &key memo (follow t) (position (and (consp value) (cdr value)))
-                             &aux (session-id (if (consp value) (car value) value)))
+                             &aux (session-id (picked-session-id value)))
   "Fold the durable history of VALUE's session into MODEL's preview lane and
 repaint; FOLLOW has the lane follow it live at once."
   ;; VALUE is a row's value: a session id, or a conversation-search hit's
@@ -898,9 +824,7 @@ position of the hit the page was read around, NIL for the newest page."
          (entry (cons session-id state))
          (partial (or (cdr page) position)))
     (setf (preview-paging entry)
-          (list :events (make-array (length events) :adjustable t :fill-pointer t
-                                                    :initial-contents events)
-                :before (cdr page) :newest (null position)
+          (list :events events :before (cdr page) :newest (null position)
                 :reading nil :checked nil :header nil))
     (when partial (setf (gethash "usage_pending" state) t))
     (cond (title (setf (gethash "session_title" state) title))
@@ -945,45 +869,34 @@ fewer than *TAIL-PROJECTION-SCREENS* terminal heights of lines."
                                   (cdr entry) (projection-width model)
                                   (* *tail-projection-screens* model.term-height))))))))))
 
-(defun install-older-page (model entry page)
-  "Fold PAGE, the read behind ENTRY's oldest events, in front of them and
-repaint when ENTRY is still the preview. => T when that moved the screen."
-  ;; The fold goes again from the oldest event: the reducer folds forward
-  ;; only. The live follow's events are among those kept, so a session that
-  ;; ran while it was previewed keeps what it said. A failed read ends the
-  ;; reach for this entry, so a tick does not ask again.
-  (let ((paging (preview-paging entry)))
-    (setf (getf paging :reading) nil
-          (getf paging :checked) nil)
-    (cond
-      ((off-loop-failure page)
-       (setf (getf paging :before) nil)
-       nil)
-      (t
-       (let* ((older (frames-events (car page)))
-              (events (getf paging :events))
-              (all (make-array (+ (length older) (length events)) :adjustable t :fill-pointer t
-                               :initial-contents (concatenate 'vector older events))))
-         (setf (cdr entry) (preview-carry-slots (cdr entry) (fold-events all)
-                                                (eq :landed (getf paging :header)))
-               (getf paging :events) all
-               (getf paging :before) (cdr page))
-         ;; The newest page's history read to its start is the whole session:
-         ;; its fold is exact, and its first prompt its name.
-         (when (and (getf paging :newest) (null (cdr page)))
-           (remhash "usage_pending" (cdr entry))
-           (when (equal "" (gethash "session_title" (cdr entry)))
-             (remhash "session_title" (cdr entry))))
-         (when (eq entry model.transcript-preview)
-           ;; A window that reads is on a fold projected whole (PREVIEW-WANTS-
-           ;; OLDER-P), and the new fold's rows are new: it is projected whole
-           ;; again, or the window would land at the top of one tail window.
-           (keep-window-from-bottom
-            model (lambda ()
-                    (unless model.follow-bottom
-                      (setf model.projection-start (cons (cdr entry) nil)))
-                    (render-state model)))
-           t))))))
+(defun install-older-page (model entry page &aux (paging (preview-paging entry)))
+  "Prepend PAGE to ENTRY, including any live events received during the
+read. Repaint only if ENTRY is still on screen. => T when repainted."
+  (setf (getf paging :reading) nil
+        (getf paging :checked) nil)
+  (when (off-loop-failure page)
+    ;; End this entry's reach, so the next tick does not retry.
+    (setf (getf paging :before) nil)
+    (return-from install-older-page nil))
+  ;; The reducer folds forward only. Once a newest-page preview reaches the
+  ;; start, the fold is exact, and the first prompt can stand in for a name.
+  (let ((events (frames-events (car page) (getf paging :events))))
+    (setf (cdr entry) (preview-carry-slots (cdr entry) (fold-events events)
+                                         (eq :landed (getf paging :header)))
+          (getf paging :events) events
+          (getf paging :before) (cdr page)))
+  (when (and (getf paging :newest) (null (cdr page)))
+    (remhash "usage_pending" (cdr entry))
+    (when (equal "" (gethash "session_title" (cdr entry)))
+      (remhash "session_title" (cdr entry))))
+  (when (eq entry model.transcript-preview)
+    ;; A reading window needs the complete projection, not just a new tail.
+    (keep-window-from-bottom
+     model (lambda ()
+             (unless model.follow-bottom
+               (setf model.projection-start (cons (cdr entry) nil)))
+             (render-state model)))
+    t))
 
 (defun sessions-preview-older (model dialog &aux (entry model.transcript-preview)
                                                  (paging (and entry (preview-paging entry))))
@@ -1015,7 +928,7 @@ nothing moves on screen until the page lands."
   "The usage plist a JSON usage slot (USAGE-SLOT-JSON's) stands for."
   (when (hash-table-p object)
     (loop for key being the hash-keys of object using (hash-value value)
-          nconc (list (intern (string-upcase (substitute #\- #\_ key)) :keyword) value))))
+          collect (nlk::wire-symbol key) collect value)))
 
 (defun usage-event-position (event &aux (event (gateway-event-payload event)))
   "The log position of EVENT, one the reducer folds, when it is a turn.usage
@@ -1030,17 +943,16 @@ the entry kept past that one folded on top."
   (let* ((state (cdr entry))
          (through (or (json-value facts :integer "through") 0))
          (sums (initial-chat-state))
-         (title (json-value facts :string "title")))
-    (setf (gethash "session_usage" sums) (usage-slot-plist (gethash "session_usage" facts))
-          (gethash "context_usage" sums) (usage-slot-plist (gethash "context_usage" facts)))
+         (slots '("session_usage" "context_usage")))
+    (dolist (key slots)
+      (setf (gethash key sums) (usage-slot-plist (gethash key facts))))
     (loop for event across (getf (preview-paging entry) :events)
           for position = (usage-event-position event)
           when (and position (> position through))
             do (apply-gateway-event sums event))
-    (setf (gethash "session_usage" state) (gethash "session_usage" sums)
-          (gethash "context_usage" state) (gethash "context_usage" sums))
-    (when (and title (plusp (length title)))
-      (setf (gethash "session_title" state) title))
+    (dolist (key slots)
+      (setf (gethash key state) (gethash key sums)))
+    (seat-session-title state (json-value facts :string "title"))
     (remhash "usage_pending" state)
     state))
 
@@ -1071,27 +983,17 @@ until they land."
   nil)
 
 (defun install-session-page (model key memo page &key (follow t))
-  "Seat one preview page: fold it here — the loop thread's own fold, so the
-reducer never runs beside a stream frame — keep it in MEMO, and install it
-under the dialog when the highlight still rests on the row KEY was read for.
-=> T when that moved the preview."
-  ;; A page for a row the operator has moved off is memoized and otherwise
-  ;; dropped, the way a search answer to a query the box has moved off is. A
-  ;; failed read leaves the lane empty and MEMO holding no page for its row,
-  ;; so the next highlight there reads it again.
-  (cond
-    ((off-loop-failure page)
-     (when memo (setf (gethash key memo) :failed))
-     (when (equal key (preview-highlight-key model))
-       (sessions-preview-clear model)
-       t))
-    (t
-     (let ((entry (preview-page-entry (car key) page :title (directory-title model (car key))
-                                                     :position (cdr key))))
-       (when memo (setf (gethash key memo) entry))
-       (when (equal key (preview-highlight-key model))
-         (sessions-preview-install model (car key) entry (cdr key) :follow follow)
-         t)))))
+  "Fold on the loop thread, never beside a stream frame. Cache even a page
+the highlight left, but only install or clear the currently selected one."
+  (let ((entry (unless (off-loop-failure page)
+                 (preview-page-entry (car key) page :title (directory-title model (car key))
+                                                     :position (cdr key)))))
+    (when memo (setf (gethash key memo) (or entry :failed)))
+    (when (equal key (preview-highlight-key model))
+      (if entry
+          (sessions-preview-install model (car key) entry (cdr key) :follow follow)
+          (sessions-preview-clear model))
+      t)))
 
 (defun read-session-directory (model &aux (entries (coerce (gateway-model-http-call
                                                             model :get "/api/gateway/sessions" nil)
@@ -1152,14 +1054,6 @@ id, takes the highlight once its row is listed (Left's session just left)."
   "Seconds a typed query rests before the search fires: typing `docker' is one
 search, not six.")
 
-;;; :FOLD is the listing's fold (the rows an empty box shows), :STAGED the
-;;; query the box holds now, :STAGED-AT when that query last changed, :FIRED
-;;; the query a read is out for, :ROWS-QUERY the query the rows on screen
-;;; answer (`' for the directory). The dialog takes its state with it: the
-;;; keys are weak.
-(defvar *session-search* (make-hash-table :test #'eq :weakness :key)
-  "Weak memo: the open /sessions dialog -> its search state, a plist.")
-
 (defun read-session-search (model query)
   "POST the gateway's conversation search for QUERY => its rows."
   (gethash "rows" (gateway-model-http-call
@@ -1204,7 +1098,8 @@ operator gave is found by its words, which no conversation holds."
           for id = (gethash "id" entry)
           for title = (json-value entry :text "title")
           when (and title (not (member id found :test #'equal))
-                    (every (lambda (word) (search word (string-downcase title))) words))
+                    (let ((lower (string-downcase title)))
+                      (every (lambda (word) (search word lower)) words)))
             collect (session-picker-prefix
                      (make-picker-row
                      :label title
@@ -1235,13 +1130,9 @@ the gateway."
              (< (since-ms (getf state :staged-at)) (* 1000 *session-search-rest*)))
          nil)
         ((zerop (length query))
-         (let ((fold (getf state :fold)))
-           (setf (getf state :rows-query) ""
-                 dialog.rows (sessions-fold-rows
-                                              fold (session-activity-table model))
-                 dialog.context
-                 (sessions-dialog-context fold (session-activity-table model)))
-           (picker-seat-top dialog))
+         (setf (getf state :rows-query) "")
+         (draw-sessions-directory dialog (getf state :fold) (session-activity-table model))
+         (picker-seat-top dialog)
          (picker-rows-filtered-for dialog nil)
          (picker-notify-highlight model dialog :instant t)
          (render-state model)
@@ -1260,9 +1151,7 @@ read for."
   ;; truth about what the operator is looking for. A failed read leaves the
   ;; rows where they were and says so beside the title.
   (let* ((dialog model.dialog)
-         (state (and (picker-dialog-p dialog)
-                     (eq :sessions dialog.kind)
-                     (gethash dialog *session-search*))))
+         (state (sessions-state dialog)))
     (when (and state (equal query (getf state :fired)))
       (setf (getf state :fired) nil))
     (when (and state
@@ -1323,9 +1212,8 @@ SEAT, a session id, takes the highlight when its row is listed."
    ;; the gesture declines there — and so does a fold that is not there yet
    ;; (the read still out: the rows arrive with it).
    :on-arrow (lambda (model dialog direction)
-               (let ((fold (getf (gethash dialog *session-search*) :fold)))
-                 (when (and fold (not (plusp (length (string-trim " " dialog.search)))))
-                   (sessions-fold-key model dialog fold direction))))
+               (when-let (fold (sessions-listed-fold dialog))
+                 (sessions-fold-key model dialog fold direction)))
    ;; Every selection landing — keys, search edits, hover — hydrates the
    ;; highlighted session into the transcript underneath, the way /themes
    ;; engages the highlighted palette; a hit also carries the block to rest
@@ -1388,7 +1276,7 @@ SEAT, a session id, takes the highlight when its row is listed."
   (declare (ignore model))
   (let* ((value (picker-highlighted-value dialog))
          ;; A directory row's value is its id, a search hit's (ID . SEQ).
-         (id (if (consp value) (car value) value))
+         (id (picked-session-id value))
          (fold (getf (gethash dialog *session-search*) :fold))
          (entry (and fold (stringp id) (gethash id fold.by-id))))
     (when (stringp id)
@@ -1508,10 +1396,7 @@ up (INSTALL-SESSION-DIRECTORY)."
 (defun sessions-picker-awaiting-p (model &aux (dialog model.dialog))
   "The /sessions dialog on screen, opened by a keystroke and waiting for the
 directory read that fills it where it stands."
-  (and (picker-dialog-p dialog)
-       (eq dialog.kind :sessions)
-       (getf (gethash dialog *session-search*) :awaiting)
-       dialog))
+  (and (getf (sessions-state dialog) :awaiting) dialog))
 
 (defun open-sessions-picker (model value &key seat)
   "Open the sessions picker on VALUE, the directory a read answered, the
@@ -1536,11 +1421,8 @@ highlight on SEAT's row when it is listed."
                        (seat (or seat (picker-highlighted-value awaiting))))
                   (setf (getf state :fold) fold
                         (getf state :awaiting) nil
-                        awaiting.rows
-                        (sessions-fold-rows fold activity)
-                        awaiting.context
-                        (sessions-dialog-context fold activity)
                         awaiting.empty-label +sessions-empty-label+)
+                  (draw-sessions-directory awaiting fold activity)
                   ;; The counts arrive with the rows, on the tab the operator
                   ;; may already have moved to while the read was out.
                   (register-picker-tabs awaiting (sessions-folder-tabs fold)

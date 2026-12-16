@@ -5140,6 +5140,43 @@ every one of them."
     (is (= 75 usage.total-tokens))
     (is (null usage.reasoning-tokens))))
 
+(deftest chat-usage-zero-cache-read-is-already-disjoint ()
+  (let ((usage (nle::make-provider-usage)))
+    (nle::apply-chat-usage usage (json-obj "prompt_tokens" 10 "cache_read_tokens" 0
+                                         "prompt_tokens_details" (json-obj "cached_tokens" 8)
+                                         "cache_write_5m_tokens" 7
+                                         "cache_creation" (json-obj "ephemeral_5m_input_tokens" 2)))
+    (is (= 10 usage.input-tokens))
+    (is (zerop usage.cached-input-tokens))
+    (is (null usage.total-tokens) "chat needs both counts to infer a total")
+    (is (= 9 usage.cache-write-5m-tokens))
+    (is (zerop usage.cache-write-1h-tokens))))
+
+(deftest anthropic-usage-split-survives-a-late-zero ()
+  (let ((usage (nle::make-provider-usage)))
+    (nle::apply-anthropic-usage usage (json-obj "input_tokens" 15 "cache_creation_input_tokens" 77
+                                              "cache_creation" (json-obj "ephemeral_1h_input_tokens" 5)))
+    (is (= 15 usage.total-tokens) "Messages can infer the total from input alone")
+    (nle::apply-anthropic-usage usage (json-obj "output_tokens" 0 "cache_creation_input_tokens" 0))
+    (is (zerop usage.output-tokens))
+    (is (= 5 usage.cache-write-tokens))
+    (is (= 5 usage.cache-write-1h-tokens))
+    (is (null usage.cache-write-5m-tokens))))
+
+(deftest google-usage-refolds-split-prompt-on-partial-metadata (let ((nle::*provider* "google")
+                                                                   (nle::*api-key* "k")))
+  (with-mock-sse-stream
+      (:truncated
+       "{\"usageMetadata\":{\"promptTokenCount\":12,\"cachedContentTokenCount\":3}}"
+       "{\"usageMetadata\":{\"cachedContentTokenCount\":5,\"candidatesTokenCount\":0}}"
+       "{\"usageMetadata\":{\"thoughtsTokenCount\":2}}")
+    (let ((usage (nth-value 1 (nle::call-google-streaming (user-context)))))
+      (is (= 7 usage.input-tokens))
+      (is (= 5 usage.cached-input-tokens))
+      (is (zerop usage.output-tokens))
+      (is (= 2 usage.reasoning-tokens))
+      (is (null usage.total-tokens) "GenAI does not invent a missing total"))))
+
 ;;; =========================================================================
 ;;; stream-part projection gates: reasoning rows and stream reset
 ;;; =========================================================================

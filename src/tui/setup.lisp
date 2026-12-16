@@ -698,12 +698,21 @@ the provider."
   (setup-ledger-note run (list :keys "–" "import" "skipped, nothing read"))
   (setup-stage-provider model run))
 
+(defun open-import-checklist (model run rows names subtitle hint choose back)
+  "An import checklist starts with all its choices marked."
+  (open-picker-dialog model "Setup" rows choose
+                      :context (setup-context run :import "Import")
+                      :subtitle subtitle :hint hint :kind :setup-import-choose
+                      :marks (copy-list names)
+                      :on-toggle (lambda-ignoring (model value marked) nil)
+                      :on-cancel back))
+
 (defun setup-import-choose (model run worlds)
   "WORLDS as a checklist, every one ticked: Enter brings the ticked ones over
 and declines the rest, none ticked being a Skip; Esc goes back to the
 question (SETUP-IMPORT-OFFER)."
-  (open-picker-dialog
-   model "Setup"
+  (open-import-checklist
+   model run
    (loop for name in worlds
          for world = (nlk:find-agent-world name)
          collect (make-picker-row :label (setup-world-label name)
@@ -711,6 +720,7 @@ question (SETUP-IMPORT-OFFER)."
                                             (format nil "~~/~a" root)
                                             "")
                                   :value name))
+   worlds "Tick the agents to bring over" "space toggle  enter import  esc back  ↑↓ navigate"
    (lambda (model chosen)
      ;; in the order detection found them, whatever order they were ticked in
      (let ((taken (remove-if-not (lambda (name) (member name chosen :test #'string-equal)) worlds))
@@ -723,13 +733,7 @@ question (SETUP-IMPORT-OFFER)."
                               (mapcar #'setup-world-label left) (rest left)))
                 (setup-import-offered model run taken))))
      nil)
-   :context (setup-context run :import "Import")
-   :subtitle "Tick the agents to bring over"
-   :hint "space toggle  enter import  esc back  ↑↓ navigate"
-   :kind :setup-import-choose
-   :marks (copy-list worlds)
-   :on-toggle (lambda (model value marked) (declare (ignore model value marked)) nil)
-   :on-cancel (lambda (model) (setup-import-offer model run worlds))))
+   (lambda (model) (setup-import-offer model run worlds))))
 
 (defun setup-import-offered (model run worlds)
   "Bring WORLDS over once the operator said Import: the keys while the walk
@@ -835,17 +839,22 @@ seconds on a large home."
      :option-marker t
      :on-cancel skip)))
 
+(defun import-plan-kind-counts (value)
+  "Imported item counts, in the order each kind first appears in VALUE."
+  (let ((seen (make-hash-table :test #'equal)) (kinds '()))
+    (loop for item across (json-array value "items")
+          for kind = (json-value item :string "kind")
+          do (unless (nth-value 1 (gethash kind seen))
+               (push kind kinds) (setf (gethash kind seen) 0))
+             (when (equal "imported" (json-value item :string "status"))
+               (incf (gethash kind seen))))
+    (loop for kind in (nreverse kinds)
+          for count = (gethash kind seen)
+          when (plusp count) collect (cons kind count))))
+
 (defun import-plan-kinds (value)
-  "The kinds the plan VALUE would bring something of, in the order the
-import plans them."
-  (let ((items (coerce (json-array value "items") 'list)))
-    (remove-if-not (lambda (kind)
-                     (find-if (lambda (item)
-                                (and (equal kind (json-value item :string "kind"))
-                                     (equal "imported" (json-value item :string "status"))))
-                              items))
-                   (remove-duplicates (mapcar (lambda (item) (json-value item :string "kind")) items)
-                                      :test #'equal :from-end t))))
+  "The kinds the plan VALUE would bring something of, in plan order."
+  (mapcar #'car (import-plan-kind-counts value)))
 
 (defun setup-import-again (model request)
   "Plan REQUEST, the import request the question over a plan changed, as
@@ -857,30 +866,20 @@ the first was planned: a walk of its own, which asks again."
   "The kinds the plan VALUE brings, as a checklist every one ticked: Enter
 plans REQUEST again over the ticked ones alone (--only); Esc, or none
 ticked, goes back to the question."
-  (let ((kinds (import-plan-kinds value)))
-    (open-picker-dialog
-     model "Setup"
-     (loop for kind in kinds
-           collect (make-picker-row :label kind
-                                    :detail (format nil "~d item~:p"
-                                                    (count-if (lambda (item)
-                                                                (and (equal kind (json-value item :string "kind"))
-                                                                     (equal "imported" (json-value item :string "status"))))
-                                                              (json-array value "items")))
-                                    :value kind))
+  (let* ((counts (import-plan-kind-counts value))
+         (kinds (mapcar #'car counts)))
+    (open-import-checklist
+     model run
+     (loop for (kind . count) in counts
+           collect (make-picker-row :label kind :detail (format nil "~d item~:p" count) :value kind))
+     kinds "Tick the kinds to bring over" "space toggle  enter plan again  esc back  ↑↓ navigate"
      (lambda (model chosen)
        (let ((taken (remove-if-not (lambda (kind) (member kind chosen :test #'equal)) kinds)))
          (if taken
              (setup-import-again model (list* :only (format nil "~{~a~^,~}" taken) request))
              (setup-import-confirm model run request value next)))
        nil)
-     :context (setup-context run :import "Import")
-     :subtitle "Tick the kinds to bring over"
-     :hint "space toggle  enter plan again  esc back  ↑↓ navigate"
-     :kind :setup-import-choose
-     :marks (copy-list kinds)
-     :on-toggle (lambda (model value marked) (declare (ignore model value marked)) nil)
-     :on-cancel (lambda (model) (setup-import-confirm model run request value next)))))
+     (lambda (model) (setup-import-confirm model run request value next)))))
 
 (defun note-import-declined (value)
   "Put the worlds the plan VALUE read on the marker as declined: the import

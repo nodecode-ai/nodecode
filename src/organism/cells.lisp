@@ -2539,6 +2539,13 @@ runs on the shipped source alone."
   "A layer file whose load cost this many milliseconds or more is named on
 the board and in the report: every direct launch pays it again.")
 
+(defun cell-collision-labels (cell)
+  (loop for (key . owner) in cell.collisions
+        collect (format nil "~a with ~a" (snapshot-key-label key) owner)))
+
+(defun cell-slow-files (cell)
+  (remove-if (lambda (entry) (< (cdr entry) +slow-layer-file-ms+)) cell.timings))
+
 (defun describe-cells (&optional (cells *cells*) (stream *standard-output*))
   "One line per folder — what loaded, what it overrides, what collided — one
 SKIPPED line per layer file that would not run against this image, with the
@@ -2565,17 +2572,15 @@ the serve log, /cells, and the operator's terminal at boot."
                     (length cell.defined))
                 (mapcar #'snapshot-key-label cell.overrides)
                 (mapcar #'snapshot-key-label cell.methods-added)
-                (loop for (key . owner) in cell.collisions
-                      collect (format nil "~a with ~a" (snapshot-key-label key) owner))
+                (cell-collision-labels cell)
                 cell.started-p
                 cell.refusal
                 ;; the generation the folder stands at, said once, on the layer's line
                 (and (eq cell.kind :layer) (ignore-errors (generation-label)))))
     (loop for (file . reason) in cell.skipped
           do (format stream "~&cell ~a: SKIPPED ~a: ~a~%" cell.name file reason))
-    (loop for (file . ms) in cell.timings
-          when (>= ms +slow-layer-file-ms+)
-            do (format stream "~&cell ~a: SLOW ~a: ~d ms to load~%" cell.name file ms))
+    (loop for (file . ms) in (cell-slow-files cell)
+          do (format stream "~&cell ~a: SLOW ~a: ~d ms to load~%" cell.name file ms))
     (dolist (failure cell.failures)
       (format stream "~&cell ~a: FAILED ~@[~a: ~]~a~@[ — ~a~]~%"
               cell.name (car failure) (cdr failure)
@@ -2611,14 +2616,10 @@ cleared. => NIL"
   ;; line. A defvar whose initform sleeps, waits on a socket or reads the
   ;; world would stall every direct launch, and nothing else names the file.
   (dolist (cell cells)
-    (loop for (file . reason) in cell.skipped
+    (loop for (file . reason) in (cell-broken-files cell)
           do (push (format nil "~a/~a (~a)" cell.name file reason) skipped))
-    (loop for (file . ms) in cell.timings
-          when (>= ms +slow-layer-file-ms+)
-            do (push (format nil "~a/~a (~d ms)" cell.name file ms) slow))
-    (loop for (file . text) in cell.failures
-          when file
-            do (push (format nil "~a/~a (~a)" cell.name file (failure-line text)) skipped)))
+    (loop for (file . ms) in (cell-slow-files cell)
+          do (push (format nil "~a/~a (~d ms)" cell.name file ms) slow)))
   (flet ((note (key control rows)
            (note-standing key (and rows (format nil control (length rows) rows)) :warning)))
     (note "layer" "this build did not load ~d layer file~:p: ~{~a~^, ~}" (reverse skipped))
@@ -2630,6 +2631,11 @@ cleared. => NIL"
 the condition and what SBCL said of where, never the stream it read."
   (one-line (subseq text 0 (search "Stream:" text)) :cap 240))
 
+(defun cell-broken-files (cell)
+  (append cell.skipped
+          (loop for (file . text) in cell.failures
+                when file collect (cons file (failure-line text)))))
+
 (defun broken-layer-files (&optional (cells *cells*))
   "Every file of a layer this image did not load, with why: ((PATH . REASON)
 ...), PATH the file's native namestring and REASON one line, the skipped in
@@ -2640,12 +2646,9 @@ load order and then the failed."
   ;; forgotten.
   (loop for cell in cells
         when (eq cell.kind :layer)
-          append (flet ((path (file)
-                          (sb-ext:native-namestring (merge-pathnames file cell.path))))
-                   (append (loop for (file . reason) in cell.skipped
-                                 collect (cons (path file) reason))
-                           (loop for (file . text) in cell.failures
-                                 when file collect (cons (path file) (failure-line text)))))))
+          append (loop for (file . reason) in (cell-broken-files cell)
+                       collect (cons (sb-ext:native-namestring (merge-pathnames file cell.path))
+                                     reason))))
 
 (defun cells-folder-text (&optional names)
   "DESCRIBE-CELLS' lines for every record (or the folders NAMES) as one

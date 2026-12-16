@@ -466,12 +466,8 @@ the config section it declares."
                                    (map 'vector (lambda (skip) (json-object "file" (car skip) "reason" (cdr skip)))
                                         record.skipped))
                :opt "collides" (and record record.collisions
-                                    (map 'vector (lambda (collision)
-                                                   (format nil "~a with ~a" (nlk::snapshot-key-label (car collision))
-                                                           (cdr collision)))
-                                         record.collisions))
-               :opt "slow" (when-let (slow (and record (remove-if (lambda (ms) (< ms nlk::+slow-layer-file-ms+))
-                                                                  record.timings :key #'cdr)))
+                                    (coerce (nlk::cell-collision-labels record) 'vector))
+               :opt "slow" (when-let (slow (and record (nlk::cell-slow-files record)))
                              (map 'vector (lambda (file) (json-object "file" (car file) "ms" (cdr file))) slow))
                :opt "defines" (and record record.defined (length record.defined))
                :opt "commands" (when-let (commands (loop for entry in *registered-commands*
