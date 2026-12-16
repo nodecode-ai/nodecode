@@ -296,6 +296,8 @@ of stacking."
      ;; webp follows image-fit: it decodes to the PIXELS image-fit shrinks,
      ;; named in *IMAGE-DECODERS* there for image/webp.
      (:file "engine/image/webp")
+     ;; The native prototype is explicit until every release ships its sidecar.
+     (:file "engine/image/webp-native" :if-feature :nodecode-native-webp)
      ;; gif follows image-fit: it reads a GIF's first frame to the PIXELS
      ;; image-fit shrinks, named in *IMAGE-DECODERS* there for image/gif.
      (:file "engine/image/gif")

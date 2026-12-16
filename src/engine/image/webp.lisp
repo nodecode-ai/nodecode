@@ -1684,12 +1684,8 @@ must be WIDTH x HEIGHT: 4 bytes R G B A a pixel."
               do (replace out pix :start1 o :start2 p :end2 (+ p 3)))
         (values out width height 3))))
 
-(defun webp-decode (octets)
-  "The picture in OCTETS, a WebP file's bytes: (values PIXELS WIDTH HEIGHT
-CHANNELS), PIXELS row-major octets of CHANNELS samples a pixel -- 3, R G B,
-or 4, R G B and straight alpha when the file says it has alpha. Of an
-animation, its first frame on the canvas. Signals WEBP-MALFORMED for bytes
-it cannot read and for a canvas past *WEBP-MAX-PIXELS*."
+(defun %decode-webp-in-lisp (octets)
+  "Decode OCTETS with Nodecode's in-tree WebP implementation."
   (let* ((data (coerce octets '(simple-array (unsigned-byte 8) (*))))
          (length (length data)))
     (unless (and (>= length 20)
@@ -1736,6 +1732,17 @@ it cannot read and for a canvas past *WEBP-MAX-PIXELS*."
                  (%webp-picture (%webp-frame data rest width height) width height
                                 (or alpha-flag (find "ALPH" rest :key #'first :test #'string=))))))
           (t (%webp-fail "a WebP whose first chunk is ~s, not VP8, VP8L or VP8X" id)))))))
+
+(defvar *webp-decoder* '%decode-webp-in-lisp
+  "The decoder function designator. The experimental native component opts in at load time.")
+
+(defun webp-decode (octets)
+  "The picture in OCTETS, a WebP file's bytes: (values PIXELS WIDTH HEIGHT
+CHANNELS), PIXELS row-major octets of CHANNELS samples a pixel -- 3, R G B,
+or 4, R G B and straight alpha when the file says it has alpha. Of an
+animation, its first frame on the canvas. Signals WEBP-MALFORMED for bytes
+it cannot read and for a canvas past *WEBP-MAX-PIXELS*."
+  (funcall *webp-decoder* octets))
 
 (defun webp-pixels (octets)
   "OCTETS, a WebP, decoded to PIXELS for FIT-IMAGE: *IMAGE-DECODERS*'s
