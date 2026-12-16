@@ -3068,6 +3068,7 @@ lane function, so nothing dials."
              (if (equal "alt-model" (nle::effective-provider-config-model context.provider-config))
                  (wire-message "assistant" :content "answered on the candidate")
                  (progn
+                   (nle::emit-stream-part on-part :response-metadata :model "primary" :reasoning-effort "high")
                    (nle::emit-stream-part on-part :reasoning-delta
                                           :text "six minutes of thinking")
                    (error 'nle::provider-error
@@ -3078,7 +3079,9 @@ lane function, so nothing dials."
              (user-context)
              :on-part (lambda (part)
                         (when (eq :stream-fallback part.kind) (push part.payload parts))))
-          (declare (ignore usage finish metadata))
+          (declare (ignore usage finish))
+          (is (null (getf metadata :model)) "the candidate did not report a model")
+          (is (null (getf metadata :effort)) "the candidate did not report an effort")
           (is (equal "answered on the candidate" (gethash "content" message)))
           (is (equal "alt-model" (nle::effective-provider-config-model active.provider-config)))
           (is (= 1 (length parts)))
@@ -3879,6 +3882,30 @@ refusal; NIL, an answer; past the list, an answer)."
     (is (notany (lambda (msg) (nth-value 1 (gethash "finish_reason" msg)))
                 messages))))
 
+
+(deftest stream-retry-keeps-response-metadata-on-its-own-usage (with-session-store ("retry-usage"))
+  (let ((nle::*reasoning-effort* "low")
+        (nle::*retry-base-delay* 0)
+        (calls 0))
+    (with-streaming-provider-stub
+        (context on-part
+         (when (= 1 (incf calls))
+           (nle::emit-stream-part on-part :response-metadata :model "cut-model" :reasoning-effort "high")
+           (nle::emit-stream-part on-part :text-delta :text "cut")
+           (error 'nle::provider-stream-incomplete :detail "stream cut"))
+         ;; The winning attempt reports neither its model nor its effort.
+         (values (wire-message "assistant" :content "recovered")
+                 (nle::make-provider-usage :input-tokens 5 :output-tokens 1)
+                 "stop"))
+      (nle:run "go" :session (nle:intern-session "retry-usage") :command-id "retry-usage-cmd"))
+    (is (= 2 calls))
+    (destructuring-bind (cut winner) (session-events "retry-usage" :type 'nlk:turn-usage-event)
+      (is (nlk:turn-usage-event-voided cut))
+      (is (equal "cut-model" (nlk:turn-usage-event-response-model cut)))
+      (is (equal "high" (nlk:turn-usage-event-reasoning-effort cut)))
+      (is (not (nlk:turn-usage-event-voided winner)))
+      (is (null (nlk:turn-usage-event-response-model winner)) "no model reported by the winner")
+      (is (equal "low" (nlk:turn-usage-event-reasoning-effort winner)) "the requested effort applies"))))
 
 (deftest turn-usage-records-the-identity-the-stream-answered-with ()
   ;; The finish divider must be able to say a relay served another model, and
@@ -5678,12 +5705,11 @@ next boot resume."
         (request-context on-part
          (incf calls)
          (if (= calls 1)
-             (values (wire-message "assistant"
-                                   :content "truncated mid-thought")
-                     (nle::make-provider-usage :input-tokens 100
-                                               :output-tokens 50
-                                               :total-tokens 150)
-                     "length" nil)
+             (progn
+               (nle::emit-stream-part on-part :text-delta :text "truncated mid-thought")
+               (values (wire-message "assistant" :content "truncated mid-thought")
+                       (nle::make-provider-usage :input-tokens 100 :output-tokens 50 :total-tokens 150)
+                       "length" nil))
              (values (wire-message "assistant" :content "recovered")
                      (nle::make-provider-usage :input-tokens 40
                                                :output-tokens 5
@@ -5694,6 +5720,8 @@ next boot resume."
         (declare (ignore usage finish-reason))
         (is (equal "recovered" (gethash "content" reply)))))
     (is (= 2 calls) "one cut produces exactly one recovery retry")
+    (destructuring-bind (cut) (voided-attempt-facts "length-cut")
+      (is (equal "truncated mid-thought" (nlk::attempt-voided-event-text cut))))
     (let ((voided (remove-if-not #'nlk:turn-usage-event-voided
                                  (session-events
                                   "length-cut"

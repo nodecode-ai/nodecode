@@ -2748,6 +2748,39 @@ let the candidate answer REFUSAL-HOLD-ROUNDS rounds more."
       (t (setf (refusal-hold-streak hold) 0)
          context))))
 
+(defstruct (attempt-state (:constructor make-attempt-state ()) (:copier nil))
+  "One provider attempt's stream. A retry gets fresh buffers, timing and
+response identity; only a deliberate continuation carries output forward."
+  (cadence (make-stream-cadence) :read-only t)
+  (text (make-string-output-stream) :read-only t)
+  (reasoning (make-string-output-stream) :read-only t)
+  (tool-calls '())
+  (response-model nil :type (or null string))
+  (response-effort nil :type (or null string)))
+
+(nlk:access (attempt attempt-state))
+
+(defun attempt-observer (attempt config on-part &aux (guard (attempt-loop-guard config)))
+  "Capture this attempt's parts for usage, cancellation and recovery.
+Run the guard last so a loop it cuts is streamed and sealed whole."
+  (lambda (part)
+    (observe-stream-cadence attempt.cadence part)
+    (case part.kind
+      (:response-metadata
+       (when (stringp part.model) (setf attempt.response-model part.model))
+       (when (stringp part.reasoning-effort) (setf attempt.response-effort part.reasoning-effort)))
+      (:text-delta (write-string (or part.text "") attempt.text))
+      (:reasoning-delta (write-string (or part.text "") attempt.reasoning))
+      ((:tool-input-start :tool-input-delta :tool-call)
+       (let* ((index (or part.index 0))
+              (buf (cdr (or (assoc index attempt.tool-calls)
+                            (car (push (list index :id nil :name nil :arguments "") attempt.tool-calls))))))
+         (loop for (key value) on (list :id part.id :name part.tool-name :arguments part.arguments)
+                 by #'cddr
+               when (stringp value) do (setf (getf buf key) value)))))
+    (when on-part (funcall on-part part))
+    (when guard (loop-guard-observe guard part))))
+
 (defun call-provider (context &key (on-part *turn-part-fn*))
   "Call the selected provider lane with turn retry policy folded on top.
 Returns (values MESSAGE USAGE FINISH-REASON RESPONSE-METADATA), where
@@ -2810,15 +2843,6 @@ which the separate turn.usage fact owns. The round index rides *PROVIDER-ROUND*.
          ;; How many times a refusal taught the lane how to ask this round
          ;; (RESEND-RELEARNED).
          (relearnings 0)
-         (cadence (make-stream-cadence))
-         ;; Accumulates streamed text, thinking, and in-flight tool-call
-         ;; fragments so a cancel that unwinds mid-stream can still carry
-         ;; what the user already paid for out to RUN's durable-closure
-         ;; backstop — every block the stream created persists, not just
-         ;; the plain text.
-         (partial (make-string-output-stream))
-         (partial-reasoning (make-string-output-stream))
-         (partial-calls '())
          ;; The continuation seal: everything earlier cut attempts of this
          ;; round streamed and the policy chose to continue from rather
          ;; than re-run. Each continuation request carries it back as the
@@ -2826,45 +2850,16 @@ which the separate turn.usage fact owns. The round index rides *PROVIDER-ROUND*.
          ;; merged onto it. Empty until a cut past the rerun ceiling.
          (sealed-reasoning "")
          (sealed-text "")
-         ;; What the stream said about itself. A retry voids the previous
-         ;; attempt's answer the same way it voids its text: the next
-         ;; attempt's :response-metadata overwrites both slots.
-         (response-model nil)
-         (response-effort nil)
-         ;; The attempt's loop guard (loop-guard.lisp), made afresh for each
-         ;; attempt at its own model's level: NIL when that model is not
-         ;; guarded. It reads what the observer reads, last, so a loop it
-         ;; cuts was streamed and sealed whole.
-         (loop-guard nil)
-         (observer (lambda (part)
-                     (observe-stream-cadence cadence part)
-                     (case part.kind
-                       (:response-metadata
-                        (let ((model part.model) (effort part.reasoning-effort))
-                          (when (stringp model) (setf response-model model))
-                          (when (stringp effort) (setf response-effort effort))))
-                       (:text-delta
-                        (write-string (or part.text "") partial))
-                       (:reasoning-delta (write-string (or part.text "") partial-reasoning))
-                       ((:tool-input-start :tool-input-delta :tool-call)
-                        (let ((buf (cdr (or (assoc (or part.index 0) partial-calls)
-                                            (car (push (list (or part.index 0) :id nil :name nil :arguments "")
-                                                       partial-calls))))))
-                          (loop for (key value) on (list :id part.id :name part.tool-name :arguments part.arguments)
-                                  by #'cddr
-                                when (stringp value) do (setf (getf buf key) value)))))
-                     (when on-part (funcall on-part part))
-                     (when loop-guard (loop-guard-observe loop-guard part))))
          (config context.provider-config))
     (labels ((continuing-p ()
                (or (plusp (length sealed-reasoning))
                    (plusp (length sealed-text))))
-             (past-rerun-ceiling-p ()
+             (past-rerun-ceiling-p (attempt)
                ;; Whether this attempt streamed past the rerun ceiling: a cut
                ;; there is continued, never re-run — and on its own lane,
                ;; since a lane that carried that much output is serving the
                ;; model. NIL when the attempt streamed nothing.
-               (let ((streamed-ms (stream-cadence-duration-ms cadence))
+               (let ((streamed-ms (stream-cadence-duration-ms attempt.cadence))
                      (ceiling config.stream-rerun-ceiling))
                  (and ceiling (integerp streamed-ms)
                       (>= streamed-ms (* ceiling 1000)))))
@@ -2913,26 +2908,18 @@ which the separate turn.usage fact owns. The round index rides *PROVIDER-ROUND*.
                                                 content)
                                    text)))
                        (values message continued-from)))))
-             (void-partial-stream ()
-               (get-output-stream-string partial)
-               (get-output-stream-string partial-reasoning)
-               (setf partial-calls '())
-               ;; The cadence is per attempt: the next attempt's rollup and
-               ;; the rerun ceiling both read this attempt alone, never the
-               ;; sum of every attempt the call has run.
-               (setf cadence (make-stream-cadence)))
-             (seal-streamed-attempt (detail disposition &key (estimate-p t))
+             (seal-streamed-attempt (attempt detail disposition &key (estimate-p t))
                ;; What the failed attempt had streamed is kept, not wiped:
                ;; one turn.attempt_voided fact carries the reasoning and
                ;; text whole (the cancel backstop's unclipped rule), and —
                ;; unless the provider itself reported the round's usage
                ;; (ESTIMATE-P NIL, the length cut) — an estimated, voided
-               ;; turn.usage bills the spend. Consumes the partial buffers;
-               ;; the caller voids the rest. A failure before the first
-               ;; delta seals nothing and records nothing. => (values TEXT
-               ;; THINKING) as streamed, both "" when nothing did.
-               (let ((text (get-output-stream-string partial))
-                     (thinking (get-output-stream-string partial-reasoning)))
+               ;; turn.usage bills the spend. Consumes the partial buffers.
+               ;; A failure before the first delta seals nothing and records
+               ;; nothing. => (values TEXT THINKING) as streamed, both ""
+               ;; when nothing did.
+               (let ((text (get-output-stream-string attempt.text))
+                     (thinking (get-output-stream-string attempt.reasoning)))
                  (when (and *current-durable-turn*
                             (or (plusp (length text))
                                 (plusp (length thinking))))
@@ -2940,9 +2927,9 @@ which the separate turn.usage fact owns. The round index rides *PROVIDER-ROUND*.
                     *current-durable-turn*
                     :attempt provider-attempt
                     :reasoning thinking :text text :detail detail
-                    :stream-duration-ms (stream-cadence-duration-ms cadence)
+                    :stream-duration-ms (stream-cadence-duration-ms attempt.cadence)
                     :disposition disposition)
-                   (when-let (cut (and estimate-p (cut-usage-estimate text thinking)))
+                   (when-let (cut (and estimate-p (cut-usage-estimate attempt text thinking)))
                      (apply #'record-round-usage *current-durable-turn*
                             :voided t :estimated t cut))
                    (notify-turn-facts-committed))
@@ -2963,15 +2950,16 @@ which the separate turn.usage fact owns. The round index rides *PROVIDER-ROUND*.
                ;; the round's estimate, scaled by what this model's counts taught
                (round (* (compiled-context-estimated-tokens context)
                          (context-estimate-ratio config.provider config.model))))
-             (round-identity ()
+             (round-identity (attempt)
                ;; Who answered this round, as its usage fact names it.
                (list :provider config.provider
                      :model config.model
-                     :reasoning-effort (or response-effort
+                     :reasoning-effort (or attempt.response-effort
                                            config.reasoning-effort)
-                     :response-model response-model))
-             (cut-usage-estimate (text thinking &aux (served (plusp cadence.part-count))
-                                                     (thinking-chars (length thinking)))
+                     :response-model attempt.response-model))
+             (cut-usage-estimate (attempt text thinking
+                                  &aux (served (plusp (stream-cadence-part-count attempt.cadence)))
+                                  (thinking-chars (length thinking)))
                "What a round the cancel cut can still say about itself, for the usage
 fact RUN records in its place: the identity the round ran under, and —
 only once the stream proved the server processed the request (a part
@@ -2985,7 +2973,7 @@ output_tokens), so the divider reads the same whichever way the turn ended.
 rather than re-spell; counts NIL when unproven — never a zero the provider
 did not say."
                (let ((output-chars (+ (length text) thinking-chars
-                                      (loop for (nil . buf) in partial-calls
+                                      (loop for (nil . buf) in attempt.tool-calls
                                             sum (length (or (getf buf :arguments) ""))))))
                  (list* :input-tokens (and served
                                            (scaled-estimate))
@@ -2993,7 +2981,7 @@ did not say."
                                             (ceiling output-chars 4))
                         :reasoning-tokens (and served (plusp thinking-chars)
                                                (ceiling thinking-chars 4))
-                        (round-identity))))
+                        (round-identity attempt))))
              (record-fallback (to-provider to-model reason &rest more
                                &aux (move (list :from-provider config.provider :from-model config.model
                                                 :to-provider to-provider :to-model to-model :reason reason)))
@@ -3041,7 +3029,7 @@ did not say."
                                    (list selection-provider selection-model)
                                    (mapcar #'pair fallback-tried))))
                    (find-if (lambda (entry) (not (member (pair entry) ran :test #'equal))) chain))))
-             (try-fallback (e)
+             (try-fallback (attempt e)
                ;; One chain step: re-aim the round at the next configured
                ;; candidate this turn has not tried — resolved through the
                ;; same freeze as the selection (one lane, one credential,
@@ -3068,13 +3056,8 @@ did not say."
                            ;; its own attempt index first, then the seal is
                            ;; cleared: the candidate answers the round from
                            ;; scratch, never as another model's continuation.
-                           (seal-streamed-attempt (provider-error-detail e) "rerun")
+                           (seal-streamed-attempt attempt (provider-error-detail e) "rerun")
                            (setf sealed-reasoning "" sealed-text "")
-                           ;; The candidate's attempt is timed from its own
-                           ;; request: a cadence carried over kept the
-                           ;; refused attempt's first token, and the
-                           ;; candidate's TTFT came out negative.
-                           (void-partial-stream)
                            (setf move (record-fallback provider model reason :status (provider-error-status e)
                                                        :detail (provider-error-detail e))
                                  config candidate
@@ -3098,7 +3081,7 @@ did not say."
                                (getf (first fallback-tried) :said)
                                (nlk:one-line (princ-to-string refusal)))
                          (record-fallback provider model "unresolved" :detail (princ-to-string refusal))
-                         (try-fallback e)))))))
+                         (try-fallback attempt e)))))))
              (announce-retry (e scope delay detail attempt limit continuation)
                ;; One retry, announced twice over. The durable fact carries
                ;; the pre-apply reducer state (notify before apply): ATTEMPT names the
@@ -3148,7 +3131,6 @@ did not say."
                     :live-turn *current-durable-turn*
                     :reason reason)
                  (when turns
-                   (void-partial-stream)
                    ;; The step recorded a floor: the stub lists it as the
                    ;; block the next round's will, so the retry is that
                    ;; round's prefix.
@@ -3163,14 +3145,13 @@ did not say."
                                                    :boundary boundary :history-turns turns
                                                    :floors floors :visible-images images))
                t)
-             (rerun-at-once (e detail &optional (scope :request))
+             (rerun-at-once (attempt e detail &optional (scope :request))
                ;; The failed attempt sealed and journaled as a retry with no
                ;; wait and no ladder climbed, DETAIL naming why, SCOPE the
                ;; budget it spent: => T.
-               (seal-streamed-attempt (provider-error-detail e) "rerun")
+               (seal-streamed-attempt attempt (provider-error-detail e) "rerun")
                (announce-retry e scope 0 detail nil nil nil)
                (incf provider-attempt)
-               (void-partial-stream)
                t)
              (pre-call-govern (&aux (steps 0))
                ;; Admission is deliberately soft: known pressure gets a
@@ -3228,7 +3209,7 @@ did not say."
                                     cap estimate
                                     (or (effective-context-budget config) 0)
                                     +min-usable-output-tokens+))))))
-             (resend-relearned (e)
+             (resend-relearned (attempt e)
                ;; A refusal that names what the request asked of the model
                ;; is the lane's lesson, not the round's verdict
                ;; (RELEARNED-REQUEST): the lane keeps it, and the round goes
@@ -3244,10 +3225,10 @@ did not say."
                (when-let (lesson (and (< relearnings +max-relearnings+)
                                       (relearned-request e config)))
                  (incf relearnings)
-                 (rerun-at-once e (format nil "~a, after: ~a" lesson
-                                          (provider-said (provider-error-detail e)))
+                 (rerun-at-once attempt e
+                                (format nil "~a, after: ~a" lesson (provider-said (provider-error-detail e)))
                                 :relearn)))
-             (withhold-images-and-retarget (e)
+             (withhold-images-and-retarget (attempt e)
                ;; The other recovery step: the request carried images and
                ;; failed, so the round is re-sent without them, a note
                ;; where each stood (context.lisp WITHHOLD-IMAGE-GROUPS says
@@ -3280,11 +3261,13 @@ did not say."
                        (withhold-turn-images
                         turn-id
                         (lambda (n) (withheld-images-note e n :latched t))))
-                     (rerun-at-once e (format nil "~d image~:p withheld after: ~a"
-                                              count (provider-error-detail e)))
+                     (rerun-at-once attempt e
+                                    (format nil "~d image~:p withheld after: ~a" count (provider-error-detail e)))
                      (retarget context.history-turns context.history-boundary
                                context.history-floors groups))))))
-     (loop
+     ;; Keep the failed stream in scope for the handler, but never reuse it.
+     (loop for attempt = (make-attempt-state)
+           for cadence = attempt.cadence do
       (handler-case
           ;; The attempt runs as the identity it targets: a failure names the
           ;; candidate a failover re-aimed the round at, not the selection
@@ -3304,8 +3287,8 @@ did not say."
                 ;; inside the macro unschedules it on every retry path.
                 (nlk:collect-during-wait
                   (handler-bind ((nlk:turn-cancelled-condition
-                                   (lambda (c &aux (text (get-output-stream-string partial))
-                                                   (thinking (get-output-stream-string partial-reasoning)))
+                                   (lambda (c &aux (text (get-output-stream-string attempt.text))
+                                                   (thinking (get-output-stream-string attempt.reasoning)))
                                      ;; A cancel mid-continuation closes
                                      ;; the round with the seal in front
                                      ;; of what streamed since, the same
@@ -3318,25 +3301,21 @@ did not say."
                                        (setf (nlk:turn-cancelled-condition-partial-text c) text))
                                      (when (plusp (length thinking))
                                        (setf (nlk:turn-cancelled-condition-partial-reasoning c) thinking))
-                                     (when partial-calls
+                                     (when attempt.tool-calls
                                        (setf (nlk:turn-cancelled-condition-partial-tool-calls c)
-                                             (mapcar #'cdr (sort (copy-list partial-calls) #'< :key #'car))))
+                                             (mapcar #'cdr (sort (copy-list attempt.tool-calls) #'< :key #'car))))
                                      (setf (nlk:turn-cancelled-condition-partial-usage c)
-                                           (cut-usage-estimate text thinking)))))
-                    ;; One fold per lane: a round with no observer IS the
-                    ;; blocking call. OBSERVER is NIL when nothing wants parts.
-                    (setf cadence.sent-ms (elapsed-ms 0)
-                          loop-guard (attempt-loop-guard config))
-                    ;; Watched until its first token while a candidate a
-                    ;; slow start would leave for stands behind it.
-                    (call-with-attempt-watch
-                     (next-candidate (failover-chain-for "slow_start" fallback-tried))
-                     (lambda ()
-                       ;; a cache refresh due meanwhile waits: this round reads the prefix
-                       (with-round-in-flight ((eval-session-id))
-                         (funcall lane.stream-symbol
-                                  request-context
-                                  :on-part observer))))))
+                                           (cut-usage-estimate attempt text thinking)))))
+                    (setf cadence.sent-ms (elapsed-ms 0))
+                    (let ((observer (attempt-observer attempt config on-part)))
+                      ;; Watched until its first token while a candidate a
+                      ;; slow start would leave for stands behind it.
+                      (call-with-attempt-watch
+                       (next-candidate (failover-chain-for "slow_start" fallback-tried))
+                       (lambda ()
+                         ;; a cache refresh due meanwhile waits: this round reads the prefix
+                         (with-round-in-flight ((eval-session-id))
+                           (funcall lane.stream-symbol request-context :on-part observer)))))))
               (let* ((provider-id config.provider)
                      (model-id config.model)
                      (total (and usage usage.total-tokens))
@@ -3405,14 +3384,14 @@ did not say."
                         cut-recovered t)
                   (when *current-durable-turn*
                     (apply #'record-round-usage *current-durable-turn* :finish-reason finish-reason :voided t
-                           (append (round-identity) (provider-usage-fact-args usage)))
+                           (append (round-identity attempt) (provider-usage-fact-args usage)))
                     (notify-turn-facts-committed))
                   ;; The cut message is sealed into the transcript like any
                   ;; other voided attempt (the provider's own usage already
                   ;; billed it above, so no estimate), then live consumers
                   ;; void what is left, the same signal a transport retry
                   ;; sends.
-                  (seal-streamed-attempt "context-edge length cut" "rerun"
+                  (seal-streamed-attempt attempt "context-edge length cut" "rerun"
                                          :estimate-p nil)
                   (emit-stream-part on-part :stream-retry
                                     :payload (list :attempt 1 :limit 1
@@ -3503,8 +3482,8 @@ did not say."
                     ;; this call performed must hold for the turn's later
                     ;; rounds — the next turn re-snapshots the selection.
                     (return (values message usage finish-reason
-                                    (list :model response-model
-                                          :effort response-effort
+                                    (list :model attempt.response-model
+                                          :effort attempt.response-effort
                                           :continued-from continued-from
                                           :resume-provider-config (and refusal-fallback-p
                                                                        selection-config))
@@ -3513,7 +3492,7 @@ did not say."
           (cond
             ;; A refusal that says how the request should have asked goes
             ;; first: the images arm would read it as theirs.
-            ((resend-relearned e) nil)
+            ((resend-relearned attempt e) nil)
             ;; Our own refusal, when only the measured ratio fills the window
             ;; (FORGET-CALIBRATION-FILLING-WINDOW): the request fits at its
             ;; chars/4 estimate, and the ratio is measured again only after a
@@ -3531,22 +3510,23 @@ did not say."
                   (setf calibration-forgotten-p (forget-calibration-filling-window context)))
              (note-phase "output-room status=recalibrated forgot-ratio=~,2f estimate=~d"
                          calibration-forgotten-p (compiled-context-estimated-tokens context))
-             (rerun-at-once e (format nil "dropped a ~,1fx correction to the prompt estimate after: ~a"
-                                      calibration-forgotten-p (provider-error-detail e))))
+             (rerun-at-once attempt e
+                            (format nil "dropped a ~,1fx correction to the prompt estimate after: ~a"
+                                    calibration-forgotten-p (provider-error-detail e))))
             ;; A request that carried images is re-sent without them first:
             ;; a configuration that names no wire is not the images' fault,
             ;; nor an address nothing listens on, nor a host the request never
             ;; reached, nor a second failure of the same round.
             ((and (not images-withheld-p)
                   (not (typep e '(or provider-config-error provider-connection-refused provider-path-down)))
-                  (withhold-images-and-retarget e))
+                  (withhold-images-and-retarget attempt e))
              (setf images-withheld-p t))
             ;; Before the overflow arm, which it would otherwise match on
             ;; its needles: our own refusal is not the server's verdict, and
             ;; the estimate that produced it must never be observed as a
             ;; window ceiling. Nothing left to withhold means it stands.
             ((typep e 'provider-no-output-room)
-             (seal-streamed-attempt (provider-error-detail e) "stood")
+             (seal-streamed-attempt attempt (provider-error-detail e) "stood")
              (error e))
             ((and (< overflow-recoveries +max-overflow-recoveries+)
                   (provider-overflow-error-p e))
@@ -3583,12 +3563,12 @@ did not say."
             ;; the chain spent each stands, or the ladder below retries it.
             ((let ((refusal-p (and (typep e 'provider-refused) (null fallback-tried))))
                (and (or (typep e 'provider-slow-start) (not (retryable-provider-error-p e)))
-                    (try-fallback e)
+                    (try-fallback attempt e)
                     (or (not refusal-p) (setf refusal-fallback-p t))))
              nil)
             (t
              (unless (retryable-provider-error-p e)
-               (seal-streamed-attempt (provider-error-detail e) "stood")
+               (seal-streamed-attempt attempt (provider-error-detail e) "stood")
                (amend-terminal-failover-note e)
                (error e))
              ;; A lost path's clock starts at its first failure and stops at
@@ -3623,7 +3603,7 @@ did not say."
                     ;; the prompt to go on looping.
                     (continue-p (and (not request-p)
                                      (not (typep e 'provider-reasoning-loop))
-                                     (past-rerun-ceiling-p)))
+                                     (past-rerun-ceiling-p attempt)))
                     ;; A refused connection spends the request budget at once:
                     ;; nothing listens there, and the next attempt hears the same.
                     (exhausted (or (typep e 'provider-connection-refused) (>= used limit)))
@@ -3635,7 +3615,7 @@ did not say."
                (cond
                  ;; The chain is asked once, when the budget is first spent:
                  ;; a candidate on another host may still be reached.
-                 ((and exhausted (not waiting-out-path-p) (try-fallback e))
+                 ((and exhausted (not waiting-out-path-p) (try-fallback attempt e))
                   ;; The chain took the round: the failed attempt is sealed
                   ;; by the fallback itself (disposition rerun), the loop
                   ;; re-runs against the candidate, and the ladder below is
@@ -3648,7 +3628,7 @@ did not say."
                                   (round *lost-path-patience* 60))))
                   ;; An exhausted budget keeps its last attempt too — and
                   ;; the failure says what survived.
-                  (seal-streamed-attempt (provider-error-detail e) "stood")
+                  (seal-streamed-attempt attempt (provider-error-detail e) "stood")
                   (when (continuing-p)
                     (setf (provider-error-note e)
                           "(the stream budget is spent; what streamed across the attempts is kept)"))
@@ -3660,7 +3640,7 @@ did not say."
                   ;; that fact names, and join them to the continuation seal
                   ;; when the policy continues.
                   (multiple-value-bind (text thinking)
-                      (seal-streamed-attempt (provider-error-detail e)
+                      (seal-streamed-attempt attempt (provider-error-detail e)
                                              (if continue-p "continued" "rerun"))
                     (when continue-p (extend-seal text thinking)))
                   ;; A wait past the budget has no limit to count down to:
@@ -3680,10 +3660,6 @@ did not say."
                         (setf stream-attempt (1+ stream-attempt)
                               request-retries-used 0))
                     (incf provider-attempt)
-                    ;; The announcement above already hydrated the rows a client
-                    ;; keeps; voiding the cancel backstop's accumulation the same
-                    ;; way clears only what it did not.
-                    (void-partial-stream)
                     ;; The backoff itself is a cancellable wait: Esc during a
                     ;; long Retry-After pause interrupts the sleep instead of
                     ;; letting the retry fire first.
