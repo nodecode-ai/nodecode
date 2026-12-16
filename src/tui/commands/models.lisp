@@ -20,32 +20,25 @@ is named — with BODY (a JSON object, or NIL)."
    model method (format nil "/api/gateway/sessions/~a/~a" session-id op) body))
 
 ;;; --- the /models provider catalog ------------------------------------------
-;;; The list the wizard opens on is the models.dev provider catalog, not the
-;;; four SDK lanes this image happens to register: the Zig dialog fills it
-;;; from the gateway's models catalog response
-;;; (models_catalog.zig CONNECTDIALOGCATALOGFROMGATEWAY — one row per
-;;; provider, the catalog display name as the label and `N models` as the
-;;; detail), and this shell reads the models.dev cache file every process
-;;; keeps current (provider.lisp MODELS-CATALOG-TABLE). No gateway round-trip is
-;;; involved on either half: the save side is client-side too, entering
-;;; SAVE-PROVIDER-API-KEY into the shared ~/.nodecode/auth.json exactly like
-;;; the Zig TUI's persistConnectDialogApiKey.
+;;; The list the wizard opens on is the models.dev provider catalog, not just
+;;; the four SDK lanes this image happens to register: one row per provider
+;;; (the catalog display name as the label and `N models` as the detail), read
+;;; from the models.dev cache file every process keeps current
+;;; (provider.lisp MODELS-CATALOG-TABLE). No gateway round-trip is involved on
+;;; either half: the save side is client-side too, entering
+;;; SAVE-PROVIDER-API-KEY into ~/.nodecode/auth.json.
 ;;;
-;;; Two additions over the Zig rows: a provider this machine can already
-;;; authenticate says so after the count, with its credential source, and
-;;; once one is connected it heads the list under Suggested, so the list
-;;; also answers "which of these am I connected to" and a saved key returns
-;;; to it: an operator connects every provider they have a key for, then
-;;; Enter on one goes on to its models. The count copy is the Zig one
-;;; verbatim.
+;;; A provider this machine can already authenticate says so after the count,
+;;; with its credential source, and once connected it heads the list under
+;;; Suggested, so the list also answers "which of these am I connected to" and
+;;; a saved key returns to it: an operator connects every provider they have a
+;;; key for, then Enter on one goes on to its models.
 
 ;;; --- /models ---------------------------------------------------------------
 ;;; The wizard state machine lives in tui/dialog.lisp (CONNECT-DIALOG); this op
 ;;; injects the transport-facing halves: the provider rows, the credential
-;;; sink (SAVE-PROVIDER-API-KEY into the shared auth.json — client-side on
-;;; both shells, exactly like the Zig persistConnectDialogApiKey), and what
-;;; Enter on a connected provider opens (the models dialog, the Zig
-;;; post-connect flow).
+;;; sink (SAVE-PROVIDER-API-KEY into auth.json, client-side on both shells),
+;;; and what Enter on a connected provider opens (the models dialog).
 
 (defparameter +connect-pinned-providers+
   '(("anthropic" . "console.anthropic.com/settings/keys")
@@ -112,15 +105,14 @@ NIL."
 (CONNECTED-PROVIDER-IDS), a Suggested heading over the connected
 providers, then the pinned providers, then every other
 models.dev provider the cached catalog carries that a lane can drive -- a
-catalog package one serves, or a connected provider -- then the Zig `Other
-provider` entry (setCatalog appends it after the gateway rows, so it closes
-the list on both shells)."
+catalog package one serves, or a connected provider -- then the `Other
+provider` entry (appended last, so it closes the list on both shells)."
   ;; A new operator meets 302.AI, Abacus and abliteration.ai first, and every
   ;; provider whose package no lane speaks, which a turn could only refuse.
   ;; Without a catalog cache only that entry survives; its id step needs the
   ;; catalog too, and says so (PROVIDER-ID-REFUSAL) rather than saving a key
   ;; no lane could use.
-  ;; Sorted by display name then id: Zig walked a map order a Lisp hash table lacks.
+  ;; Sorted by display name then id for deterministic ordering.
   ;; A provider an uninstalled folder serves is listed too, and picking it
   ;; installs that folder (PICKER-PROVIDER-OFFERS).
   (let ((catalog (models-catalog-table))
@@ -173,7 +165,7 @@ the list on both shells)."
                                  (json-value provider :text "display_name")
                                  id)
                           state
-                          ;; The Zig providerModelCountDetail copy, then
+                          ;; Model-count detail copy, then
                           ;; where a connected provider's credential comes
                           ;; from: `connected (auth.json)', `connected (env)',
                           ;; or `not checked (auth.json)' for a key nothing
@@ -337,8 +329,7 @@ start, and the same key is checked again -- else T."
                             (list verdict (format nil "~a key was not checked: ~a" name words)))
                       (remhash id *key-checks*))
                   (when saved (funcall saved id))
-                  ;; DEVIATION from the Zig materializationSummary copy: the lisp
-                  ;; save writes auth.json only (no config.jsonc provider block),
+                  ;; Save writes auth.json only (no config.jsonc provider block),
                   ;; and the message says exactly what happened -- `works' only
                   ;; when the provider answered the key.
                   (let ((message (format nil "~a key ~:[saved~;works, saved~] to auth.json~@[, not checked: ~a~]"

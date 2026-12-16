@@ -288,7 +288,7 @@ carrying INPUT, then BINDINGS, LET* bindings that may name TURN."
         (is (eq :live (nlk::store-death-verdict path)))))))
 
 (deftest the-owner-publishes-and-retracts-its-gateway-endpoint (with-temp-store (store))
-  ;; PUBLISH-STORE-ENDPOINT is the lease.zig publishEndpoint seam: the port a
+  ;; PUBLISH-STORE-ENDPOINT publishes the gateway port in the lease sidecar so a
   ;; contender attaches to instead of dying on the ownership lock.
   (multiple-value-bind (pid port) (nlk::read-store-holder store.path)
     (is (= (sb-posix:getpid) pid) "the holder names the owner on open")

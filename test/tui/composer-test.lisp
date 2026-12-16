@@ -115,8 +115,8 @@ ABOVE, then expires into the placeholder with the band as it was."
       (is-composer model "" "submit resets the composer")))
   (plain-enter-still-submits "composer-submit" (press model :enter))
   ;; The same claim through the bytes a terminal actually sends. The keymap
-  ;; binds "enter" and "tab" bare, the way the Zig TUI's decoder reports
-  ;; them, and the core's reader reports them bare too. When the two once
+  ;; binds "enter" and "tab" bare, and the core's reader reports them bare
+  ;; too. When the two once
   ;; drifted apart (a reader tagging every C0 byte with ctrl), Enter matched
   ;; no action at all and the composer swallowed it — green suites and a
   ;; dead composer.
@@ -164,8 +164,7 @@ ABOVE, then expires into the placeholder with the band as it was."
 
 ;;; --- the readline editing chords -------------------------------------------
 ;;;
-;;; The Zig composer answers the unix editing set (runtime.zig
-;;; isCursorStartKey/isCursorLeftKey/isDeleteAtCursorKey/...); the lisp
+;;; The composer answers the unix editing set; the
 ;;; composer routes the same chords through the editor.
 
 (deftest composer-answers-the-readline-editing-chords ()
@@ -699,8 +698,8 @@ reader: ESC [ 200 ~, the text, ESC [ 201 ~."
 
 ;;; --- claim 8: the hardware cursor parks on the composer caret --------------
 ;;;
-;;; Zig parks vaxis's real terminal cursor at the composer caret cell
-;;; (composer.zig cursor_visible); the lisp shell mirrors it: the editor
+;;; The shell parks the real terminal cursor at the composer caret cell:
+;;; the editor
 ;;; paints no bracket caret, COMPOSE-FRAME records the
 ;;; caret's frame cell, and SHELL-VIEW hands it to the renderer as the
 ;;; declarative cursor. A docked dialog panel replaces the composer, so the
@@ -739,8 +738,8 @@ reader: ESC [ 200 ~, the text, ESC [ 201 ~."
 
 ;;; --- claim 9: a docked text field takes the hardware cursor with it --------
 ;;;
-;;; Zig turns the cursor off under any docked panel and the panels that own a
-;;; text field put it back on their own row (dockedDialogSearchFocus,
+;;; The cursor hides under any docked panel and panels that own a text field
+;;; put it back on their own row (search field,
 ;;; connectDialogInputFocus). The lisp shell parks the same cell, so an input
 ;;; that is not the composer still shows a real terminal caret.
 
@@ -844,7 +843,7 @@ reader: ESC [ 200 ~, the text, ESC [ 201 ~."
            (box-right (1- (+ 2 (nle::composer-box-width 80)))))
       ;; A row filled to the last text column: the caret parks one column
       ;; inside the box, and the box's last column stays whole as padding
-      ;; (Zig text_right_padding), so neither the text nor the caret ever
+      ;; (text right padding), so neither the text nor the caret ever
       ;; touches the box's right edge — the right padding the operator asks for.
       (type-string model (make-string text-width :initial-element #\a))
       (with-parked-cursor (model)

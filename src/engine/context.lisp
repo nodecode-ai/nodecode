@@ -45,8 +45,8 @@ thinning the rounds older than them is enough.")
   "How much of a tool result a thinned round keeps in the window: its head,
 up to this many characters. A result no longer than twice this stays whole.")
 
-;;; The Zig default_evict_percent (src/gateway/routes.zig): it is the
-;;; operator-command contract, not a tunable — EVICT-SESSION-CONTEXT is its
+;;; Default eviction percent: it is the operator-command contract, not a
+;;; tunable - EVICT-SESSION-CONTEXT is its
 ;;; single owner; the gateway route parse and the local slash op both pass NIL
 ;;; for "operator default" rather than restating the value.
 (defparameter *default-evict-percent* 50
@@ -932,7 +932,7 @@ unit carrying UNIT's own message objects followed by TAIL's."
 ;;; change — every unit but the last, and the last once it is terminal or up
 ;;; to the last cut point its fold reached — pinned to a covered watermark,
 ;;; and each round folds only the facts that arrived since.
-;;; Validity is the Zig covered-prefix recheck — one aggregate query whose
+;;; Validity is a covered-prefix recheck - one aggregate query whose
 ;;; count and max position must both match what the cache recorded; any
 ;;; mismatch (a different database, replayed history) drops the entry and
 ;;; refolds from zero. Cache only: the log remains the sole authority, and a
@@ -1271,9 +1271,8 @@ or NIL when it wrote none."
               kept))))
 
 (defun history-eviction-stub (turns boundary &optional floors)
-  "The provider-context stub standing in for the evicted prefix — the Zig
-renderEvictionStub typography (en dash, middle dots) — with the blocks
-FLOORS cut it into."
+  "The provider-context stub standing in for the evicted prefix (en dash,
+middle dots), with the blocks FLOORS cut it into."
   ;; The recall clause names RECALL-LOG, the kernel read the lisp organism
   ;; actually ships (recall.lisp), spelled as a call the model can run — never
   ;; a tool that does not exist: a road sign pointing at nothing teaches the
@@ -1569,9 +1568,8 @@ on each side of TO."
 
 (defun plan-forced-eviction (turns percent &aux (units (coerce turns 'vector))
                                                 (count (length units)))
-  "Mirror the Zig planForcedEviction over the post-floor tail TURNS: drop
-the oldest whole turns until at least PERCENT of the retained-history token
-estimate is gone."
+  "Plan forced eviction over the post-floor tail TURNS: drop the oldest whole
+turns until at least PERCENT of the retained-history token estimate is gone."
   ;; Whole turns are the unit, so the realized share is the first turn
   ;; boundary at or past the target; the newest turn is always retained, and
   ;; the contiguous non-terminal tail is never evictable (the live rows an
@@ -1711,8 +1709,8 @@ turn up to and including that one (PLAN-EVICTION-THROUGH)."
   ;; to half its bound each time it passes it keeps one prefix for many
   ;; exchanges, where a cut back to the bound itself would move the prefix
   ;; every exchange. Plans against exactly what the next compile would see:
-  ;; the head-visible fold, cut at the existing durable floor (the Zig
-  ;; evictSessionContext posture), read from that floor on: a floor opens a
+  ;; the head-visible fold, cut at the existing durable floor, read from that
+  ;; floor on: a floor opens a
   ;; turn, so what lies below it is already cut, and a room bounded after
   ;; every exchange would otherwise re-read its whole life each time (5,298
   ;; events, 0.9 s, in a replay of the Discord room). Returns NIL when there
@@ -1987,7 +1985,7 @@ and the manual's topics — each replacing a durable row of its name. The
 index of what the organism keeps is pinned first (NLK:PIN-INDEX-SECTION),
 a durable row of its own, and rides behind every other (INDEX-LAST)."
   ;; Failure to read the durable ones warns and degrades to none — standing
-  ;; context is not a turn precondition (the turn_engine.zig error posture);
+  ;; context is not a turn precondition;
   ;; an index that cannot be pinned is a standing notice, and the round goes on.
   (when (and session-id (nlk:store-open-p))
     (handler-case (nlk:pin-index-section session-id #'index-text)
@@ -2253,7 +2251,7 @@ and the pinned tools GONE and BACK since PROMPT last told it."
 ;;; Images belong to the message they arrived with, and to exactly one turn:
 ;;; the durable log keeps the text (the prompt's [Image #N] placeholders, a
 ;;; LOOK's one-line receipt), the attachments ride the live turn's rounds
-;;; and stop there. That is the Zig visible_user_images horizon — a replayed
+;;; and stop there (the visible-user-images horizon) - a replayed
 ;;; history never re-sends megabytes of base64 the model already looked at.
 
 (defun image-content-parts (images)

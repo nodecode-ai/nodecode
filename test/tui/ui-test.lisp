@@ -193,8 +193,8 @@ box: its rows less the day headings over them."
 ;;; The gap closed by D1: apply-event had no methods for tool-call-event and
 ;;; tool-result-event, so tool activity was invisible to every consumer that
 ;;; went through fold-log. The row spine sharpened the invariant: a tool call
-;;; and its result are ONE row keyed by call id (the Zig phase-coalescing
-;;; rule), and a completed turn leaves a persisted finish-divider row.
+;;; and its result are ONE row keyed by call id (phase-coalescing), and a
+;;; completed turn leaves a persisted finish-divider row.
 
 (deftest tool-rounds-visible-through-fold (with-temp-store ())
   (let ((nle::*tool-detail* :developer)
@@ -466,7 +466,7 @@ box: its rows less the day headings over them."
                    (rows prompt hover)) "user body and padding retain the appropriate block surface")))))
 
 (deftest reasoning-renders-as-assistant-prose-under-a-shadow ()
-  ;; The Zig reasoning arm (transcript.zig): the assistant base style, then
+  ;; Reasoning rows use the assistant base style, then
   ;; a dark transparent overlay over the text — not a quieter tone, and not
   ;; a darker block. The lisp port paints the very llines the assistant block
   ;; paints and lays the shadow over the text alone: prose and spans at half
@@ -524,7 +524,7 @@ box: its rows less the day headings over them."
         (is (not (search (fg-sgr muted) all)))))))
 
 (deftest block-bodies-drop-surrounding-whitespace ()
-  ;; Zig render_plan.transcriptMessageBody trims a block body's outer
+  ;; Block bodies trim their outer
   ;; newlines so content cannot out-pad the block-padding policy that owns
   ;; the transcript's vertical rhythm. The lisp policy applies that trim to
   ;; every block kind, not just reasoning and assistant prose.
@@ -633,7 +633,7 @@ surrounding whitespace" kind))))
 
 (deftest streamed-text-coalesces-into-the-adjacent-row ()
   ;; Two deltas are one row; a durable user fact between text rounds breaks
-  ;; adjacency and opens a second row (the Zig adjacent-row rule).
+  ;; adjacency and opens a second row (adjacent-row rule).
   (let ((state (nle::ingest-stream-body nil :text "The answer")))
     (setf state (nle::ingest-stream-body state :text " is 42."))
     (is (= 1 (length (nle::transcript-rows state))))
@@ -912,11 +912,11 @@ surrounding whitespace" kind))))
     (is (equal '("tok1" "tok2" "tok3") (nreverse received)))))
 
 ;;; =========================================================================
-;;; Frame composition gates: the Zig ChatShell stack, canvas, and gutter
+;;; Frame composition gates: stack, canvas, and gutter
 ;;; =========================================================================
 ;;; COMPOSE-FRAME owns the whole terminal grid: the renderer paints uncovered
-;;; cells as reset-background blanks, so parity with the Zig full-frame
-;;; memset (ui.zig ChatShell.render) demands exactly TERM-HEIGHT rows of
+;;; cells as reset-background blanks, so full-frame canvas fill demands
+;;; exactly TERM-HEIGHT rows of
 ;;; TERM-WIDTH columns. Under :none (the pinned suite profile) the frame is
 ;;; plain text, so geometry asserts are byte-level; the painted gate rebinds
 ;;; the profile and the Tungstene palette locally.
@@ -1220,8 +1220,8 @@ its dispatch keeping each frame for LINK-COMMANDS."
   (is (eql 3 (search "a6api-oai" (nth 22 (nle::compose-frame model)))) "the footer's own left text, on the rail"))
 
 (deftest footer-carries-the-reasoning-effort-suffix (with-frame-model (model 80 24))
-  ;; A stored /think selection rides the footer identity (the Zig
-  ;; appendReasoningEffort ` (high)` suffix): the facts the gateway answers
+  ;; A stored /think selection rides the footer identity (the ` (high)`
+  ;; suffix): the facts the gateway answers
   ;; carry it to the next frame, and facts without it remove the suffix.
   (land-model-facts model :provider "a6api-oai" :model "gpt-5.6-sol")
   (is (search "a6api-oai gpt-5.6-sol · ← sessions" (nth 22 (nle::compose-frame model))))
@@ -1273,10 +1273,9 @@ its dispatch keeping each frame for LINK-COMMANDS."
 
 ;;; --- fence syntax highlighting + decoded tool headers -----------------------
 ;;; The tokenizer seams from theme.lisp wired into the display policy: fenced
-;;; code bodies carry syntax-token spans for the fence's language (Zig
-;;; appendBodyTextSegments), and a tool call whose arguments decode to a
-;;; command string renders as that command with shell tokens over a
-;;; function-toned base (Zig shell_command headers).
+;;; code bodies carry syntax-token spans for the fence's language, and a
+;;; tool call whose arguments decode to a command string renders as that
+;;; command with shell tokens over a function-toned base.
 
 (defun span-tone-at (spans pos)
   (loop for span in spans when (and (<= span.start pos) (< pos span.end)) return span.tone))
@@ -1745,9 +1744,8 @@ between them, a search, an edit, a last thought and the answer."
       (is (= 1 (nle::picker-dialog-tab dialog)) "a declined fold hands its arrow to the strip")
       (is (eq dialog model.dialog) "and the dialog stays open throughout"))))
 
-(deftest dialog-panel-renders-the-zig-docked-chrome ()
-  ;; The Zig docked panel (dialog.zig computeDockedDialog + dialogs.zig
-  ;; renderDockedPanel): one padding row, a four-row header whose tab row
+(deftest dialog-panel-renders-docked-chrome ()
+  ;; Docked dialog panel: one padding row, a four-row header whose tab row
   ;; sits at column 3 and whose search/summary row sits at column 4, the
   ;; list body, and a three-row footer carrying its hint on the middle row.
   (with-frame-model (model 80 40 :session-id "dlg-band")
@@ -1898,7 +1896,7 @@ between them, a search, an edit, a last thought and the answer."
     (is (search "48;2;9;9;9" row) "the surface under the tone")))
 
 (deftest docked-panel-keeps-a-canvas-separator-above-it (let ((nle::*color-profile* :truecolor)))
-  ;; Zig's reserveTranscriptAboveDialog stops the transcript at
+  ;; Transcript layout stops at
   ;; `dialog.area.y - 1`, so one canvas row always stands between the last
   ;; transcript line and the panel's own surface. Without that row the
   ;; panel background butts straight onto the transcript and the two
@@ -1940,10 +1938,9 @@ between them, a search, an edit, a last thought and the answer."
                  (nle::docked-panel-row left 40 nil :right nil)))))
 
 (deftest dialog-panel-selection-is-tone-not-a-bar ()
-  ;; Zig marks the selected docked row by tone alone — the composer tone
-  ;; against the system tone — with no marker glyph and no highlight bar.
-  ;; A profile that paints nothing has no tone to spend, so there and only
-  ;; there the row keeps the Zig option-row `> ` gutter.
+  ;; The selected docked row is marked by tone alone - accent against system -
+  ;; with no marker glyph and no highlight bar. A profile that paints nothing
+  ;; has no tone to spend, so there and only there the row keeps the `> ` gutter.
   (let ((model (make-instance 'nle:gateway-chat-model :ws nil :session-id "dlg-tone")))
     (nle::open-picker-dialog model "Sessions" (picker-rows "alpha" "beta") nil)
     (let ((nle::*color-profile* :truecolor))
@@ -1962,7 +1959,7 @@ between them, a search, an edit, a last thought and the answer."
       (is (search "  beta" (nth 6 rows))))))
 
 (deftest dialog-panel-carries-the-answer-demanding-header-shape ()
-  ;; Zig's renderTitledDockedHeader takes its title tone and its third-row
+  ;; Titled docked headers take their title tone and their third-row
   ;; tone as parameters, and the panels that demand an answer rather than a
   ;; pick use the :approval title with a three-row header (the sudo prompt's
   ;; DockedDialogOptions). The panel has to be able to say that, or every
@@ -1990,7 +1987,7 @@ between them, a search, an edit, a last thought and the answer."
         ("●●●●●●" 4 "the masked body follows it")
         (" enter  submit" 6 "and the footer hint sits on the middle footer row")))
     ;; The panel owns its whole background, so a tone carrying a bg of its
-    ;; own must still sit on the surface (Zig shortcutPickerStyle).
+    ;; own must still sit on the surface.
     (let* ((nle::*color-profile* :truecolor)
            (surface (nle::docked-panel-surface-bg))
            (approval-bg (nle::visual-style-bg
@@ -1999,7 +1996,7 @@ between them, a search, an edit, a last thought and the answer."
       (is (not (equal surface approval-bg)))
       (is (not (search (nle::styled " " (nle::vstyle :bg approval-bg)) row))))))
 
-(deftest dialog-panel-windows-and-scrolls-like-zig ()
+(deftest dialog-panel-windows-and-scrolls ()
   ;; computeDialogListViewport pulls the window just far enough to hold the
   ;; selection, and renderShortcutPickerScrollbar sizes the thumb from the
   ;; visible fraction.
@@ -2018,7 +2015,7 @@ between them, a search, an edit, a last thought and the answer."
      "a window at the end puts the thumb flush against the track's last row")))
 
 (deftest picker-detail-key-invokes-the-detail-handler ()
-  ;; The Zig isDialogDetailKey gesture (Right / i / I) on dialogs that
+  ;; The detail gesture (Right / i / I) on dialogs that
   ;; carry an ON-DETAIL handler: the dialog closes first (the on-select
   ;; contract) so the handler can open a successor dialog.
   (let ((model (make-instance 'nle:gateway-chat-model :ws nil :session-id "dlg-detail"))
@@ -2068,7 +2065,7 @@ between them, a search, an edit, a last thought and the answer."
     (is (eq :item detailed) "Right still opens detail on searchable dialogs")))
 
 (deftest picker-key-column-and-detail-hint-render ()
-  ;; The Zig DialogListItem key/label/detail triple and the detail-key hint
+  ;; The key/label/detail triple and the detail-key hint
   ;; on dialogs that carry an ON-DETAIL handler.
   (let ((model (make-instance 'nle:gateway-chat-model :ws nil :session-id "dlg-key")))
     (nle::open-picker-dialog
@@ -2088,7 +2085,7 @@ between them, a search, an edit, a last thought and the answer."
       (is (search " i  details" (nth (- (length rows) 2) rows))))))
 
 (deftest dialog-panel-empty-body-carries-the-empty-label ()
-  ;; Zig prints empty_label in the BODY and leaves the footer's key copy
+  ;; Empty dialogs print empty-label in the BODY and leave the footer's key copy
   ;; alone; the old band spent its hint row saying there was nothing to pick.
   (let ((model (make-instance 'nle:gateway-chat-model :ws nil :session-id "dlg-empty")))
     (nle::open-picker-dialog model "Extensions" '() nil
@@ -2242,7 +2239,7 @@ instant."
   (format nil control (nle::format-clock-minute (ending-at))))
 
 (deftest finish-divider-carries-durable-facts ()
-  ;; The Zig writeTurnFinishDividerText contract: every segment joins only
+  ;; Finish divider contract: every segment joins only
   ;; when its durable fact exists — the lane, the elapse, the outcome word, and
   ;; the wall clock the terminal fact landed at. The turn's counts never join
   ;; it: the header's right lane carries the session cost.
@@ -2259,7 +2256,7 @@ instant."
     ("completed" :provider "prov" :model "vendor/m" "• vendor/m · completed"
      "a provider already spelled inside a slashed model id never doubles")
     ("completed" :model "big-model" :elapsed-ms 12345 "• big-model · 12.3s completed"
-     "the elapse sits before the outcome word, as the Zig line had it"))
+     "the elapse sits before the outcome word"))
   ;; Lane, elapse, outcome and clock join; the round's tokens do not.
   (is (equal (at-clock "• big-model · 12.3s completed (~a)")
              (nle::turn-finish-divider-text
@@ -2530,7 +2527,7 @@ facts, so the elapse reads between them."
              (nle::fallback-line-text "openrouter" "glm-5" "zai" "glm-5" "outage"))))
 
 (deftest context-eviction-folds-divider-and-dims (with-temp-store ())
-  ;; S2: /evict must leave transcript evidence — the Zig context divider
+  ;; S2: /evict must leave transcript evidence - the context divider
   ;; rests at the boundary and the evicted region above it renders dim.
   (seed-completed-turn "evict-ui" "old question" "old answer")
   (seed-completed-turn "evict-ui" "new question" "new answer")
@@ -2549,8 +2546,7 @@ facts, so the elapse reads between them."
                                 (subseq rows 0 divider-position))))
       (is (notany #'nle::transcript-row-evicted-p
                   (subseq rows (1+ divider-position)))))
-    ;; The durable per-fact counts divider: the Zig
-    ;; writeContextEvictionDividerText copy, byte for byte, from the
+    ;; The durable per-fact counts divider copy, byte for byte, from the
     ;; fact's fold counts (1 turn of 2 messages evicted, 2 retained).
     (is-present (counts-row
                  (find "• evicted 1 turn · 2 messages · 2 retained · recall: see log"
@@ -2567,7 +2563,7 @@ workspace_diff — decoded through shasht, the exact replay path shape."
          args))
 
 (deftest workspace-diff-metadata-renders-line-diffs ()
-  ;; The workspace_diff document renders the edit_diff.zig line shape from
+  ;; The workspace_diff document renders the line-diff shape from
   ;; the shipped unified patch: file headers dropped, gutters numbered from
   ;; the hunk header (removed/context old-side, added new-side), removals
   ;; before additions, the disclosure header carrying "+N -M path" stats.
@@ -2950,7 +2946,7 @@ the thunk it queued, LAND the continuation that takes the thunk's answer, READS 
 
 (deftest ctrl-s-toggles-the-sessions-picker
     (with-stubbed-fdefinition (nle::slash-sessions-op (model) "sessions: the op ran"))
-  ;; The Zig open_session_launcher chord, keySpec('s', .{ .ctrl = true }):
+  ;; The sessions-dialog chord (Ctrl+S):
   ;; Ctrl+S is the /sessions door on the keyboard: the chord runs the op --
   ;; its answer lands in the notice lane, the notice /sessions writes -- and
   ;; over the picker itself it is the toggle back, running the panel's own
@@ -3324,7 +3320,7 @@ colour paints, to the OSC8 cell."
 
 (deftest markdown-wide-tables-transpose-to-records ()
   ;; A pipe table too wide for the padded grid transposes to key/value
-  ;; records (Zig emitMarkdownTableKeyValueRow golden): labels align to
+  ;; records: labels align to
   ;; the widest header cell + 3, values word-wrap into the remainder with
   ;; hanging continuations, and a dim rule separates records.
   (let ((lines (md-lines "| name | description |~%|---|---|~%| alpha | first record |~%| beta | second record |"
@@ -3605,7 +3601,7 @@ nothing opens: the target, or NIL."
       (is (eq :standard model.tool-detail) "the binding waits while a dialog is open"))))
 
 (deftest ctrl-f-expands-every-dialog-to-the-window ()
-  ;; Ctrl+F over an open dialog lifts the docked panel from the Zig docked
+  ;; Ctrl+F over an open dialog lifts the docked panel from its docked
   ;; height — and from a dialog's own BODY-ROWS — to every row under the
   ;; shell header: one preference for every dialog, outliving the dialog
   ;; itself, read through the keymap like every other chord.
@@ -3652,7 +3648,7 @@ nothing opens: the target, or NIL."
                                (apply #'picker-rows (loop for i below 30 collect (format nil "k~d" i)))
                                nil :footer-hints :help)
       (is (search " up/down  navigate   ctrl+f  full screen" (hint-row)) "a key-hint set's keys are caps")))
-  ;; A short window: the reach is under the Zig docked height already, so
+  ;; A short window: the reach is under the docked height already, so
   ;; a list long enough for the cap docks as tall as fullscreen and nothing
   ;; overflows — and neither touches the header.
   (with-frame-model (model 80 24 :session-id "dlg-full-short")
@@ -3737,8 +3733,7 @@ the rows of a narrow viewport")
       (mouse-update model #'nlt:make-mouse-release-msg 6 y :button :left)
       (is-shape model (.expanded-tool-call "c1") (.tool-detail eq :standard)
         (.pressed-tool-row null))
-      ;; A second click on the expanded card collapses it (the Zig
-      ;; toggleExpandedToolCall accordion).
+      ;; A second click on the expanded card collapses it.
       (click-at model 6 y)
       (is (null model.expanded-tool-call)))))
 
@@ -3851,7 +3846,7 @@ the panel's first frame row, plus its padding row, plus the header band."
     (+ above 1 header row 1)))
 
 (deftest mouse-hover-pulls-the-dialog-selection ()
-  ;; The Zig handleActiveDialogHover seam: pure motion over an occupied
+  ;; Dialog hover: pure motion over an occupied
   ;; body row pulls the picker selection there and re-fires the highlight
   ;; seam; motion over the header band or past the last occupied row
   ;; leaves the selection alone; a click confirms through the shared
@@ -4111,7 +4106,7 @@ and the DELIVERY its handler declares."
     (pace '(:c :b :a) :wait 0.05)))
 
 (deftest picker-escape-fires-on-cancel (with-frame-model (model 80 24 :session-id "dialog-cancel"))
-  ;; The Zig cancelThemePreviewSession seam: Esc-dismiss invokes ON-CANCEL,
+  ;; Dialog cancel: Esc-dismiss invokes ON-CANCEL,
   ;; a selection does not, and on a searchable picker Esc clears the query
   ;; first without cancelling.
   (let ((cancelled 0))
@@ -4277,8 +4272,7 @@ and the DELIVERY its handler declares."
 
 (deftest selection-wash-is-translucent-cell-blend (let ((nle::*color-profile* :truecolor)))
   ;; The drag selection is a wash of the :selection bg over each cell's
-  ;; current bg — the Zig design_system.selectionOverlayStyle cell loop, at
-  ;; this build's 35% rather than the Zig 55%, so the band reads as a light
+  ;; current bg at 35% alpha, so the band reads as a light
   ;; tint. Fg is kept, so selected content stays in its own colors like a
   ;; browser text selection. Default palette: selection bg (58 63 76) over
   ;; the canvas (28 31 38) blends to (39 42 51); over the diagnostic block bg
@@ -4297,7 +4291,7 @@ and the DELIVERY its handler declares."
       ;; The glyph keeps its own colour.
       (is (equal "38;2;255;126;126" (nlt:cell-fg (nlt:screen-buffer-ref buffer 2 3))))
       ;; Interior rows of a multi-line drag wash the lane's whole width, blank
-      ;; rows included — the Zig cell loop tints over the memset canvas —
+      ;; rows included - tinting over the filled canvas -
       ;; and never the inset, the gap or the rail beside it.
       (is-table (column row bg) (equal bg (cell-bg-at buffer column row))
         (2 3 "48;2;39;42;51" "the canvas under the text blends")
@@ -4393,7 +4387,7 @@ and the DELIVERY its handler declares."
         (3 3 nil) (4 3 t) (77 3 t) (78 3 nil) (79 3 nil) (1 4 nil) (2 4 t) (77 4 t) (5 5 t) (6 5 nil) (2 6 nil) (4 2 nil)))))
 
 (deftest word-span-follows-the-terminal-word-contract ()
-  ;; The Zig IS-WORD-GRAPHEME / WORD-DISPLAY-COLUMN-BOUNDS contract: ASCII
+  ;; Word-boundary contract: ASCII
   ;; alphanumerics and `_', and every non-ASCII character; everything else —
   ;; the hyphen, the space, punctuation — is a separator, where a double-click
   ;; selects nothing at all.
@@ -4407,7 +4401,7 @@ and the DELIVERY its handler declares."
     ("" 0 (nil) "an empty line holds no word")))
 
 (deftest double-click-selects-the-word-under-the-pointer ()
-  ;; The Zig selectTranscriptWordAtCell gesture: the second left press on the
+  ;; Double-click word selection: the second left press on the
   ;; same cell inside the double-click window selects the whole word under the
   ;; pointer. The release copies it and leaves the wash up, and the press pair
   ;; is consumed, so a third click starts a fresh cycle.

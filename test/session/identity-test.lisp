@@ -105,7 +105,7 @@
 
 (deftest create-session-forks-a-child-off-a-fresh-fork (with-temp-store ())
   ;; A parented create without an explicit anchor forks at the parent's
-  ;; CURRENT head (the Zig forkSession default) with a frozen watermark.
+  ;; CURRENT head with a frozen watermark.
   ;; A session that is itself a fresh fork has no turns of its own: its head
   ;; is the ancestor turn it forked at. A child forked off it anchors there —
   ;; a turn of the session's COMPOSED tree, which is what the composed fold

@@ -5,15 +5,14 @@
 (in-package #:nodecode.evolved)
 
 ;;; --- help dialog -------------------------------------------------------------
-;;; The Zig help_dialog.zig distilled onto the picker: the slash-command
-;;; catalog (label + description) followed by the keybind listing, each
-;;; keybind row showing the currently configured chord from the resolved
-;;; keymap. Searchable, like every Zig help-dialog view.
+;;; Help dialog on top of the picker: the slash-command catalog (label +
+;;; description) followed by the keybind listing, each keybind row showing
+;;; the currently configured chord from the resolved keymap (searchable).
 
 (defun help-dialog-rows (model)
   "The help dialog's rows: every slash command (the gateway's cell commands
 included), then every keybind action with its resolved key label."
-  ;; A command carrying the Zig help_detail copy shows it; the dropdown
+  ;; A command carrying help-detail copy shows it; the dropdown
   ;; description covers the rest.
   (append
    (loop for entry in (append *slash-commands* *gateway-commands*)
@@ -28,8 +27,7 @@ included), then every keybind action with its resolved key label."
 
 (defun open-help-dialog (model)
   "Open the keyboard help dialog (the `?` trigger and the /help command)."
-  ;; The Zig shortcut picker counts its entries inside the tab label
-  ;; (shortcuts_tab_label).
+  ;; The shortcut picker counts its entries inside the tab label.
   (let ((rows (help-dialog-rows model)))
     (open-picker-dialog model (format nil "Shortcuts (~d)" (length rows))
                         rows
@@ -41,8 +39,7 @@ included), then every keybind action with its resolved key label."
   nil)
 
 ;;; --- prompt history --------------------------------------------------------
-;;; The Zig composer history, distilled (src/tui/model/composer.zig +
-;;; root.zig navigateComposerHistoryPrevious/Next): newest-first entries,
+;;; Composer history: newest-first entries,
 ;;; dedupe-to-front on submit, a 1000-entry cap, prefix-filtered walking —
 ;;; the draft the walk started from filters which entries Up/Down visit and
 ;;; is restored when Down passes the newest match. Durable across restarts
@@ -50,7 +47,7 @@ included), then every keybind action with its resolved key label."
 ;;; on first recall.
 
 (defparameter *max-composer-history-entries* 1000
-  "Bound on recallable prompts (Zig max_composer_history_entries).")
+  "Maximum number of recallable prompts.")
 
 (define-startup-parameter *composer-history-path*
   (home "composer-history")
@@ -72,7 +69,7 @@ included), then every keybind action with its resolved key label."
 
 (defun note-submitted-prompt (model text)
   "Record TEXT on submit: dedupe to the front, cap, persist, and leave
-navigation reset (Zig appendComposerHistory + history.appendToPath)."
+navigation reset."
   (ensure-composer-history model)
   (let ((entries (cons text (remove text (chat-model-prompt-history model)
                                     :test #'string=))))
@@ -85,8 +82,8 @@ navigation reset (Zig appendComposerHistory + history.appendToPath)."
 
 (defun composer-cursor-at-end-p (ta &aux (value (editor-value ta))
                                          (newline (position #\Newline value :from-end t)))
-  "Whether the caret sits at the very end of the composer text — the Zig
-gate on entering history navigation."
+  "Whether the caret sits at the very end of the composer text (the gate
+on entering history navigation)."
   (and (= (editor-row ta)
           (1- (editor-line-count ta)))
        (= (editor-col ta) (- (length value) (if newline (1+ newline) 0)))))

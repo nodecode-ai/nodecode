@@ -2,8 +2,7 @@
 ;;;;
 ;;;; SPDX-License-Identifier: MIT
 ;;;;
-;;;; The composer's command surface, distilled from the Zig catalog
-;;;; (src/tui/model/slash_commands.zig): one table declaring command identity
+;;;; The composer's command surface: one table declaring command identity
 ;;;; -- name, aliases, usage, description -- read by three consumers that must
 ;;;; agree: the dropdown (prefix filtering), the Enter dispatch (parsing), and
 ;;;; /help (the rendered catalog). Pure material only. Execution lives behind
@@ -35,7 +34,7 @@
   ;; REGISTER-COMMAND), NIL for a builtin and for a shell's copy of the
   ;; gateway's commands. The execution slots name functions defined later, so they are symbols: DISPATCH
   ;; is how the shell calls OP -- :PLAIN (OP MODEL), :ARGS (OP MODEL ARGS), :NAME
-  ;; (OP MODEL NAME), :GUARDED (OP MODEL) behind the Zig usage_help gate, :LOCAL
+  ;; (OP MODEL NAME), :GUARDED (OP MODEL) behind the no-args guard, :LOCAL
   ;; (OP ARGS SESSION-ID) for a model-free command that answers alike with or
   ;; without a shell, NIL for one the shell arm spells out; OP defaults to
   ;; SLASH-<NAME>-OP; HEADLESS answers (ARGS SESSION-ID) without a shell (the op
@@ -67,8 +66,6 @@
 
 (nlk:access (entry slash-command))
 
-;;; The Zig table carries 20 commands; entries land here as their backends
-;;; exist in the organism.
 (defparameter *slash-commands*
   (list (make-slash-command "help" "Show commands and key bindings"
                             :op 'open-help-dialog :headless 'slash-help-text :keybind :help
@@ -254,9 +251,7 @@
                             "What `nodecode web' does: the page's link, opened where there is a display. The operator token rides after the link's #, which a browser never sends to a server: keep the link to yourself. Needs the web cell: turn web on in /cells")
 
 
-        ;; The Zig table's control-surface commands, copy verbatim from
-        ;; src/tui/model/slash_commands.zig:150-157 so the dropdown and the
-        ;; help dialog agree with the Zig TUI.
+        ;; Control-surface commands.
         (make-slash-command "setup" "Set up the organism"
                             :dispatch :guarded :help-detail
                             "Connect a provider, pick a model and its reasoning effort")
@@ -349,10 +344,9 @@ its slash, ARGS the trimmed verbatim tail (\"\" when absent). NIL otherwise."
       (find-gateway-command name)))
 
 (defun slash-no-args-guard (name args)
-  "The Zig executeSlashCommandFromSpec argument gate for usage_help
-commands: NIL when ARGS is empty (proceed); the Zig usage line for a help
-arg (the Zig isSlashHelpArg rule: `help` case-insensitively, or the literal
-flags --help / -h); the Zig rejection line otherwise."
+  "Argument gate for no-arg commands: NIL when ARGS is empty (proceed); the
+usage line for a help arg (`help` case-insensitively, or the literal flags
+--help / -h); the rejection line otherwise."
   (when (plusp (length (or args "")))
     (if (or (string-equal args "help") (member args '("--help" "-h") :test #'string=))
         (format nil "Usage: /~a" name)
@@ -364,7 +358,7 @@ flags --help / -h); the Zig rejection line otherwise."
 (defun slash-suggestions (text &aux (value (or text "")))
   "Catalog entries whose name or an alias starts with TEXT's bare /prefix."
   ;; NIL once the input carries whitespace: a command with arguments underway
-  ;; is past choosing its name (the Zig composerSlashCommandPrefix rule).
+  ;; is past choosing its name.
   ;; The command a whole name names leads, so the name Tab completed stays the
   ;; highlighted row, and its Enter runs that command and not a longer one.
   (when (and (uiop:string-prefix-p "/" value) (notany #'blank-char-p value))

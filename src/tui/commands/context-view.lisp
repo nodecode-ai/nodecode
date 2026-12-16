@@ -572,13 +572,13 @@ decider general.decider_model names, through the gateway's decider-model op
   "Attach MODEL to SESSION-ID: reset folded state and watermarks, then
 resubscribe — the replay that answers rebuilds the transcript."
   ;; A /sessions preview already holding SESSION-ID's folded history seeds the
-  ;; new state (the Zig adoptSessionsDialogPreview promotion), so the
+  ;; new state, so the
   ;; transcript carries the entered session from this frame on rather than
   ;; reading empty until the replay lands. The replay still rebuilds it
   ;; authoritatively.
   ;;
-  ;; An empty destination is the home screen (Zig create_session +
-  ;; isHomeScreen): the landing band is its feedback. A destination with
+  ;; An empty destination is the home screen: the landing band is its
+  ;; feedback. A destination with
   ;; history acknowledges the switch in the five-second composer hint, never
   ;; in transcript chrome. Return NIL so slash/picker callers cannot put the
   ;; acknowledgement back at the transcript tail.

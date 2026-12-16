@@ -1044,7 +1044,7 @@ attach earns its replay."
       (is (search "\"s-ended\"" line) "the line names where the shell ended")
       (is (not (search "s-launched" line)) "and not where it launched"))))
 
-(deftest gateway-command-start-turn-uses-zig-content-array ()
+(deftest gateway-command-start-turn-uses-content-array ()
   (let* ((wire (nlk:encode-client-command
                 (nlk:make-gateway-command
                  :kind :start-turn :command-id "cmd" :correlation-id "corr"
@@ -1287,7 +1287,7 @@ answered as octets. => (values BODY STATUS HEADERS)."
 (deftest gateway-checkpoints-route-serves-query-string-requests (with-temp-gateway (port))
   ;; The real TUI always sends ?limit=N; route matching must strip the
   ;; query string or the request falls through to the catch-all, and LIMIT
-  ;; must keep the newest entries (the Zig list drops from the front).
+  ;; must keep the newest entries (older entries drop from the front).
   (seed-user-inputs "cp-limit" '("first" "second" "third"))
   (with-gateway-http (port :get "/api/gateway/sessions/cp-limit/checkpoints")
     (is (= 200 status) "bare checkpoint listing works")
@@ -1748,8 +1748,8 @@ it is still open SECONDS later."
 (deftest gateway-session-directory-routes (with-temp-gateway (port))
   ;; GET /sessions lists the directory with derived titles, laid out as the
   ;; session fork tree (a child right under its parent, one lane deeper, the
-  ;; DEPTH/LANES/FORK shape the checkpoint listing also sends); a
-  ;; Zig-lexicon array.
+  ;; DEPTH/LANES/FORK shape the checkpoint listing also sends) as a
+  ;; bare JSON array.
   (seed-user-inputs "dir-a" '("first session prompt"))
   (seed-user-inputs "dir-b" '("second session prompt"))
   (nlk:create-session :id "dir-child" :parent "dir-a")
@@ -3755,8 +3755,8 @@ request."
     (is (null nle::*model-config-refusal*))))
 
 (deftest retired-flat-model-keys-are-refused-by-name ()
-  ;; The flat general.default_provider / default_model strings of the Zig
-  ;; schema are refused, never read: the globals stand, the refusal names
+  ;; The retired flat general.default_provider / default_model strings
+  ;; are refused, never read: the globals stand, the refusal names
   ;; the keys and the shape to write, and every shell sees it as the
   ;; snapshot's refusal. A pin missing its lane refuses the same way.
   (with-model-selection-config
@@ -4274,7 +4274,7 @@ request."
 ;;; --- gate: tool-metadata stream contract -----------------------------------
 
 (deftest tool-result-metadata-rides-replay (with-temp-gateway (port))
-  ;; The image display fact of the Zig turn stream: tool_result metadata
+  ;; Image display fact on the turn stream: tool_result metadata
   ;; written once at the durable fact is what BOTH live publication and
   ;; replay project (one encoder, ACCUMULATED-EVENT-FRAME), so the replay
   ;; assertion covers the shared path.
@@ -5162,7 +5162,7 @@ seam — exactly what a key, a search edit, and a hover all reach."
     (is (null (nle::status-said model)))))
 
 (deftest ctrl-s-opens-the-sessions-picker-through-the-keyboard (with-temp-gateway (port))
-  ;; The keyboard door to the picker: the Zig open_session_launcher chord,
+  ;; The keyboard door to the picker: the sessions-dialog chord,
   ;; driven through the real update ladder on a gateway shell, opens the
   ;; picker on the gateway's own listing — the sessions opened in this
   ;; shell's folder, Tab reaching every folder's — and the same chord closes
@@ -5690,8 +5690,7 @@ preview under a picker highlighting it; reads behind it come out of the store."
       (is (not (landing-quiet-p t)) "any other answer is a frame"))))
 
 (deftest gateway-sessions-dialog-hydrates-the-highlighted-session (with-temp-gateway (port))
-  ;; The Zig sessions_dialog_preview lane (pendingGatewaySessionsDialogHistory
-  ;; + sessionsDialogPreview + adoptSessionsDialogPreview) on this shell:
+  ;; The /sessions preview lane on this shell:
   ;; every /sessions selection landing folds the highlighted session's durable
   ;; history into the transcript underneath the dialog — the /themes
   ;; live-preview shape — while the live state stays resident, and Enter

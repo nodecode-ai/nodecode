@@ -5,8 +5,8 @@ src/engine/provider.lisp (PROVIDER-RETRY-DELAY, the idle clock and the
 content clock) bound it.
 
 1. Budget. A request-scope failure (no 200 head) spends the request budget R,
-   any other scope the stream budget S and refills the request one (the
-   attempt.zig reset rule), and a refused connection spends the request budget
+   any other scope spends the stream budget S and refills the request one, and
+   a refused connection spends the request budget
    at once. `requests_le`: a call makes at most (S + 1) * (R + 1) requests to
    one provider - 30 at the defaults (S = 5, R = 4) - and `requests_tight`:
    30 happen. (A context overflow's eviction is its own capped loop, and a

@@ -54,8 +54,8 @@ from the ones COLLECT-DURING-WAIT hid inside provider wait."
            ((and (transcript-select model) (null dialog)
                  (transcript-select-key model key mod)))
            ;; Quit dispatches through the keymap (defaults Ctrl+Q/Ctrl+D).
-           ;; Ctrl+C clears a non-empty composer first (the Zig keybind
-           ;; split), then stops a running turn the way Esc does
+           ;; Ctrl+C clears a non-empty composer first, then stops a
+           ;; running turn the way Esc does
            ;; (INTERRUPT-TURN), and quits only when there is neither --
            ;; Codex's order. Without that order, Ctrl+C would quit a
            ;; running turn instead of stopping it. Read ahead of the dialog
@@ -63,8 +63,8 @@ from the ones COLLECT-DURING-WAIT hid inside provider wait."
            ;;
            ;; Ctrl+D keeps the unix EOF rule every shell and readline
            ;; program shares: it exits only on an empty composer. With text
-           ;; in the box it stays the readline delete-at-cursor (the Zig
-           ;; isDeleteAtCursorKey chord), which the editor below applies.
+           ;; in the box it stays the readline delete-at-cursor chord,
+           ;; which the editor below applies.
            ((and (model-key-matches-p model :quit key mod)
                  (not (and ctrl (characterp key) (char-equal key #\d)
                            (not (composer-empty-p model)))))
@@ -83,7 +83,7 @@ from the ones COLLECT-DURING-WAIT hid inside provider wait."
                   ((interrupt-turn model))
                   (t (return-from update (values model (nlt:quit-cmd))))))
 
-           ;; Ctrl+F over an open dialog flips its panel between the Zig
+           ;; Ctrl+F over an open dialog flips its panel between the
            ;; docked height and every row the window can give it. It is
            ;; read ahead of the dialog's own ladder so every dialog — the
            ;; wizard's text steps included — answers it the same way; with
@@ -165,15 +165,14 @@ from the ones COLLECT-DURING-WAIT hid inside provider wait."
             (toggle-tool-detail model)
             (render-state model))
 
-           ;; `?` on an empty composer opens the keyboard help dialog (the
-           ;; Zig handleHelpDialogKey composer-empty gate); with text it
+           ;; `?` on an empty composer opens the keyboard help dialog;
+           ;; with text it
            ;; stays a printable character.
            ((and (model-key-matches-p model :help key mod)
                  (composer-empty-p model))
             (open-help-dialog model))
 
-           ;; Ctrl+S opens the sessions picker — the Zig
-           ;; open_session_launcher chord (keySpec('s', .{ .ctrl = true })),
+           ;; Ctrl+S opens the sessions picker (open-session-launcher),
            ;; whose lisp surface is /sessions, so both reach the one op. No
            ;; empty-composer gate: switching session is what to do with a
            ;; draft in the box. A shell that cannot reach a gateway answers
@@ -188,10 +187,9 @@ from the ones COLLECT-DURING-WAIT hid inside provider wait."
 
            ;; Ctrl+P on an empty composer opens the command palette: it
            ;; inserts "/" and the slash dropdown appears from the composer
-           ;; text — the palette IS the slash dropdown under another
-           ;; binding (Zig openComposerCommandPalette). With text the key
-           ;; is previous-suggestion navigation while a dropdown is open
-           ;; (Zig isPreviousSuggestionKey) and otherwise a consumed no-op
+           ;; text - the palette IS the slash dropdown under another
+           ;; binding. With text the key is previous-suggestion navigation
+           ;; while a dropdown is open and otherwise a consumed no-op
            ;; — never a raw #\p insert. The dialog branch above already
            ;; suppresses it while any dialog is open.
            ((model-key-matches-p model :open-command-palette key mod)
@@ -211,7 +209,7 @@ from the ones COLLECT-DURING-WAIT hid inside provider wait."
            ;; Dropdown navigation while any suggestion lane matches: the
            ;; slash lane, or the @file token lane. Accept-suggestion
            ;; (default Tab) completes the highlighted row. Ctrl+N walks the
-           ;; list forward (the Zig isNextSuggestionKey chord); its backward
+           ;; list forward; its backward
            ;; twin Ctrl+P is the command-palette branch above, which routes
            ;; to the same dropdown once one is open.
            ((and (composer-suggestions-for model)
@@ -247,7 +245,7 @@ from the ones COLLECT-DURING-WAIT hid inside provider wait."
            ;; composer — the composer scrolls internally with the cursor.
            ((when-let (action (cond ((model-key-matches-p model :page-up key mod) :page-up)
                                     ((model-key-matches-p model :page-down key mod) :page-down)
-                                    ;; Home/End jump the transcript window (Zig scroll_home/end)
+                                    ;; Home/End jump the transcript window (scroll home/end)
                                     ;; while the composer is empty; with text they stay editing keys.
                                     ((plusp (length (editor-value (chat-model-editor model)))) nil)
                                     ((model-key-matches-p model :scroll-home key mod) :home)
@@ -293,7 +291,7 @@ from the ones COLLECT-DURING-WAIT hid inside provider wait."
       ;; Bracketed paste arrives as one message, and it lands where typing
       ;; would: an open dialog's field when it has one — the API key the
       ;; setup wizard asks to have pasted — else the composer, through the
-      ;; collapse rule ([Paste #N] past the Zig bounds).
+      ;; collapse rule ([Paste #N] past the paste collapse bounds).
       ;; An EMPTY paste is the terminal's own paste key over a clipboard that
       ;; holds no text: Windows Terminal keeps Ctrl+V for itself and, with only
       ;; an image copied, sends ESC [ 200 ~ ESC [ 201 ~ and nothing between --
@@ -458,8 +456,7 @@ from the ones COLLECT-DURING-WAIT hid inside provider wait."
     ;; messages: its own keymap (j/k/space/arrows) would fight the composer
     ;; for every keystroke, so the transcript moves only through the
     ;; explicit paging/wheel branches above. Any real edit ends a history
-    ;; walk and re-homes the dropdown selection (the Zig every-text-mutation
-    ;; reset); motion alone does not.
+    ;; walk and re-homes the dropdown selection; motion alone does not.
     (when (and pass-to-editor
                (editor-handle-key (chat-model-editor model) msg))
       (reset-history-navigation model)
@@ -480,10 +477,10 @@ from the ones COLLECT-DURING-WAIT hid inside provider wait."
 ;;; --- frame composition ------------------------------------------------------
 ;;; The whole terminal frame, assembled row by row: the renderer
 ;;; paints any cell the view string does not cover as a reset-background
-;;; blank, so canvas parity with the Zig full-frame memset means emitting
-;;; exactly TERM-HEIGHT rows, each TERM-WIDTH columns, every one carrying
-;;; the canvas background under a painting profile. The stack is the Zig
-;;; ChatShell: blank, header, top padding, the transcript band with its
+;;; blank, so full-frame canvas fill means emitting exactly TERM-HEIGHT rows,
+;;; each TERM-WIDTH columns, every one carrying the canvas background under a
+;;; painting profile. The frame stack is: blank, header, top padding, the
+;;; transcript band with its
 ;;; scroll gutter, a gap, the composer, and the footer lane on tall windows.
 
 (defun pad-frame-row (content used width bg &aux (pad (- width used)))
@@ -493,7 +490,7 @@ from the ones COLLECT-DURING-WAIT hid inside provider wait."
       content))
 
 (defun format-token-count (value)
-  "Compact token count (Zig FooterStatus.appendTokenCount, extended): plain
+  "Compact token count: plain
 below 1000, tenth-precision k to a million, tenth-precision M past it, the
 trailing .0 dropped."
   ;; The M tier exists for the header's bare-occupancy lane: a million-token
@@ -519,7 +516,7 @@ trailing .0 dropped."
         (format nil "~d.~d%" (floor tenths 10) (mod tenths 10)))))
 
 (defun header-status-text (model &key (detail (chat-model-tool-detail model)))
-  "The header's right lane (Zig chatShellHeaderStatus): what the SESSION has
+  "The header's right lane: what the SESSION has
 cost and how full its context is; Standard keeps context and cache hit rate, Developer the bill."
   ;; Both are session-scoped on purpose — this lane is the standing readout
   ;; the operator glances at, so it must not shrink back to a single turn's
@@ -674,8 +671,8 @@ the cwd is a launch fact — and the footer read its GETCWD syscall plus
 pathname parse on every rendered frame.")
 
 (defun workspace-footer-label ()
-  "The workspace identity, home-abbreviated (the Zig workspaceFooterLabel
-rule): `~/src/thing`, bare `~` at home, the trimmed path elsewhere."
+  "The workspace identity, home-abbreviated: `~/src/thing`, bare `~` at home,
+the trimmed path elsewhere."
   (or *workspace-footer-label*
       (setf *workspace-footer-label*
             (home-abbreviated (namestring (uiop:getcwd))))))
@@ -867,7 +864,7 @@ the frame's last column, WIDTH - 1."
          (bar-p (plusp (band-window-max-offset window)))
          ;; The rail is its half-width thumb alone, lit while the pointer
          ;; rests on the gutter or drags it; off the thumb the gutter is
-         ;; canvas. Without this, the Zig gutter's lit column and full-block
+         ;; canvas. Without this, a lit gutter column and full-block
          ;; thumb would read as an empty pane beside the text, and a hairline
          ;; track under the thumb as a line down the whole terminal.
          (hot (rail-hot-p model))
@@ -958,7 +955,7 @@ before its verb: Enter runs its line with the text, Esc puts it away."
   ;; above and below the text rows, text inset 1 more column, no prompt
   ;; glyph. The box carries one row per visible editor row — the editor grows
   ;; to the pi-mono cap and then scrolls internally. The fill tone is :composer while empty and flips to
-  ;; :user-block once the operator types (composer.zig composerContentTone).
+  ;; :user-block once the operator types.
   ;; Typed into while a turn runs, Enter steers that turn: the box warms
   ;; (:composer-steer), an amber half-block stands at its left edge in the
   ;; running line's tool amber, and the bottom pad row names the keys
@@ -1251,8 +1248,8 @@ and surface the one-per-image notice."
      :error-p nil)))
 
 (defun compose-frame (model)
-  "The full frame as a list of exactly TERM-HEIGHT rows (the Zig ChatShell
-stack): blank, header, top padding, the transcript band, the gap, the
+  "The full frame as a list of exactly TERM-HEIGHT rows: blank, header, top
+padding, the transcript band, the gap, the
 composer, and — on windows of 12+ rows — the composer/footer gap, the
 footer, and the final blank; short windows end with two blank rows."
   (let* ((width (max 8 (chat-model-term-width model)))
@@ -1336,9 +1333,9 @@ footer, and the final blank; short windows end with two blank rows."
                (docked-dialog-frame-rows model)
              (forget-composer-origin model)
              ;; The panel replaces the composer, so the composer caret is gone;
-             ;; a panel that owns a text field takes the cursor with it (Zig
-             ;; ui.zig: cursor_vis off, then the dialog's own focus puts it
-             ;; back), and a panel that owns none leaves it hidden.
+             ;; a panel that owns a text field takes the cursor with it
+             ;; (hidden first, then restored by the dialog's own focus),
+             ;; and a panel that owns none leaves it hidden.
              (let* ((dialog (chat-model-dialog model))
                     (inner (- panel-height 2))
                     (header (min (dialog-header-row-count dialog) inner)))
@@ -1382,8 +1379,8 @@ footer, and the final blank; short windows end with two blank rows."
                          (make-list gap :initial-element blank)
                          panel
                          tail))))
-           ;; The composer dropdown docks BELOW the composer (the Zig
-           ;; composer lift), so the band has already yielded its rows
+           ;; The composer dropdown docks BELOW the composer (lifting the
+           ;; composer), so the band has already yielded its rows
            ;; through SYNC-VIEWPORT-GEOMETRY.
            (let ((dropdown (composer-dropdown-panel-rows model width bg)))
              ;; The composer paints, so its caret cell is where the hardware

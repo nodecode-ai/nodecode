@@ -37,7 +37,7 @@ otherwise the bytes of the PNG file at that path."
 (defun ensure-kitty-image (model key payload &aux (cache (chat-model-kitty-image-cache model))
                                                   (cached (gethash key cache)))
   "The transmitted NLT:TERMINAL-IMAGE for PAYLOAD under KEY, transmitting
-once through the program terminal and caching (the Zig AssetCache): NIL
+once through the program terminal and caching: NIL
 when the payload names no PNG this can carry, transmission failed before,
 the cache is full, or no terminal stream exists yet."
   ;; KEY is the call the image belongs to, so a second look at a file that
@@ -45,7 +45,7 @@ the cache is full, or no terminal stream exists yet."
   ;; picture.
   (cond
     ((nlt:terminal-image-p cached) cached)
-    ((or (eq cached :failed) (>= (hash-table-count cache) 16)) nil)   ; Zig max_cached_images
+    ((or (eq cached :failed) (>= (hash-table-count cache) 16)) nil)   ; max cached images
     (t
      (let* ((base64 (image-payload-base64 payload))
             (program (chat-model-program model))
@@ -207,7 +207,7 @@ or the cache is full."
          (entry (gethash key cache)))
     (cond
       ((eq entry :failed) nil)
-      ((and (null entry) (>= (hash-table-count cache) 16)) nil)   ; Zig max_cached_images
+      ((and (null entry) (>= (hash-table-count cache) 16)) nil)   ; max cached images
       (t
        (unless entry
          (let ((pixels (ignore-errors
@@ -870,8 +870,7 @@ so a mutation (or a test) can redefine and faithfully restore the shell."
                  ;; Any-event tracking: hover states need pure motion
                  ;; (:all-motion = 1003h+1006h).
                  :mouse-mode :all-motion
-                 ;; Kitty keyboard, disambiguate-only (CSI >1u) — the
-                 ;; flag the Zig TUI's vaxis init also carries. Legacy
+                 ;; Kitty keyboard, disambiguate-only (CSI >1u). Legacy
                  ;; encodings cannot express Shift+Enter at all: the
                  ;; terminal sends a bare CR for it, so the default
                  ;; insert-newline chord was unreachable without this.
@@ -884,9 +883,7 @@ so a mutation (or a test) can redefine and faithfully restore the shell."
                  ;; decoding, which now reads Ctrl+J correctly too.
                  :keyboard-enhancements t
                  ;; The hardware cursor parked on the composer caret cell,
-                 ;; or hidden (?25l) while no cell owns it — the Zig
-                 ;; vaxis cursor_visible contract. Steady block, matching
-                 ;; the Zig TUI's cursor.
+                 ;; or hidden (?25l) while no cell owns it (steady block).
                  :cursor (when-let (park (chat-model-parked-cursor model))
                            (nlt:make-cursor :x (car park) :y (cdr park)))
                  ;; Inline previews for visible image cards; empty (and

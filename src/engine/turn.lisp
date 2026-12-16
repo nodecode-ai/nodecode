@@ -39,7 +39,7 @@
 
 ;;; --- turn policy ----------------------------------------------------------
 
-;;; Tool rounds within a turn are unbounded, matching the Zig turn engine: the
+;;; Tool rounds within a turn are unbounded: the
 ;;; model decides when to stop, and the real bounds are cancellation, provider
 ;;; failure, and the context budget. AGENT-LOOP's self-calls are all in tail
 ;;; position, so an unbounded round count costs constant stack under SBCL's
@@ -2517,8 +2517,8 @@ The Gateway binds it to flush canonical durable facts; local callers leave it NI
            (or (message-tool-calls message) #())))
 
 (defun assistant-message-empty-p (message)
-  "True when MESSAGE carries no content and no tool calls — the Zig
-empty-response contract: a stream that says nothing user-visible is a failed
+  "True when MESSAGE carries no content and no tool calls (the empty-response
+contract): a stream that says nothing user-visible is a failed
 attempt, not durable history. Reasoning alone is not an answer: a final
 message whose only words are reasoning_content is invisible to the room and
 to every later replay."
@@ -2757,7 +2757,7 @@ as opposed to what the request asked for. NIL entries mean the stream did
 not say.
 
 One context overflow is recovered by evicting one whole turn. Transient
-failures retry under the dual budget (the providers/attempt.zig reducer):
+failures retry under the dual budget:
 request-scope failures (connect, DNS, non-200 head) spend a per-stream-attempt
 request budget, stream-scope failures (truncation, in-stream errors, empty
 responses) spend the stream budget and refill the request budget. Retry-After
@@ -2769,13 +2769,12 @@ name.
 
 A successful round leaves a durable turn.provider_request fact — which exact
 request went out (body sha256, message count, frozen context estimate) and
-what the live stream looked like (part counts, ttft, duration) — the
-turn_engine.zig recordProviderRequestEvent evidence, minus usage, which the
-separate turn.usage fact owns here. The round index rides *PROVIDER-ROUND*."
+what the live stream looked like (part counts, ttft, duration), minus usage,
+which the separate turn.usage fact owns. The round index rides *PROVIDER-ROUND*."
   ;; A provider lane writes its per-call files (a CLI provider's prompt and
   ;; settings) to the scratch folder: a full /tmp must not fail the round.
   (ensure-writable-temporary-directory)
-  (let* (;; The attempt.zig reducer state: the attempt index is the durable
+  (let* (;; Retry reducer state: the attempt index is the durable
          ;; identity and counts every try; the stream attempt only advances on
          ;; stream-scope retries; the request counter is per stream attempt.
          (provider-attempt 1)
@@ -3102,8 +3101,7 @@ did not say."
                          (try-fallback e)))))))
              (announce-retry (e scope delay detail attempt limit continuation)
                ;; One retry, announced twice over. The durable fact carries
-               ;; the pre-apply reducer state (the Zig
-               ;; notifyRetry-before-applyRetry order): ATTEMPT names the
+               ;; the pre-apply reducer state (notify before apply): ATTEMPT names the
                ;; attempt that FAILED. The live part then tells consumers to
                ;; void what that attempt buffered before the retry runs,
                ;; carrying the countdown so a retrying provider looks
@@ -3475,9 +3473,8 @@ did not say."
                        :body-sha256 (nlk::sha256-text request-json)
                        :estimated-context-tokens
                        (compiled-context-estimated-tokens context)
-                       ;; No lisp lane has a per-request parallel-tool-call
-                       ;; switch, so the effective value is always true (the
-                       ;; Zig effectiveParallelToolCalls default arm).
+                       ;; No provider lane has a per-request parallel-tool-call
+                       ;; switch, so the effective value is always true.
                        :parallel-tool-calls-p t
                        :emitted-tool-calls-p (not (null (message-tool-calls
                                                          message)))
@@ -3606,7 +3603,7 @@ did not say."
              ;; Route the failure to its budget by capture scope: :request
              ;; failures spend the per-stream-attempt request budget, every
              ;; other scope spends the stream budget and refills the request
-             ;; one (the attempt.zig reset rule). Scope picks the budget,
+             ;; one. Scope picks the budget,
              ;; never the verdict.
              (let* ((scope (provider-error-scope e))
                     (request-p (eq scope :request))
@@ -3706,7 +3703,7 @@ TURN.TOOL_RESULT fact into both the live stream and replay.")
 
 (defvar *executing-tool-call-id* nil
   "The provider call id of the tool call currently executing, or NIL outside
-tool dispatch. The lisp analog of the Zig ToolContext.tool_call_id: a tool
+tool dispatch. A tool
 body that registers durable side state keyed by its call (the background
 shell registry) reads it here instead of widening every tool lambda list.")
 
@@ -5232,8 +5229,7 @@ outranks the default effort the same way while the turn's effective
         (nlk:turn-cancelled-condition (condition)
           (when (turn-still-open-p turn)
             ;; A cancel that unwound mid-stream still durably closes
-            ;; the round with what streamed (the Zig
-            ;; appendOpenAssistantMessageCompletionsLocked backstop):
+            ;; the round with what streamed:
             ;; the text was billed whether recorded or not, and
             ;; without the fact a resume re-bills the identical round.
             ;; Every block the stream created persists — text, the

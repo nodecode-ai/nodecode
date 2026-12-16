@@ -112,7 +112,7 @@ character at a time; NIL once it closed."
       (is (= 24 (length rows)))
       ;; One match on 80x24: head 0-2, band 3-14, gap 15, composer
       ;; 16-18, the entry row 19 plus the panel's padding row 20, gap
-      ;; 21, footer 22, final blank 23 (the Zig composer lift: the
+      ;; 21, footer 22, final blank 23 (composer lift: the
       ;; dropdown docks BELOW the box and the band yields its rows).
       (is (eql 3 (search "> /themes" (nth 19 rows))))
       (is (not (search "[name]" (nth 19 rows)))))
@@ -230,7 +230,7 @@ character at a time; NIL once it closed."
                 (nle::slash-themes-op model "no-such-theme-exists")))))
 
 (deftest slash-themes-hover-previews-and-esc-restores ()
-  ;; The Zig ThemePreviewSession: the picker opens on the engaged theme,
+  ;; Theme preview session: the picker opens on the engaged theme,
   ;; every highlight the tick delivers (flushed by hand here) hot-loads that
   ;; row's palette without persisting, and Esc restores exactly the
   ;; pre-dialog palette.
@@ -301,9 +301,9 @@ character at a time; NIL once it closed."
                                   "evict" "bogus")
     (cmd null "evict never returns a command") (notice (nle::slash-unoffered "evict"))))
 
-;;; --- claim 11: the Zig control-surface commands -----------------------------
+;;; --- claim 11: control-surface commands -------------------------------------
 
-(deftest slash-catalog-carries-the-zig-control-commands ()
+(deftest slash-catalog-carries-the-control-commands ()
   (flet ((entry (name) (nle::find-slash-command name)))
     (is-let* ((think (entry "think")))
       (think is "/think registers")
@@ -315,17 +315,17 @@ character at a time; NIL once it closed."
       ((entry "models") "Show or change the main, auxiliary and decider models" "models owns provider wiring")))
   (is (null (nle::find-slash-command "run")) "/run left with the run projection")
   (is (null (nle::find-slash-command "extensions")) "/extensions left with the extension registry")
-  (with-frame-model (model 80 24 :session-id "zig-help")
+  (with-frame-model (model 80 24 :session-id "slash-help")
     (let ((details (mapcar #'nle::picker-row-detail (nle::help-dialog-rows model))))
       (is (find (nle::slash-command-help-detail (nle::find-slash-command "models")) details :test #'equal)))))
 
-(deftest slash-usage-guard-matches-the-zig-gate ()
+(deftest slash-usage-guard-rejects-unexpected-args ()
   (is (null (nle::slash-no-args-guard "think" "")))
   (is-each (nle::slash-no-args-guard)
     ("think" "help" "Usage: /think" "help renders the usage line")
     ("think" "HELP" "Usage: /think" "help is case-insensitive")
     ("setup" "--help" "Usage: /setup" "--help renders the usage line")
-    ("setup" "now" "`/setup` does not take arguments." "other args render the Zig rejection"))
+    ("setup" "now" "`/setup` does not take arguments." "other args render the rejection"))
   (with-frame-model (model 80 24 :session-id "guard")
     (multiple-value-bind (notice cmd)
         (nle::execute-slash-command model "setup" "help")
@@ -412,7 +412,7 @@ NOW: two listings and the failed one."
             nle::picker-row-value)))
 
 ;;; --- claim 13b: bare /models reads the shared config ------------------------
-;;; The Zig gateway_models_catalog client pipeline: the models.dev catalog is
+;;; Models catalog pipeline: the models.dev catalog is
 ;;; merged with the configured provider models (a known row takes the
 ;;; configured window, config-only models are appended) and retained to the
 ;;; credentialed provider set, sorted model id then provider id.
@@ -972,7 +972,7 @@ row's index, NIL when no row matched."
   (nle::connect-dialog-step (apply #'dialog-after model keys)))
 
 ;;; The provider list is the models.dev catalog, not the four SDK lanes this
-;;; image registers (the Zig connectDialogCatalogFromGateway shape). The
+;;; image registers. The
 ;;; fixture below stands in for the cache file the gateway writes, so the
 ;;; list is deterministic and independent of whatever the machine has
 ;;; fetched.
@@ -987,7 +987,7 @@ row's index, NIL when no row matched."
 as the display name, one with no model a turn can run on, and one whose
 package no lane speaks.")
 
-(deftest slash-connect-walks-the-zig-wizard ()
+(deftest slash-connect-walks-the-wizard ()
   (with-model-listings (:catalog +connect-catalog-fixture+)
     (with-frame-model (model 80 24 :session-id "connect-wiz")
       (with-slash-dialog (dialog model "models" "") "/models opens silently"

@@ -5,19 +5,17 @@
 (in-package #:nodecode.evolved)
 
 ;;; --- the /models wizard -----------------------------------------------------
-;;; src/tui/model/models_dialog.zig distilled onto the dialog slot: a
-;;; four-step flow (provider list -> optional custom id -> API key -> a
-;;; failure's result) with the runtime.zig handleConnectDialogKey key ladder.
+;;; Four-step /models connect wizard on the dialog slot (provider list ->
+;;; optional custom id -> API key -> failure result).
 ;;; A saved key returns to the list, which then opens on the connected
 ;;; providers, so one open connects as many providers as the operator has
 ;;; keys for. The dialog is transport-free: the shells inject the rows,
 ;;; ON-SAVE (persist the credential, => (values message error-p)) and
-;;; ON-SUCCESS (what Enter on a connected provider opens — the models
-;;; dialog, per the Zig flow).
+;;; ON-SUCCESS (what Enter on a connected provider opens - the models
+;;; dialog).
 
 ;;; On the two input steps the :EMPTY-LABEL string is the field's own rule
-;;; line rather than an empty-list label, which is the slot the Zig body
-;;; prints it in. Verbatim minus the connect_setup_required arms — the Lisp
+;;; line rather than an empty-list label. The Lisp
 ;;; shell has no startup-forced connect flow, so it has no `ctrl+c twice
 ;;; quits` state to describe.
 (defparameter +connect-steps+
@@ -74,7 +72,7 @@
      :context "Errors"
      :subtitle "Credential setup needs attention."
      :hint "enter retry  esc back"))
-  "The Zig connectDialogView switch, one row per step, keyed by the PICKER
+  "Per-step view copy for the /models connect wizard, keyed by the PICKER
 slot each string lands in: the muted context label beside the Connect tab
 (connectHeaderStepLabel), the summary the header's third row carries
 wherever the step is not searching, the footer copy, the body's empty /
@@ -170,8 +168,7 @@ while its cell starts, `waiting for the sign-in… 1.3s' on the sign-in step."
 (defun connect-clear-credential (dialog)
   "Drop everything the flow has gathered about a provider."
   ;; Backing out to the list and picking a fresh entry both start from
-  ;; nothing, and the secret goes with the rest (the Zig zero-on-clear
-  ;; discipline).
+  ;; nothing, and the secret goes with the rest (zero-on-clear).
   (setf (connect-dialog-provider-id dialog) ""
         (connect-dialog-provider-label dialog) ""
         (connect-dialog-custom-p dialog) nil
@@ -428,7 +425,7 @@ folder's sign-in still waiting without it."
                        (render-state model))))))
 
 (defun connect-back (model dialog)
-  "One step back (the Zig backConnectDialog): from the provider step the
+  "Step back in the connect dialog: from the provider step the
 flow closes; either input step drops the half-gathered credential and
 returns to the list; the result -- a failure's -- returns to the step it
 interrupted, which is the custom-id step exactly when the id was typed
@@ -459,8 +456,8 @@ checked."
          (connect-enter-step dialog (if (connect-dialog-custom-p dialog) :custom-provider :api-key))))))
 
 (defun connect-dialog-key (model dialog key &key ctrl alt &aux (step (connect-dialog-step dialog)))
-  "The keys the /models wizard takes away from the shared picker ladder
-(runtime.zig handleConnectDialogKey): Esc steps back through the flow
+  "The keys the /models wizard overrides from the shared picker ladder:
+Esc steps back through the flow
 instead of closing it, Enter advances the step instead of selecting a row,
 and past the provider list every key belongs to the step, because no list is
 showing for one to mean anything else."
@@ -488,7 +485,7 @@ showing for one to mean anything else."
            (connect-ask-key dialog row)))
      t)
     ((eq key :enter)
-     ;; The Zig submit + persist ladder; a failed save is the result step's message.
+     ;; Submit + persist ladder; a failed save is the result step's message.
      (ecase step
        (:provider
         (let* ((row (selected-of (picker-visible-rows dialog)
@@ -509,7 +506,7 @@ showing for one to mean anything else."
                   (t (connect-ask-key dialog row))))))
        (:custom-provider
         (let ((input dialog.input))
-          ;; The Zig validProviderId rule; surrounding whitespace rejects, never trims.
+          ;; Strict provider id syntax; surrounding whitespace rejects, never trims.
           (when (ppcre:scan "^[a-z0-9][a-z0-9_-]*\\z" input)
             (setf (connect-dialog-provider-id dialog) input
                   (connect-dialog-provider-label dialog) input
@@ -576,10 +573,10 @@ showing for one to mean anything else."
                   (connect-back model dialog))))
      t)
     ;; The two input steps hand every other key down to the picker's
-    ;; input arm, which edits the field uncapped — a provider id or an
-    ;; API key is not a search query, and Zig caps neither.
+    ;; input arm, which edits the field uncapped - a provider id or an
+    ;; API key is not a search query and has no length cap.
     ;; The result step has no field of its own: a stray character is
-    ;; swallowed exactly as Zig swallows it, and the edit keys still reach
+    ;; swallowed, and the edit keys still reach
     ;; the provider query underneath, which is what backing out returns to.
     ((eq step :result)
      (unless (and (characterp key) (not ctrl) (not alt)
@@ -615,6 +612,6 @@ showing for one to mean anything else."
   nil)
 
 ;;; The slash dropdown's rows render through the shared composer dropdown
-;;; panel above (COMPOSER-DROPDOWN-PANEL-ROWS): one Zig row shape for every
+;;; panel above (COMPOSER-DROPDOWN-PANEL-ROWS): one row shape for every
 ;;; completion lane.
 

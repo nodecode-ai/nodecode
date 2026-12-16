@@ -463,13 +463,13 @@ FRAMES, or of COMMAND's when one is named."
 
 ;;; --- /tree files preview + restore confirm stage --------------------------
 ;;; Gate claims:
-;;;   CP10. The files-preview labels match the Zig chrome exactly: "N file
+;;;   CP10. The files-preview labels render cleanly: "N file
 ;;;         change(s)", up to 3 paths ", "-joined with ", +K more", and the
 ;;;         selected-row "  ·  " composition.
 ;;;   CP11. The restore confirm stage interposes before any user-prompt
 ;;;         navigation: two options with exact copy, Enter fires the chosen
 ;;;         restore scope, Esc closes without navigating, and a row without
-;;;         a recorded capture refuses with the Zig missing copy.
+;;;         a recorded capture refuses with the missing-capture copy.
 ;;;   CP12. The highlighted /tree row lazily fetches its files once and the
 ;;;         FETCH IS the count (|paths|): rows without a capture never
 ;;;         fetch, a loaded row never refetches, a failed fetch retries on
@@ -483,21 +483,21 @@ FRAMES, or of COMMAND's when one is named."
 ;;;   CP14. The listing carries checkpoint_id and the tree shape, its tail
 ;;;         read under limit, and it carries NO file count (an absent count
 ;;;         says `ask the files route' rather than `nothing changed'); the
-;;;         files route serves the Zig payload shape, and navigate's
+;;;         files route serves the expected payload shape, and navigate's
 ;;;         restore_files:false moves the head while leaving disk alone.
 
 (deftest checkpoint-files-labels ()
   (is-table (expected label) (equal expected label)
     ("1 file change" (nle::checkpoint-file-change-label 1) "singular drops the s")
     ("3 file changes" (nle::checkpoint-file-change-label 3) "plural keeps the s")
-    ("a.zig, b.zig" (nle::checkpoint-file-list-label '("a.zig" "b.zig"))
+    ("a.lisp, b.lisp" (nle::checkpoint-file-list-label '("a.lisp" "b.lisp"))
      "short lists join with comma-space")
-    ("a.zig, b.zig, c.zig, +2 more"
-     (nle::checkpoint-file-list-label '("a.zig" "b.zig" "c.zig" "d.zig" "e.zig"))
+    ("a.lisp, b.lisp, c.lisp, +2 more"
+     (nle::checkpoint-file-list-label '("a.lisp" "b.lisp" "c.lisp" "d.lisp" "e.lisp"))
      "overflow folds into +K more after three paths")
     ("  ·  3 file changes" (nle::checkpoint-files-suffix 3) "bare count before the path list lands")
-    ("  ·  5 file changes: a.zig, b.zig, c.zig, +2 more"
-     (nle::checkpoint-files-suffix 5 '("a.zig" "b.zig" "c.zig" "d.zig" "e.zig"))
+    ("  ·  5 file changes: a.lisp, b.lisp, c.lisp, +2 more"
+     (nle::checkpoint-files-suffix 5 '("a.lisp" "b.lisp" "c.lisp" "d.lisp" "e.lisp"))
      "landed list appends after a colon")
     ("  ·  2 file changes" (nle::checkpoint-files-suffix 2 ())
      "an empty landed list keeps the bare count"))
@@ -950,7 +950,7 @@ picker, under STUBS too."
                 row (lambda (checkpoint-id)
                       (push checkpoint-id fetches)
                       (if fetch-ok
-                          (values (list "a.zig" "b.zig") t)
+                          (values (list "a.lisp" "b.lisp") t)
                           (values nil nil)))))
              (open-tree (&rest rows)
                (nle::open-picker-dialog model "Tree" rows
@@ -964,7 +964,7 @@ picker, under STUBS too."
                (nle::picker-flush-highlight model)))
       (open-tree (row "cp-a") (row "cp-b") (row nil))
       (is (equal '("cp-a") fetches) "the opened row fetched its files")
-      (is (equal "  ·  2 file changes: a.zig, b.zig" (first-suffix)))
+      (is (equal "  ·  2 file changes: a.lisp, b.lisp" (first-suffix)))
       (is (= 2 (getf (nle::picker-row-value (first-row))
                      :file-change-count)) "the fetch stamped the count")
       ;; Arrow moves stage the highlight and the frame clock's tick delivers

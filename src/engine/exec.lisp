@@ -2,15 +2,15 @@
 ;;;;
 ;;;; SPDX-License-Identifier: MIT
 ;;;;
-;;;; The lisp port of tools/background_exec.zig, folded onto the one
-;;;; tool this image registers: eval (registered here, over turn.lisp's
+;;;; Background execution for the one tool this image registers: eval
+;;;; (registered here, over turn.lisp's
 ;;;; eval snippet) parks still-evaluating forms in the registry and keeps them
 ;;;; evaluating on an image thread under the run tool's yield-and-background
 ;;;; lifecycle. One authority for every piece of work that outlives its tool
 ;;;; call: the parked awaits, the gateway watcher's live-only output frames,
 ;;;; and the band rows all read the same state.
 ;;;;
-;;;; Retention horizons (src/protocol/background_exec.zig authority table):
+;;;; Retention horizons:
 ;;;;   - Durable: the turn.tool_result facts — the backgrounding handoff
 ;;;;     written by the tool call and the watcher-appended exit fact
 ;;;;     (lifecycle.lisp RECORD-BACKGROUND-SHELL-EXIT).
@@ -60,7 +60,7 @@ character in whatever the cut produces."
         do (incf index (if back -1 1))
         finally (return index)))
 
-;;; --- streaming text sanitizer (port of tools/pty.zig TextSanitizer) ---
+;;; --- streaming text sanitizer -----------------------------------------
 ;;; Raw terminal bytes -> plain text: printable ASCII, '\n' and '\t' pass, a
 ;;; lone '\r' becomes '\n' (CRLF collapses), CSI/OSC/DCS/PM/APC sequences,
 ;;; two-byte ESC sequences, other C0 controls, and invalid UTF-8 drop. It is
@@ -96,8 +96,7 @@ fresh plain-text octets and how many terminal control sequences this call
 removed — every ESC-led sequence and every bare C0/DEL byte."
   ;; State persists across calls for torn sequences. The count is what lets a
   ;; consumer say the controls existed: the reducer's one lossy step,
-  ;; otherwise invisible, since the Zig original kept a raw lane beside it and
-  ;; this port has none.
+  ;; otherwise invisible since no separate raw lane is kept beside it.
   (symbol-macrolet ((state sanitizer.state)
                     (len sanitizer.utf8-len)
                     (need sanitizer.utf8-need)
@@ -180,7 +179,7 @@ sanitizer — a printed eval value, the inline eval's captured output."
                         text :external-format '(:utf-8 :replacement #\?)))
     (note-removed-controls (octets-to-text clean) dropped)))
 
-;;; --- band preview material (port of src/tui/model/background.zig) ---------
+;;; --- band preview material ----------------------------------------------
 ;;; Pure functions shared by the client reducer (client/client.lisp) and, later, the
 ;;; band renderer. Previews are bounded on both ends so a chatty process
 ;;; cannot grow the model without bound.
@@ -245,9 +244,8 @@ run every redraw into one line."
   out)
 
 ;;; --- band row (the client reducer's state element) --------------------------
-;;; Mirror of src/tui/model/background.zig BackgroundProcessRow. :PREPARING
-;;; is UI-only — the wire only ever reports running/exited. STREAM-INDEX is a
-;;; lisp-dialect addition: the lisp gateway's item_delta tool_call frames
+;;; :PREPARING is UI-only - the wire only ever reports running/exited.
+;;; STREAM-INDEX lets pre-call-id item_delta tool_call frames
 ;;; carry a provider index but no call id, so pre-call-id stream fragments
 ;;; key by index until the durable tool_call_started fact adopts the row.
 
@@ -283,7 +281,7 @@ the first."
           (max 0 (1- (count-if (lambda (line) (ppcre:scan "[^\\x00-\\x20\\x7f]" line))
                                (uiop:split-string raw :separator '(#\Newline)))))))
 
-;;; --- partial-JSON command extraction (tool_render.zig port) ----------------
+;;; --- partial-JSON command extraction -------------------------------------
 ;;; The preparing band row's command preview grows in place while argument
 ;;; fragments stream: the probe tolerates a truncated tail, returning the
 ;;; still-open string value of "command"/"cmd"/"code".
@@ -357,17 +355,15 @@ value opens."
        (partial-json-string arguments name :pick :scanning)))))
 
 
-;;; --- tool family (src/protocol/cell_effects.zig) ---------------------------
+;;; --- tool family ---------------------------------------------------------
 
 (defun seeds-background-band-p (name)
   "Streamed calls of these tool names seed a preparing background-band row."
   ;; An exec call lives under the transcript status bar for its whole
   ;; in-flight life — argument streaming AND execution (the wire cannot tell
   ;; them apart: the durable result is the first fact after dispatch) — and
-  ;; its tool panel joins the transcript when the result retires the row. The
-  ;; zig set is the shell families; "eval" is the lisp-dialect addition with
-  ;; no cell_effects.zig counterpart — the organism's own exec, which takes
-  ;; the same in-flight surface treatment.
+  ;; its tool panel joins the transcript when the result retires the row.
+  ;; Includes shell tool families plus "eval", the organism's own exec.
   ;; EQUALP compares two strings as STRING-EQUAL does, and a name that is no
   ;; string equals none of them.
   (and (member name '("snippet" "run" "bash" "shell" "sh" "exec_command"
@@ -467,7 +463,7 @@ and every EXEC-UPDATE of it carries."
   ;; The change broadcast: parked waits sleep on this instead of a fixed
   ;; tick, so an exit or fresh output is observed immediately.
   (change (bt2:make-condition-variable :name "exec-change") :read-only t)
-  ;; Spawn order, matching the Zig append order: LIST-EVALS reads it
+  ;; Spawn order (append order): LIST-EVALS reads it
   ;; forward, the newest-running selection walks it from the end.
   (processes '() :type list)
   (next-id 1000 :type integer))
@@ -1228,9 +1224,9 @@ TIMEOUT-SECONDS."
                (loop for process in registry.processes never (eq :running process.status)))))
 
 (defun destroy-all-execs (registry)
-  "Empty the registry and reclaim every process — the Registry.deinit half
-of the Zig shutdown contract, which the image-lifetime DEFGLOBAL registry
-otherwise never performs across gateway restarts: remove every entry under
+  "Empty the registry and reclaim every process on shutdown (which the
+image-lifetime DEFGLOBAL registry otherwise never performs across gateway
+restarts): remove every entry under
 the lock, then kill/join/close outside it (EXEC-DESTROY-PROCESS joins the
 wait thread and must not hold the lock)."
   ;; Callers own the durable exit-fact ordering: collect the final updates
@@ -2942,8 +2938,8 @@ newline says so, since a reader that counts newlines finds one line fewer."
 ;;; --- look: an image file, shown at the next round ------------------------
 ;;; The model has no eyes of its own on the filesystem: an image it wants to
 ;;; see must ride a provider round as an image part, and the one shape every
-;;; lane carries is a user message of image parts (the Zig kernel's
-;;; injectToolGeneratedImages; codex's view_image puts the same bytes inside
+;;; lane carries is a user message of image parts (whereas codex's
+;;; view_image puts the same bytes inside
 ;;; the function_call_output, which only the Responses wire can hold). The
 ;;; verb stages the file on the live turn under its own call id (turn.lisp
 ;;; *TURN-IMAGES*), the engine places it behind this round's tool results
@@ -3221,20 +3217,20 @@ nothing, which is no fence's to repeat."
                               (encode-json-object arguments)
                               (format nil "~s" arguments))))))))
 
-;;; --- band surface plan (src/tui/render_plan.zig background cluster) ---------
+;;; --- band surface plan ---------------------------------------------------
 ;;; Pure material for the status-bar band renderer (tui/paint.lisp) and its tests:
 ;;; budget, newest-first ordering with the overflow collapse, and the
 ;;; frozen-head/marker/live-tail output window.
 ;;; All display-line semantics reuse the preview counters the reducer keeps.
 
 (defconstant +background-max-output-lines+ 5
-  "render_plan.zig max_background_process_output_lines.")
+  "Maximum output lines shown in a background-process band row.")
 
 ;;; The glyph is an activity odometer (a stalled process visibly freezes), not
 ;;; a wall-clock spinner: the index is ACTIVITY-EVENTS mod 8.
 (defparameter +background-odometer-frames+
   #("⠁" "⠂" "⠄" "⡀" "⢀" "⠠" "⠐" "⠈")
-  "render_plan.zig activity odometer frames, verbatim order.")
+  "Activity odometer frames for running background processes.")
 
 (defun background-odometer-mark (activity-events)
   (aref +background-odometer-frames+ (mod (max 0 activity-events) 8)))
@@ -3245,14 +3241,14 @@ still open."
   (+ (bg-band-row-output-seen-lines row) (if (bg-band-row-output-line-dirty row) 1 0)))
 
 (defun background-output-window (row spare &optional (cap +background-max-output-lines+))
-  "The output window shape for ROW at SPARE rows, its tail at most CAP lines
-(render_plan.zig backgroundOutputWindow), or NIL without output."
+  "The output window shape for ROW at SPARE rows, its tail at most CAP lines,
+or NIL without output."
   ;; => plist
   ;;   (:head LINES :omitted N :tail LINES :collapse-p BOOL)
   ;; COLLAPSE-P marks the spare==1 shape: the omission collapses into the single
   ;; tail row's gutter as ⋮, uncounted.
   (let* ((total (bg-row-written-lines row))
-         ;; display lines are the non-empty ones (model/background.zig display-line counting)
+         ;; display lines are the non-empty ones
          (kept (remove "" (nlk:lines (octets-to-text (bg-band-row-output-tail row))) :test #'equal))
          ;; a tail that dropped earlier output was cut by bytes, partway into
          ;; its first line: the exec view reads every kept line (KEPT-TAIL-TEXT)
@@ -3282,7 +3278,7 @@ still open."
 up to 400 lines of tail -- what the exec view and an open band exec show."
   (background-output-window row 403 400))
 
-;;; --- tool-result display projection (protocol/background_exec.zig) ----------
+;;; --- tool-result display projection --------------------------------------
 
 (defun shell-result-display-text (text &aux (parsed (ignore-errors (nlk:decode-json (or text "")))))
   "parseOutputEnvelope: the display body for a run/write_stdin result —

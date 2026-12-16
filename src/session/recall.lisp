@@ -4,10 +4,8 @@
 ;;;;
 ;;;; The event log is lossless and eviction only moves a visibility floor
 ;;;; (context.lisp): what leaves the window never leaves the log. This file is
-;;;; the read the eviction stub advertises — the lisp analog of the Zig
-;;;; v_history + `nodecode db` recall contract, collapsed to two functions
-;;;; because eval already is the programmatic-read tool the Zig side had
-;;;; to route through a CLI.
+;;;; the read the eviction stub advertises, collapsed to two functions
+;;;; because eval already provides programmatic access to the store.
 ;;;;
 ;;;; Scan large, return small: RECALL-LOG matches SQL-side and returns clipped
 ;;;; one-line rows, because its output prints straight back into the very

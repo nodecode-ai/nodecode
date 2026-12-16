@@ -327,7 +327,7 @@ own log, or that of any session it composes by reference."
          (unless (session-created-fact-p parent)
            (error 'unknown-parent-session :session-id parent))
          ;; A parented create without an explicit anchor forks at the
-         ;; parent's CURRENT head (the Zig forkSession default); a parent
+         ;; parent's CURRENT head; a parent
          ;; with no turns yet degrades to a plain unanchored child, and a
          ;; DETACHED create reads no head at all: its edge is provenance
          ;; and its history begins at its own first turn.

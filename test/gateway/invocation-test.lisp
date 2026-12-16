@@ -2,7 +2,7 @@
 
 (in-package #:nodecode.test)
 
-(deftest invocation-serializes-zig-shaped-context ()
+(deftest invocation-serializes-wire-shaped-context ()
   (let* ((value (test-invocation
                  :source (nlk:make-invocation-source "gateway" :id "session-1")
                  :transport (nlk:make-invocation-transport

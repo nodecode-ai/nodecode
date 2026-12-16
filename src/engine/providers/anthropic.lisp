@@ -23,8 +23,8 @@
 ;;; (pi-mono clampReasoning). Mutable material.
 (defparameter *anthropic-thinking-budgets*
   '(("minimal" . 1024) ("low" . 4000) ("medium" . 8000) ("high" . 16000))
-  "Reasoning-effort name to thinking budget_tokens (the model_controls.zig
-budget tiers), for the models that spend thinking as a token budget.")
+  "Reasoning-effort name to thinking budget_tokens tiers, for models that
+spend thinking as a token budget.")
 
 (defun apply-anthropic-usage (accum table)
   "Fold one Messages usage object into ACCUM. Input already excludes cache reads."
@@ -82,8 +82,7 @@ THINKING-P."
                    (when thinking-p
                      ;; Redacted thinking replays first, as opaque data blocks: the model
                      ;; reasoned, the API encrypted it, and the replay contract requires
-                     ;; the ciphertext back verbatim ahead of the visible content
-                     ;; (messages_request_body.zig makeAnthropicReasoningContent).
+                     ;; the ciphertext back verbatim ahead of the visible content.
                      (loop for data across (json-array msg "reasoning_redacted_data")
                            when (stringp data)
                              do (push (json-object "type" "redacted_thinking" "data" data)
@@ -388,8 +387,7 @@ request that thinks."
 ;;; honours at most four cache_control breakpoints per request. The tail
 ;;; marker is the one that makes a multi-round turn cheap (round N+1 reads
 ;;; round N's whole prompt); the static markers are fallback match points for
-;;; when the tail no longer matches (messages_request_body.zig
-;;; applyCacheBreakpoints, budget and spend order verbatim, for a turn with
+;;; when the tail no longer matches (budget and spend order for a turn with
 ;;; no turn ahead of it in the window).
 ;;;
 ;;; A turn that ended changes when the next one starts: its images leave the
@@ -404,7 +402,7 @@ request that thinks."
 ;;; ends: the entry the turn before wrote there, which this round reads
 ;;; however long that turn ran.
 
-;;; TTLs are "5m" or "1h". Both 5m is the turn_engine.zig default routing (the
+;;; TTLs are "5m" or "1h". Both 5m is the default routing (the
 ;;; five-minute lifetime is accepted on every Anthropic-compatible route); the
 ;;; anthropic_cache section opts into the hour. A one-hour entry must stand
 ;;; ahead of every five-minute one, and tools and system lead the messages,
@@ -462,7 +460,7 @@ TURN-ENDS, the third value of ANTHROPIC-MESSAGES, names the last block of
 the newest turn ahead of the live one and of the turn before that, NIL for
 one the window lacks."
   ;; Returns the list of anthropic-beta header values the placement requires.
-  ;; With no turn ahead, spend order is the Zig order: conversation tail,
+  ;; With no turn ahead, spend order is: conversation tail,
   ;; previous round boundary, then system (covers tools + system) and tools
   ;; last, because the tool marker only covers tools and only survives
   ;; system-block churn. With one, the end of the turn ahead comes second
@@ -665,7 +663,7 @@ the chat wire shape (content string, tool_calls vector, reasoning_content)."
                             request-prefix prefix)
                       (setf (gethash "stream" body) t)
                       (encode-json-octets body)))
-         ;; The messages.zig flushOpenBlocks order: text, reasoning, then the
+         ;; Open-block flush order: text, reasoning, then the
          ;; tool drain. Runs when a stop_reason arrives and again before
          ;; :finish; every helper is idempotent.
          :close-order (:text :reasoning :tools)

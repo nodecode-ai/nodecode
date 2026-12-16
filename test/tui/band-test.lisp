@@ -128,7 +128,7 @@
 ;;; --- S7: transcript ownership handoff -----------------------------------------
 ;;; The band and the transcript are one surface for one call, never two at
 ;;; once: while a band row owns the call its tool card is absent from the
-;;; projection (render_plan.zig rowRepresentsRunningBackgroundProcess), and
+;;; projection, and
 ;;; dropping the band row hands the card back.
 
 (defun tool-blocks (state)
@@ -302,7 +302,7 @@ exec EXEC-ID running COMMAND."
 ;;; --- S6: the mark of work that outlives its turn ----------------------------
 ;;; A backgrounded process or eval keeps its band row past the turn that
 ;;; started it (a turn's end drops only the still-preparing ones) and the frame
-;;; clock keeps ticking while any row lives. What the row's Zig mark cannot do
+;;; clock keeps ticking while any row lives. What an activity mark cannot do
 ;;; is move on its own: it is an activity odometer, so a command that has said
 ;;; nothing for ten minutes reads as a frozen dot — the one row an operator
 ;;; watches to know the work is still alive. A RUNNING row's mark is the

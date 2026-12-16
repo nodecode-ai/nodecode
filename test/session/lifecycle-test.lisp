@@ -551,7 +551,7 @@ once parked — and cancel the turn once it is."
     (nil nil "claude-code" "a pair an import recorded is an ask")))
 
 ;;; --- steers: parked at admission, committed at the drain --------------------
-;;; Zig drainSteerIntoHistory: the accept path only queues; the running
+;;; Steer drain: the accept path only queues; the running
 ;;; turn's round boundary commits the steer's INPUT_COMMITTED, so the fact
 ;;; sits in the log behind the round it interrupted and every fold — the
 ;;; provider request and the transcript — reads the steer where the model

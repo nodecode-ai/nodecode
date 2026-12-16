@@ -39,7 +39,7 @@
 ;;;; Limitations (by design, documented): writes outside the session's
 ;;;; recorded cwd are not snapshotted (EVAL has full host authority and
 ;;;; may write anywhere); a thread writing during restore races the hash
-;;;; guard (same TOCTOU exposure as the Zig store).
+;;;; guard (standard TOCTOU window).
 
 
 (in-package #:nodecode.kernel)
@@ -286,8 +286,8 @@ session is a first walk."
   ;; Written only when it would change: every tool step opens its store, and
   ;; a file written each time is a create on every step (T-442).
   (let ((text (with-output-to-string (stream)
-                ;; An undo must never roll back the event log that recorded it — hence
-                ;; the sqlite patterns (Zig parity) and the organism's own state dir.
+                ;; An undo must never roll back the event log that recorded it - hence
+                ;; the sqlite patterns and the organism's own state dir.
                 (dolist (line (list "*.sqlite" "*.sqlite-wal" "*.sqlite-shm" "*.sqlite-journal"
                                     "/.nodecode/"))
                   (write-line line stream))

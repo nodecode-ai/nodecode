@@ -2,7 +2,7 @@
 ;;;;
 ;;;; SPDX-License-Identifier: MIT
 ;;;;
-;;;; The src/db/session_state.zig distillation: an event-sourced KV with a
+;;;; Event-sourced KV with a
 ;;;; materialized fold, scoped by (session, ws, key). The event log is
 ;;;; append-only (a delete is an event whose value_json is NULL), and the
 ;;;; fold row's VER is the id of the last event that wrote it, so VER doubles
@@ -22,26 +22,22 @@
 ;;;; the row's VER. PRUNE-SESSION-STATE-EVENTS takes the superseded history
 ;;;; of named keys out of a store that kept it.
 ;;;;
-;;;; Deliberate deviation from Zig, documented at its seam:
-;;;;   - The 256KiB value bound is ENFORCED. Zig declares max_value_bytes and
-;;;;     never checks it; carrying a dead constant forward would be cargo
-;;;;     cult, and an unbounded value in a fold row is a real hazard. The
-;;;;     16MiB per-session bound stays undeclared here — Zig never enforces
-;;;;     it either, and checking it costs a full-session scan per write.
+;;;; Bounds:
+;;;;   - The 256KiB value bound is enforced so an unbounded value cannot land
+;;;;     in a fold row. No per-session total size bound is enforced, since
+;;;;     checking it would cost a full-session scan per write.
 ;;;;
-;;;; The lisp organism has no V8 workspace lane, so the pin/fork/merge
-;;;; surface does not exist here; WS stays in the schema (default "main") so
-;;;; the shape matches Zig row-for-row.
+;;;; WS stays in the schema (default "main") for row-shape stability.
 
 (in-package #:nodecode.kernel)
 
-;;; --- constants (session_state.zig:22-55) ----------------------------------
+;;; --- constants ------------------------------------------------------------
 
 (defparameter +max-state-keys-per-ws+ 512
   "Per-(session, ws) live-key quota, enforced on new keys only.")
 
 (defparameter +max-state-value-bytes+ (* 256 1024)
-  "Bound on one value_json. Declared-but-dead in Zig; enforced here.")
+  "Maximum byte length of one value_json.")
 
 (defparameter +max-harness-bytes+ (* 64 1024)
   "Total text budget for a session's harness sections, checked at the write
@@ -69,7 +65,7 @@ seam and re-checked as a floor at read time.")
   (:default-initargs
    :detail "invalid harness key: must be non-empty and contain no ':'"))
 
-;;; --- schema (schema.zig:178-225) --------------------------------------------
+;;; --- schema -----------------------------------------------------------------
 
 (defparameter *session-state-schema*
   '("create table if not exists session_state_events (
@@ -123,7 +119,7 @@ seam and re-checked as a floor at read time.")
 ;; it, so appending here is idempotent across image rebuilds.
 (setf *schema* (append *events-schema* *session-state-schema*))
 
-;;; --- write path (session_state.zig putLocked) -------------------------------
+;;; --- write path -------------------------------------------------------------
 
 (defun session-log-watermark (session-id)
   "The session's current event-log position: KV writes stamp it as log_seq so
@@ -222,7 +218,7 @@ HISTORY NIL tombstone the fold row alone."
                  session-id ws key))
          '(nil)))))
 
-;;; --- fold rewind (session_state.zig foldToWatermark) -------------------------
+;;; --- fold rewind ------------------------------------------------------------
 
 (defun fold-session-state-to-watermark-in-transaction
     (handle session-id watermark-log-seq)
@@ -300,7 +296,7 @@ VER names, oldest first, LIMIT at most."
         (reclaim-store-pages))
       (values deleted (= deleted limit)))))
 
-;;; --- harness sections (session_state.zig:396-459, workspace_lane.zig:638) ----
+;;; --- harness sections -------------------------------------------------------
 
 (defun harness-state-key (name)
   "nc:harness:NAME."
@@ -314,7 +310,7 @@ VER names, oldest first, LIMIT at most."
 (defun harness-texts (handle session-id)
   "The session's live harness values as (KEY . TEXT), key-ordered, a value
 that does not decode to a string skipped."
-  ;; Session-scoped: no ws filter, matching the Zig query.
+  ;; Session-scoped: no ws filter.
   (loop for (key value-json)
           in (sql-rows
               handle
@@ -368,8 +364,8 @@ fatal (HARNESS-TEXTS)."
           collect (cons (subseq key (length +harness-key-prefix+)) text))))
 
 (defun harness-section-block (name text)
-  "The exact injected shape (turn_engine.zig:5450): the text rides verbatim,
-unescaped — harness content is the session's own standing context."
+  "The exact injected shape: the text rides verbatim, unescaped - harness
+content is the session's own standing context."
   (format nil "<harness key=\"~a\">~%~a~%</harness>" name text))
 
 ;;; --- learned context-window observations -----------------------------------

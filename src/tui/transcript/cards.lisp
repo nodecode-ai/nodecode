@@ -9,8 +9,8 @@
 ;;; (snapshot.lisp WORKSPACE-DIFF-DOCUMENT) diffs the call's pre/post capture
 ;;; trees and ships bounded per-file unified patches in the result's display
 ;;; metadata (BOUND-DIFF-DOCUMENT: a long patch keeps its head and counts the
-;;; rest in "patch_cut"); this projection parses them back into the edit_diff.zig
-;;; document shape — right-aligned numbered gutters, removed-before-added
+;;; rest in "patch_cut"); this projection parses them back into a diff
+;;; document - right-aligned numbered gutters, removed-before-added
 ;;; hunks (git's own ordering), word-level emphasis on index-paired lines,
 ;;; "..." elision rows between hunks, per-file path headers carrying the
 ;;; " +N -M" stats. Both the live stream and replay read the same fact, so
@@ -26,24 +26,24 @@ the word-level emphasis (START . END) char ranges into TEXT, ascending."
 
 (defun diff-word-tokens (line &aux (tokens '()))
   "LINE split into alternating whitespace and word runs as (START END
-WORD-P) triples — a space is ' ' or tab only (Zig tokenizeWords)."
+WORD-P) triples - a space is ' ' or tab only."
   ;; NIL past the token cap: the pair keeps whole-line coloring.
   (ppcre:do-matches (start end "[ \\t]+|[^ \\t]+" line (nreverse tokens))
-    (when (>= (length tokens) 128)      ; the Zig max_word_tokens cap
+    (when (>= (length tokens) 128)      ; max word tokens cap
       (return-from diff-word-tokens nil))
     (push (list start end (not (member (char line start) '(#\Space #\Tab)))) tokens)))
 
 (defun diff-word-ranges (line counterpart &aux (va (coerce (diff-word-tokens line) 'vector))
                                                (vb (coerce (diff-word-tokens counterpart) 'vector))
                                                (n (length va)) (m (length vb))
-                                               ;; Suffix-LCS, the Zig edit_diff shape: (aref table i j) is VA[i..] vs VB[j..].
+                                               ;; Suffix-LCS: (aref table i j) is VA[i..] vs VB[j..].
                                                (table (make-array (list (1+ n) (1+ m)) :initial-element 0))
                                                (ranges '()) (matched-word nil))
   "Word-level change ranges of LINE against its index-paired COUNTERPART:
 (START . END) char ranges with byte-adjacent unmatched tokens merged into
 one emphasis span."
-  ;; NIL when the pair shares no common word token — the Zig
-  ;; appendWordHighlights similarity gate, so fully rewritten lines keep plain
+  ;; NIL when the pair shares no common word token (similarity gate), so
+  ;; fully rewritten lines keep plain
   ;; whole-line coloring instead of an all-emphasis smear. The walk takes a
   ;; match, else steps along whichever side keeps the longer common rest; a
   ;; token of LINE stepped past (all of them once COUNTERPART runs out) changed.
@@ -134,8 +134,8 @@ one emphasis span."
     (nreverse result)))
 
 (defun diff-body-lline (line gutter-width)
-  "One diff document line as a logical line (transcript.zig
-appendDiffBodySegments): added/removed rows tint the full row background
+  "One diff document line as a logical line: added/removed rows tint the
+full row background
 and keep the normal foreground for content — diff meaning rides on the bg
 — with the gutter alone in the diff foreground tone and word-level ranges
 on the emphasis background; context rows are the dim foreground base; meta
@@ -147,7 +147,7 @@ rows dim muted."
         (make-lline :text (diff-line-text line) :tone :muted :dim t
                     :role :tool-cont)
         (make-lline
-         ;; The Zig DocumentBuilder.appendPrefixed gutter: number column, sign, space.
+         ;; Prefixed gutter: number column, sign, space.
          :text (concatenate 'string
                             (if (plusp gutter-width)
                                 (format nil "~v@a " gutter-width (or (diff-line-number line) ""))
@@ -165,7 +165,7 @@ rows dim muted."
 
 (defun append-row-diff-stats (lline &rest rows &aux (files (loop for row in rows
                                                                   append (coerce (json-array row.metadata "workspace_diff" "files") 'list))))
-  "The Zig \" +N -M\" header stats over the lines every file the calls ROWS changed
+  "Header stats (\" +N -M\") over the lines every file the calls ROWS changed
 added and removed, onto LLINE -- nothing when they changed none."
   (when files
     ;; The files a bounded document only counts count here too.
@@ -250,16 +250,15 @@ its diff and opening its own full diff (FILE-DIFF-LLINES)."
                            :tone :muted :dim t :role :tool-cont)))))))
 
 ;;; --- image-result cards -----------------------------------------------------
-;;; The tool_result display fact (metadata envelope) the Zig transcript draws
-;;; as a card: a generated image (writeTranscriptToolHeader's image arm plus
+;;; The tool_result display fact (metadata envelope) drawn as an image card
+;;; (tool header image arm plus
 ;;; the kitty preview band). It derives from the SAME durable fact on the live
 ;;; stream and in replay, so the card renders identically on both paths.
 
 (defun image-fact-plist (image &optional text)
   "IMAGE, an image display fact, as (:payload-kind :source :path :target
 :media-type :width :height :bytes :png-path), payload kind inferred from
-TEXT, the result beside it, when the fact omits it (the Zig
-inferredImagePayloadKind chain)."
+TEXT, the result beside it, when the fact omits it."
   (list* :payload-kind (or (json-value image :text "payload_kind") (inferred-image-payload-kind text))
          :source (or (json-value image :text "source") "inferred")
          (append (json-members image :text "path" "target" "media_type")
@@ -344,7 +343,7 @@ instead."
           "image result")))
 
 (defun inferred-image-payload-kind (text)
-  "The Zig inferredImagePayloadKind: data URL, URL, base64, else unknown."
+  "Infer image payload kind: data URL, URL, base64, else unknown."
   (let ((text (or text "")))
     (cond ((uiop:string-prefix-p "data:image/" text) "data_url")
           ((web-url-p text) "url")
@@ -353,7 +352,7 @@ instead."
 
 (defun inline-image-base64 (payload)
   "The bare base64 body of an inline PNG payload, or NIL when PAYLOAD is
-not inline-renderable (the Zig normalizeInlineImagePayload gate): a bare
+not inline-renderable: a bare
 base64 string or a data:image/png;base64, URL, base64-alphabet only,
 bounded at 8MB."
   ;; The URL's head is everything before its first comma: it names PNG and
@@ -373,7 +372,7 @@ while it has not said.")
 
 (defparameter *image-preview-rows* 8
   "Rows the inline kitty preview band reserves under an image card whose
-fact never measured the image (the Zig image_preview_rows viewport input).")
+fact never measured the image.")
 
 ;;; An image inside a transcript is a glance at what the organism saw, never a
 ;;; page of it.
@@ -579,7 +578,7 @@ mark: its metadata says `bare'."
     (cons (image-card-title-lline image row) (image-band-llines image row width))))
 
 (defun row-llines (row width)
-  "The logical lines for ROW under the Zig row-chrome table."
+  "The logical lines for ROW under the row-chrome table."
   (unless (redundant-finish-divider-p row)
     (let ((lines
            (ecase row.kind
@@ -733,7 +732,7 @@ rows, NIL when the block sits on the canvas."
   ;; ITEM is a projection item: a TRANSCRIPT-ROW, or a TOOL-GROUP, whose
   ;; folded run is a tool block and sits on the canvas like one (the
   ;; viewport's pad arm reads the last line's owner, and that owner is the
-  ;; group while the model works through routine calls). The Zig
+  ;; group while the model works through routine calls).
   ;; Filled transcript blocks: system notices and error diagnostics fill;
   ;; user prompts keep their own fill; assistant prose, reasoning and tool
   ;; blocks stay on canvas (reasoning's shadow is over text, not a fill).
@@ -812,8 +811,8 @@ block's padding included when its viewport policy owns any."
     (let* ((fill (row-block-fill row))
            (body (row-body-llines row width))
            ;; The block's own padding rows. Padding is a property of the block, not of the
-           ;; gap between blocks: the Zig walk emits one block_padding line above and one
-           ;; below every block unconditionally, so two adjacent blocks are separated by
+           ;; gap between blocks: one padding line is emitted above and one below
+           ;; every block unconditionally, so two adjacent blocks are separated by
            ;; both of their pads and the rhythm never collapses to a single row.
            ;;
            ;; Padding belongs to a body, so an empty one pads to nothing: a row whose
@@ -895,8 +894,8 @@ its inline image bands noted for the placement (IMAGE-BAND-COVERING)."
 
 (defun visible-transcript-state (model &aux (preview (chat-model-transcript-preview model)))
   "The state the transcript projects this frame: an open dialog's preview
-while one is armed, else MODEL's live folded state (the Zig
-sessionsDialogPreview substitution at the render-plan seam)."
+while one is armed, else MODEL's live folded state (dialog preview
+substitution at the render-plan seam)."
   ;; The preview never replaces the live state — it substitutes here only, and
   ;; only while a dialog is open, so closing the dialog restores the live
   ;; transcript.

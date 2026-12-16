@@ -1507,9 +1507,9 @@ handle is WITHIN, when given (an import lands a whole file as one)."
 
 (defun session-replay-coverage (session-id &optional watermark)
   "(values EVENT-COUNT MAX-LOG-POSITION) for SESSION-ID, bounded to WATERMARK
-when given — the one-aggregate-query covered-prefix recheck (the
-event_log.zig sessionReplayCoverage shape) a hydration cache pins itself to:
-both numbers must match what the cache recorded or the cache is wrong."
+when given - the one-aggregate-query covered-prefix recheck a hydration cache
+pins itself to: both numbers must match what the cache recorded or the cache
+is wrong."
   (check-type session-id session-id)
   (values-list (events :session-id session-id
                        :where (and watermark (list "log_position <= ?" watermark))
@@ -1858,8 +1858,8 @@ NIL for a provider's failure.")
    (retained-turn-count :integer "retained-turn-count" :default 0)
    (message-count :integer "evicted-message-count" :default 0)
    (retained-message-count :integer "retained-message-count" :default 0)
-   ;; Operator-eviction percent contract and realized token split (the Zig
-   ;; SessionContextEvictionEvent fields); zero on budget_fill facts, which
+   ;; Operator-eviction percent contract and realized token split; zero on
+   ;; budget_fill facts, which
    ;; have no percent contract.
    (requested-percent :integer "requested-percent" :default 0)
    (realized-percent :integer "realized-percent" :default 0)
@@ -1976,8 +1976,8 @@ deleted and the drop committed."))
 ;;; (SHELL-COMMAND-PREVIEW-FROM-ARGS) can never disagree about which keys count.
 (defparameter +tool-command-keys+ '("command" "cmd" "code" "form")
   "The argument keys whose string value is the executable text of a tool
-call, in the order both readers try them: the Zig shellCommandString fields
-(tool_render.zig) plus form, the key eval's schema names its snippet by.")
+call, in the order both readers try them (plus form, the key eval's schema
+names its snippet by).")
 
 ;;; --- literal references at display time ------------------------------------
 ;;; ($ "name") is how an eval call carries dense text beside its form: the
@@ -2060,8 +2060,8 @@ will run."
   ;; closing text, a background exit) leave it false.
   ;;
   ;; METADATA, when given, is a JSON-object hash table stored verbatim under
-  ;; the payload's "metadata" key — the same envelope the Zig turn stream
-  ;; reads tool display facts from: "image"
+  ;; the payload's "metadata" key - the envelope the turn stream reads tool
+  ;; display facts from: "image"
   ;; ({"payload_kind","source","provider_executed", "preliminary"}) for image
   ;; results. The durable fact is the single stream projection for
   ;; both live publication and replay, so metadata written here reaches both
@@ -2071,7 +2071,7 @@ will run."
 ;;; --- provider evidence events ---------------------------------------------
 ;;; Round-scoped provider facts. Token slots default NIL, never zero: a
 ;;; provider that did not report a number left it unknown, and the fold must
-;;; not invent a zero (the Zig disjoint-usage rule, src/ai/core.zig Usage).
+;;; not invent a zero (the disjoint-usage rule).
 
 (defmacro define-usage-event (name kind description before &optional after recorder-description)
   "Declare usage evidence sharing the same counter and model field definitions."
@@ -2098,8 +2098,7 @@ will run."
 (define-usage-event (turn-usage-event :record record-turn-usage) +kind-turn-usage+
   "One provider round's usage and finish reason."
   ;; INPUT-TOKENS is non-cached input only; absent numbers stay NIL (the
-  ;; 8-slot disjoint contract of core.zig Usage: context use is input +
-  ;; cached-input).
+  ;; 8-slot disjoint usage contract: context use is input + cached-input).
   ()
   (
    ;; True for an attempt whose message was discarded (a context-edge length
@@ -2228,8 +2227,7 @@ TO-PROVIDER/TO-MODEL.")
 (define-event (provider-request-event :record record-turn-provider-request) +kind-provider-request+
   "One provider round's request evidence: which exact request went out
 (BODY-SHA256 is sha256: over the serialized wire body) and what the live-only
-part stream looked like, rolled up (the turn_engine.zig provider_request
-fact)."
+part stream looked like, rolled up."
   ;; Usage is NOT here — the turn.usage fact is the one usage authority.
   ;; TTFT-MS and STREAM-DURATION-MS stay NIL on a round with no observer,
   ;; where no parts flow. PREFIX-SHARED-BYTES is how many leading bytes this

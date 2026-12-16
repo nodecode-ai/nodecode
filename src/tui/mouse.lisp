@@ -5,11 +5,11 @@
 (in-package #:nodecode.evolved)
 
 ;;; --- mouse suite -------------------------------------------------------------
-;;; The Zig runtime.zig handleMouse gestures on the composed frame: scrollbar
-;;; hit-test and drag, click-to-expand on tool cards, click-to-restore on
-;;; user prompts, hover states, and drag-select with copy-on-release. All
-;;; coordinates arrive 1-based from the decoder; the frame stack is the Zig
-;;; ChatShell: blank, header, blank, then the transcript band.
+;;; Mouse gestures on the composed frame: scrollbar hit-test and drag,
+;;; click-to-expand on tool cards, click-to-restore on user prompts, hover
+;;; states, and drag-select with copy-on-release. All coordinates arrive
+;;; 1-based from the decoder; the frame stack is blank, header, blank, then
+;;; the transcript band.
 
 (defun transcript-band-metrics (model &aux (window (chat-model-band model))
                                            (vp-height window.height)
@@ -60,8 +60,7 @@ prompt of the attached session, never one a dialog's preview shows."
 
 (defun scroll-for-thumb-top (track-height visible-rows total-rows thumb-top
                              &key (round-fn #'floor))
-  "The Zig transcriptScrollbarScrollForThumbTop math verbatim: the ceiling
-division that exactly inverts SCROLLBAR-THUMB's floor."
+  "Ceiling division that exactly inverts SCROLLBAR-THUMB's floor."
   ;;
   ;; ROUND-FN is the thumb rule the caller is inverting — SCROLLBAR-THUMB's own
   ;; two: the transcript's floor and the docked picker's ceiling
@@ -112,7 +111,7 @@ the thumb."
 (defun grab-scrollbar (model surface apply track-row thumb-top thumb-height)
   "Arm a drag of SURFACE's bar pressed at TRACK-ROW: the thumb grabbed where
 the pointer landed, or the track jumped through APPLY and the thumb grabbed
-at its midpoint (Zig pressTranscriptScrollbar)."
+at its midpoint."
   ;; SURFACE is :transcript or :dialog, the bar the drag leg then moves.
   (let* ((on-thumb (<= thumb-top track-row (+ thumb-top thumb-height -1)))
          (grab (if on-thumb
@@ -133,14 +132,14 @@ both their cells)."
 
 (defun word-char-p (ch)
   "Whether CH belongs to a selectable word: ASCII alphanumerics and `_',
-plus every non-ASCII character — the Zig IS-WORD-GRAPHEME contract, so a
+plus every non-ASCII character, so a
 Unicode word or an identifier stays whole."
   (or (alphanumericp ch) (char= ch #\_) (>= (char-code ch) 128)))
 
 (defun word-span-at (text index)
   "=> (values START END) character indices of the word run around INDEX in
 TEXT, END exclusive, or NIL when INDEX holds a separator or is past the
-end — the Zig WORD-DISPLAY-COLUMN-BOUNDS walk."
+end."
   (when (and (integerp index) (<= 0 index) (< index (length text))
              (word-char-p (char text index)))
     (values (if-let (before (position-if-not #'word-char-p text
@@ -271,8 +270,7 @@ to the frame so a drag that leaves the window still marks the nearest cell."
 (defun word-selection-at (model row column &aux (plains (frame-plain-rows model)))
   "=> ((ROW . C1) . (ROW . C2)) covering the whole word at display COLUMN of
 frame ROW, or NIL when that cell holds a separator, sits past the row, or no
-row is there — the Zig TRANSCRIPT-WORD-SELECTION-AT behind the double-click
-gesture, over the frame rather than over the transcript alone."
+row is there - backs the double-click gesture over the frame."
   ;; C2 is inclusive, the convention FRAME-SELECTION-TEXT and
   ;; SELECTION-OVERLAY share. Only the transcript's words select: a word on
   ;; the header, the composer or a panel is the shell's (TRANSCRIPT-LANE).
@@ -494,8 +492,8 @@ The pointer's motion asks, and so does every tick while it holds still.
                  (extend-mark model (chat-model-selection-anchor model) (frame-position model x y))
                  t)))))))))
 
-;;; The operator wants the selection faint, not solid: at the Zig
-;;; design_system value of 55 the wash covered the canvas with a heavy burnt
+;;; The operator wants the selection faint, not solid: at an alpha of 55
+;;; the wash covered the canvas with a heavy burnt
 ;;; band. 35 keeps the theme's :selection colour as a light tint — selected
 ;;; content still keeps its own foreground, like a browser text selection.
 (defparameter +selection-overlay-alpha+ 35
@@ -518,8 +516,7 @@ basic 40-47/100-107 — or NIL for the terminal's default."
   "The translucent drag-selection wash as the frame's overlay (NLT:MAKE-VIEW
 :OVERLAY), or NIL while nothing is marked: every cell of the mark keeps its
 glyph and foreground and gets the :selection background blended over its own
-at +SELECTION-OVERLAY-ALPHA+ -- the Zig design_system.selectionOverlayStyle
-cell loop."
+at +SELECTION-OVERLAY-ALPHA+."
   ;; Span semantics match FRAME-SELECTION-TEXT: screen cells inside
   ;; TRANSCRIPT-LANE, the release column inclusive, an interior row washed
   ;; across the lane's width, never the shell's chrome or the rail. A
@@ -600,8 +597,7 @@ UNPAINTED also lets a dialog without a panel capture a press."
       (t (scroll-transcript model (if (minusp delta) :line-up :line-down) (* 3 (abs delta)))))))
 
 ;;; Model-keyed because one image can serve several shells, each with its own
-;;; model — the Zig keeps the same pair on its runtime
-;;; \(transcript_last_left_press_at, transcript_last_left_press_cell).
+;;; model (tracks last left-press time and cell).
 (nlk:define-side-table left-press-state (:weakness :key)
   "The last left press per chat model, for the double-click test: (LINE
 COLUMN INTERNAL-TIME).")
@@ -609,14 +605,13 @@ COLUMN INTERNAL-TIME).")
 (defun note-left-press (model line column)
   "Record a left press at LINE, COLUMN and answer whether it is the second
 click of a double-click — the same cell within 400ms."
-  ;; A match consumes the pair, so a triple click starts a fresh cycle (the
-  ;; Zig NOTE-TRANSCRIPT-LEFT-PRESS).
+  ;; A match consumes the pair, so a triple click starts a fresh cycle.
   (let* ((now (get-internal-real-time))
          (previous (left-press-state model))
          (doublep (and previous
                        (= (first previous) line)
                        (= (second previous) column)
-                       (<= (since-ms (third previous) now) 400)))) ; Zig double_click_timeout_ns
+                       (<= (since-ms (third previous) now) 400)))) ; double-click timeout (ms)
     (if doublep
         (forget-left-press-state model)
         (setf (left-press-state model) (list line column now)))
