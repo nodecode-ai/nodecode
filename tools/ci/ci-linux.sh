@@ -108,6 +108,20 @@ done_step release
 # key is this revision's build.sh and patches. When that SBCL is already built
 # (every run but the first after a patch changes it) the release build runs
 # beside the suite; when it is not, the release build runs first and builds it.
+# Ensure the bundled libwebp sidecar is cached once before parallel release/suite runs.
+webp_key="$(cat tools/build/webp/build.sh tools/build/webp/webp.c | sha256sum | cut -d' ' -f1)"
+webp_root="$build_home/env/.cache/nodecode-webp/$webp_key"
+if [ ! -s "$webp_root/lib/libnodecode-webp.so" ]; then
+  step 'bundled libwebp sidecar'
+  mkdir -p "$(dirname "$webp_root")"
+  rm -rf "$webp_root.new"
+  sh tools/build/webp/build.sh "$webp_root.new" "$scratch/webp-build"
+  rm -rf "$webp_root"
+  mv "$webp_root.new" "$webp_root"
+  done_step webp
+fi
+export NODECODE_WEBP_LIBRARY="$webp_root/lib/libnodecode-webp.so"
+
 key="$(cat tools/build/sbcl/build.sh tools/build/sbcl/patches/* | sha256sum | cut -d' ' -f1)"
 sbcl_root="$build_home/env/.cache/nodecode-sbcl/$key"
 ql_setup="$build_home/env/quicklisp/setup.lisp"
@@ -115,12 +129,12 @@ release_log="$out/release.log"
 release_pid=''
 if [ -x "$sbcl_root/bin/sbcl" ] && [ -f "$ql_setup" ]; then
   release_start=$SECONDS
-  ( NODECODE_BUILD_HOME="$build_home" just tarball HEAD "$out"; r=$?
+  ( unset NODECODE_WEBP_LIBRARY; NODECODE_BUILD_HOME="$build_home" just tarball HEAD "$out"; r=$?
     echo "$((SECONDS - release_start))" > "$scratch/release.secs"; exit "$r" ) > "$release_log" 2>&1 &
   release_pid=$!
 else
   step 'release build (pack.sh)'
-  NODECODE_BUILD_HOME="$build_home" just tarball HEAD "$out"
+  ( unset NODECODE_WEBP_LIBRARY; NODECODE_BUILD_HOME="$build_home" just tarball HEAD "$out" )
   done_step release
   [ -x "$sbcl_root/bin/sbcl" ] || { echo "ci-linux: no SBCL at $sbcl_root after the release build" >&2; exit 1; }
   [ -f "$ql_setup" ] || { echo "ci-linux: no quicklisp at $ql_setup after the release build" >&2; exit 1; }

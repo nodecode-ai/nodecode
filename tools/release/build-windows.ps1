@@ -111,6 +111,8 @@ $openssl = Find-OpenSsl
 # must be findable now: beside the working directory and on PATH.
 Copy-Item (Join-Path $openssl 'libssl-3-x64.dll') (Join-Path $src 'libssl-3-x64.dll') -Force
 Copy-Item (Join-Path $openssl 'libcrypto-3-x64.dll') (Join-Path $src 'libcrypto-3-x64.dll') -Force
+$webpDll = Join-Path $src 'tools\build\webp\nodecode-webp-x64.dll'
+if (Test-Path $webpDll) { Copy-Item $webpDll (Join-Path $src 'nodecode-webp.dll') -Force }
 $env:PATH = "$src;$env:PATH"
 
 Push-Location $src
@@ -129,8 +131,9 @@ if (-not (Test-Path $exe)) { throw "no executable at $exe after the build" }
 # The binary lands in $repo; the dlls were laid in $src. In the flat layout they are one folder,
 # and Copy-Item refuses to overwrite a file with itself.
 if ($src -ne $repo) {
-  foreach ($dll in @('libsqlite3.dll', 'libssl-3-x64.dll', 'libcrypto-3-x64.dll')) {
-    Copy-Item (Join-Path $src $dll) (Join-Path $repo $dll) -Force
+  foreach ($dll in @('libsqlite3.dll', 'libssl-3-x64.dll', 'libcrypto-3-x64.dll', 'nodecode-webp.dll')) {
+    $fromDll = Join-Path $src $dll
+    if (Test-Path $fromDll) { Copy-Item $fromDll (Join-Path $repo $dll) -Force }
   }
 }
 

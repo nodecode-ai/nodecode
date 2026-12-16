@@ -142,6 +142,17 @@ git archive "$REV" | tar -x -C "$work"
 # The revision's system folder -- src/ before the move, the root after
 # (layout.sh); the release below is laid out the one way either way.
 sys="$(layout_system "$work")"
+carried_webp=''
+if [ "$os" = darwin ] && [ -f "$sys/tools/build/webp/build.sh" ]; then
+  carried_webp="${NODECODE_BUILD_MAC_WEBP:-}"
+  [ -n "$carried_webp" ] || {
+    echo "pack: refusing, a Mac build needs NODECODE_BUILD_MAC_WEBP, the prefix tools/build/webp/build.sh installed (mac-build.sh sets it)" >&2
+    exit 1
+  }
+  for f in lib/libnodecode-webp.dylib lib/webp/COPYING lib/webp/PATENTS; do
+    [ -s "$carried_webp/$f" ] || { echo "pack: refusing, $carried_webp/$f is missing (tools/build/webp/build.sh)" >&2; exit 1; }
+  done
+fi
 # The shipped cells are in no revision of this repository: they come from
 # nodecode-ai/cells at the pin in cells/bundle.json (pull-cells.sh).
 "$tools/build/pull-cells.sh" "$sys/cells"
@@ -239,6 +250,17 @@ if [ "$os" = linux ]; then
     --eval "(unless (equal (ql-dist:version (ql-dist:find-dist \"quicklisp\")) \"$dist\") (ql-dist:install-dist \"http://beta.quicklisp.org/dist/quicklisp/$dist/distinfo.txt\" :replace t :prompt nil))"
   ( cd "$sys" && sbcl --dynamic-space-size 4096 --control-stack-size 8MB --noinform --non-interactive \
       --eval '(push (truename ".") asdf:*central-registry*)' --eval '(ql:quickload "nodecode/openssl" :silent t)' --eval '(ql:quickload "nodecode" :silent t)' >/dev/null )
+  if [ -f "$sys/tools/build/webp/build.sh" ]; then
+    webp_key="$(cat "$sys/tools/build/webp/build.sh" "$sys/tools/build/webp/webp.c" | sha256sum | cut -d' ' -f1)"
+    webp_prefix="${XDG_CACHE_HOME:-$HOME/.cache}/nodecode-webp/$webp_key"
+    if [ ! -s "$webp_prefix/lib/libnodecode-webp.so" ]; then
+      rm -rf "$webp_prefix.new"
+      sh "$sys/tools/build/webp/build.sh" "$webp_prefix.new" "$work/.webp-build"
+      glibc_within_floor "$webp_prefix.new/lib/libnodecode-webp.so" libnodecode-webp.so || exit 1
+      rm -rf "$webp_prefix"
+      mv "$webp_prefix.new" "$webp_prefix"
+    fi
+  fi
   exec 9>&-
 fi
 
@@ -264,7 +286,14 @@ if [ "$os" = darwin ]; then
   mkdir -p "$stage/lib"
   cp "$carried/lib/libcrypto.3.dylib" "$carried/lib/libssl.3.dylib" "$carried/cert.pem" \
     "$carried/OPENSSL-LICENSE.txt" "$stage/lib/"
-  for bin in nodecode nodecode-launcher lib/libcrypto.3.dylib lib/libssl.3.dylib; do
+  mac_bins=(nodecode nodecode-launcher lib/libcrypto.3.dylib lib/libssl.3.dylib)
+  if [ -n "$carried_webp" ]; then
+    mkdir -p "$stage/lib/webp"
+    cp "$carried_webp/lib/libnodecode-webp.dylib" "$stage/lib/"
+    cp "$carried_webp/lib/webp/COPYING" "$carried_webp/lib/webp/PATENTS" "$stage/lib/webp/"
+    mac_bins+=(lib/libnodecode-webp.dylib)
+  fi
+  for bin in "${mac_bins[@]}"; do
     minos="$(vtool -show-build "$stage/$bin" 2>/dev/null | awk '$1 == "minos" { print $2; exit }')"
     minos_within "$minos" "$floor" || {
       echo "pack: refusing, $bin needs macOS ${minos:-unknown}; the release floor is $floor (tools/build/sbcl/build.sh builds its runtime, tools/build/openssl/build.sh its OpenSSL)" >&2
@@ -275,9 +304,9 @@ if [ "$os" = darwin ]; then
   # lacks one does not start at all: releases through 0.1.18 linked
   # Homebrew's zstd. The executables link the system's libraries alone, and
   # libssl finds libcrypto beside itself.
-  for bin in nodecode nodecode-launcher lib/libcrypto.3.dylib lib/libssl.3.dylib; do
+  for bin in "${mac_bins[@]}"; do
     foreign="$(otool -L "$stage/$bin" | tail -n +2 | awk '{ print $1 }' \
-      | grep -v -E '^(/usr/lib/|/System/Library/|@loader_path/lib(ssl|crypto)\.3\.dylib$)' || true)"
+      | grep -v -E '^(/usr/lib/|/System/Library/|@loader_path/lib((ssl|crypto)\.3|nodecode-webp)\.dylib$)' || true)"
     [ -z "$foreign" ] || {
       echo "pack: refusing, $bin links what a Mac may not have: $foreign" >&2
       exit 1
@@ -286,6 +315,12 @@ if [ "$os" = darwin ]; then
 fi
 if [ "$os" = linux ]; then
   glibc_within_floor "$stage/nodecode" nodecode || exit 1
+  if [ -n "${webp_prefix:-}" ]; then
+    mkdir -p "$stage/lib/webp"
+    cp "$webp_prefix/lib/libnodecode-webp.so" "$stage/lib/"
+    cp "$webp_prefix/lib/webp/COPYING" "$webp_prefix/lib/webp/PATENTS" "$stage/lib/webp/"
+    glibc_within_floor "$stage/lib/libnodecode-webp.so" libnodecode-webp.so || exit 1
+  fi
 fi
 cp -r "$sys/src"        "$stage/src/src"
 cp -r "$sys/cells"     "$stage/src/cells"

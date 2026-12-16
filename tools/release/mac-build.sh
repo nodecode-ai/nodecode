@@ -113,6 +113,15 @@ fi
 "$B/openssl/bin/openssl" version
 export NODECODE_BUILD_MAC_OPENSSL="$B/openssl"
 
+step 'the bundled libwebp the release carries'
+webp_key="$(cat "$sys"/tools/build/webp/build.sh "$sys"/tools/build/webp/webp.c | shasum -a 256 | cut -d' ' -f1)"
+if [ "$(cat "$B/webp/.key" 2>/dev/null || true)" != "$webp_key" ] || [ ! -s "$B/webp/lib/libnodecode-webp.dylib" ]; then
+  rm -rf "$B/webp"
+  sh "$sys"/tools/build/webp/build.sh "$B/webp" "$run/webp-build"
+  printf '%s\n' "$webp_key" > "$B/webp/.key"
+fi
+export NODECODE_BUILD_MAC_WEBP="$B/webp"
+
 step 'just'
 just_version=1.59.0
 if ! "$B/bin/just" --version 2>/dev/null | grep -qx "just $just_version"; then
@@ -341,11 +350,11 @@ expect 1 '(if (plusp (length (nlk::shipped-cells))) 1 0)' 'shipped cells travel'
 # Homebrew's zstd and opened Homebrew's openssl@3, and dyld refused to start
 # them on such a Mac.
 step 'the release on a Mac without Homebrew (its prefixes hidden)'
-bare_mac="(version 1)(allow default)(deny file-read* (subpath \"/opt/homebrew\") (subpath \"/usr/local\") (subpath \"$B/openssl\"))"
+bare_mac="(version 1)(allow default)(deny file-read* (subpath \"/opt/homebrew\") (subpath \"/usr/local\") (subpath \"$B/openssl\") (subpath \"$B/webp\"))"
 bare_version="$(sandbox-exec -p "$bare_mac" "$dir/nodecode" --version 2>&1 | tail -n 1)"
 [ "$bare_version" = "$version" ] || { echo "mac: with Homebrew hidden the binary says '$bare_version'" >&2; exit 1; }
 echo "ok: --version with Homebrew hidden: $bare_version"
-bare_tls="(if (and (nlk::carried-roots) (find-if (lambda (o) (search \"$name/lib/libssl.3.dylib\" (sb-alien::shared-object-namestring o))) sb-sys:*shared-objects*) (eql 200 (nth-value 1 (dex:get \"https://github.com/\")))) 1 0)"
+bare_tls="(if (and (nlk::carried-roots) (find-if (lambda (o) (search \"$name/lib/libssl.3.dylib\" (sb-alien::shared-object-namestring o))) sb-sys:*shared-objects*) (eql 200 (nth-value 1 (dex:get \"https://github.com/\"))) (multiple-value-bind (pix w h c) (nle::webp-decode (cl-base64:base64-string-to-usb8-array \"UklGRigAAABXRUJQVlA4TBsAAAAvX8kDAAdQraIUtP8BBWkbMPUvfzei/8n91y8A\")) (and (= w 2400) (= h 16) (= c 3) (= (length pix) (* w h c)) (find-if (lambda (o) (search \"$name/lib/libnodecode-webp.dylib\" (sb-alien::shared-object-namestring o))) sb-sys:*shared-objects*)))) 1 0)"
 bare_out="$(printf '%s\n' "$bare_tls" | NODECODE_HOME="$HOME_SCRATCH" sandbox-exec -p "$bare_mac" "$dir/nodecode" trial 2>&1 || true)"
 printf '%s\n' "$bare_out" | grep -q 'nodecode-trial-score 1' || { echo "$bare_out"; echo 'FAIL: with Homebrew hidden, the carried OpenSSL and roots do not verify https://github.com/' >&2; exit 1; }
 echo 'ok: the carried OpenSSL and roots verify https://github.com/ with Homebrew hidden'
@@ -370,7 +379,7 @@ bare_installed_version="$(PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$bare_home" s
 [ "$bare_installed_version" = "$version" ] || { echo "mac: installed binary with Homebrew hidden says '$bare_installed_version'" >&2; exit 1; }
 echo "ok: install.sh laid out and ran $bare_installed_version with Homebrew hidden"
 bare_db="$bare_state/bare.db"
-bare_e2e="(let ((db (sqlite:connect \"$bare_db\"))) (unwind-protect (progn (sqlite:execute-non-query db \"create table t(x int)\") (sqlite:execute-non-query db \"insert into t values (42)\") (if (and (eql 42 (sqlite:execute-single db \"select x from t\")) (nlk::carried-roots) (find-if (lambda (o) (search \"$label/lib/libssl.3.dylib\" (sb-alien::shared-object-namestring o))) sb-sys:*shared-objects*) (eql 200 (nth-value 1 (dex:get \"https://github.com/\")))) 1 0)) (sqlite:disconnect db)))"
+bare_e2e="(let ((db (sqlite:connect \"$bare_db\"))) (unwind-protect (progn (sqlite:execute-non-query db \"create table t(x int)\") (sqlite:execute-non-query db \"insert into t values (42)\") (if (and (eql 42 (sqlite:execute-single db \"select x from t\")) (nlk::carried-roots) (find-if (lambda (o) (search \"$label/lib/libssl.3.dylib\" (sb-alien::shared-object-namestring o))) sb-sys:*shared-objects*) (eql 200 (nth-value 1 (dex:get \"https://github.com/\"))) (multiple-value-bind (pix w h c) (nle::webp-decode (cl-base64:base64-string-to-usb8-array \"UklGRigAAABXRUJQVlA4TBsAAAAvX8kDAAdQraIUtP8BBWkbMPUvfzei/8n91y8A\")) (and (= w 2400) (= h 16) (= c 3) (= (length pix) (* w h c)) (find-if (lambda (o) (search \"$label/lib/libnodecode-webp.dylib\" (sb-alien::shared-object-namestring o))) sb-sys:*shared-objects*)))) 1 0)) (sqlite:disconnect db)))"
 bare_e2e_out="$(printf '%s\n' "$bare_e2e" | PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$bare_home" NODECODE_HOME="$bare_state" sandbox-exec -p "$bare_mac" "$bare_installed" trial 2>&1 || true)"
 printf '%s\n' "$bare_e2e_out" | grep -q 'nodecode-trial-score 1' || { echo "$bare_e2e_out"; echo 'FAIL: installed binary with Homebrew hidden failed SQLite + carried TLS check' >&2; exit 1; }
 echo 'ok: install.sh binary writes SQLite and verifies https://github.com/ with Homebrew hidden'

@@ -69,7 +69,7 @@ for cpu in arm64 x86_64; do
   floors=''
   for spec in "tools/release/pack.sh $cpu floor" "tools/release/mac-build.sh $cpu floor" \
               "tools/build/sbcl/build.sh $build_arm floor" "tools/build/openssl/build.sh $cpu floor" \
-              "tools/install/install.sh $cpu macos_floor"; do
+              "tools/build/webp/build.sh $cpu floor" "tools/install/install.sh $cpu macos_floor"; do
     read -r file arm var <<<"$spec"
     value="$(floor_in "$repo/$file" "$arm" "$var")"
     [ -n "$value" ] || fail "$file names no macOS floor for $cpu"
@@ -95,9 +95,11 @@ setting=NODECODE_BUILD_MAC_OPENSSL
 grep -qF "\"$setting\"" "$repo/src/lib/openssl.lisp" || fail "src/lib/openssl.lisp does not read $setting"
 grep -q "^export $setting=" "$repo/tools/release/mac-build.sh" || fail "mac-build.sh does not export $setting"
 grep -qF "\${$setting:-}" "$repo/tools/release/pack.sh" || fail "pack.sh does not read $setting"
-for file in lib/libcrypto.3.dylib lib/libssl.3.dylib cert.pem; do
+for file in lib/libcrypto.3.dylib lib/libssl.3.dylib cert.pem lib/libnodecode-webp.dylib; do
   grep -qF "$file" "$repo/tools/release/pack.sh" || fail "pack.sh does not carry $file"
 done
+grep -q '^export NODECODE_BUILD_MAC_WEBP=' "$repo/tools/release/mac-build.sh" || fail 'mac-build.sh does not export NODECODE_BUILD_MAC_WEBP'
+grep -qF '${NODECODE_BUILD_MAC_WEBP:-}' "$repo/tools/release/pack.sh" || fail 'pack.sh does not read NODECODE_BUILD_MAC_WEBP'
 if grep -n -E '(^|[^[:alnum:]])brew (re)?install|opt/(openssl@3|zstd)' "$repo/tools/install/install.sh"; then
   fail 'install.sh still asks a Mac for a Homebrew library'
 fi

@@ -39,9 +39,24 @@ build: cells-pull
         --eval '(asdf:load-system :nodecode)' \
         --eval '(format t "~&just build complete~%")'
 
+# Build the bundled libwebp sidecar under build/webp when missing or stale.
+webp:
+    @set -euo pipefail; \
+      if [ -n "${NODECODE_WEBP_LIBRARY:-}" ] && [ -s "$NODECODE_WEBP_LIBRARY" ]; then exit 0; fi; \
+      case "$(uname -s)" in Linux) ext=so ;; Darwin) ext=dylib ;; *) exit 0 ;; esac; \
+      if command -v sha256sum >/dev/null 2>&1; then \
+        key="$(cat tools/build/webp/build.sh tools/build/webp/webp.c | sha256sum | cut -d' ' -f1)"; \
+      else \
+        key="$(cat tools/build/webp/build.sh tools/build/webp/webp.c | shasum -a 256 | cut -d' ' -f1)"; \
+      fi; \
+      if [ "$(cat build/webp/.key 2>/dev/null || true)" != "$key" ] || [ ! -s "build/webp/lib/libnodecode-webp.$ext" ]; then \
+        sh tools/build/webp/build.sh build/webp; \
+        printf '%s\n' "$key" > build/webp/.key; \
+      fi
+
 # Run the core test suite. It pulls the pinned cells first, as CI does: the
 # suite reads the shipped cells' listing, which an empty cells/ fails.
-test: cells-pull
+test: cells-pull webp
     @set -euo pipefail; {{sbcl}} \
         --eval '(push (truename ".") asdf:*central-registry*)' \
         --eval '(asdf:test-system :nodecode)'
@@ -126,6 +141,7 @@ release: cells-pull
         codesign --force --sign - --identifier ai.nodecode.launcher nodecode-launcher; \
       fi; \
       if [ -z "${NODECODE_BUILD_COMMIT:-}" ]; then \
+        just webp; \
         rm -rf fasl; \
         tools/build/compile-cells.sh ./nodecode cells fasl || \
           printf 'release: the shipped cells did not all compile (compile-cells says why above); a launch compiles what is missing\n' >&2; \

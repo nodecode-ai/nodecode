@@ -196,6 +196,7 @@ Set-Location $tree
   Set-Content -Path $from -Value 'new'
   Set-Content -Path $to -Value 'old'
   if ((Trial "(progn (nlk:replace-file `"$from`" `"$to`") (if (and (search `"new`" (uiop:read-file-string `"$to`")) (not (probe-file `"$from`"))) 1 0))") -ne '1') { throw 'replace-file' }
+  if ((Trial '(multiple-value-bind (pix w h c) (nle::webp-decode (cl-base64:base64-string-to-usb8-array "UklGRigAAABXRUJQVlA4TBsAAAAvX8kDAAdQraIUtP8BBWkbMPUvfzei/8n91y8A")) (if (and (= w 2400) (= h 16) (= c 3) (= (length pix) (* w h c))) 1 0))') -ne '1') { throw 'bundled webp decode' }
 }
 
 # --- the launcher ------------------------------------------------------------
@@ -274,7 +275,12 @@ $stage = Join-Path $tree 'dist\nodecode'
 New-Item -ItemType Directory -Force $stage | Out-Null
 Copy-Item (Join-Path $tree 'nodecode.exe'), (Join-Path $tree 'libsqlite3.dll'),
           (Join-Path $tree 'libssl-3-x64.dll'), (Join-Path $tree 'libcrypto-3-x64.dll'),
-          (Join-Path $tree 'nodecode-launcher.exe') $stage
+          (Join-Path $tree 'nodecode-webp.dll'), (Join-Path $tree 'nodecode-launcher.exe') $stage
+$webpNotices = Join-Path $sys 'tools\build\webp'
+if (Test-Path (Join-Path $webpNotices 'COPYING')) {
+  New-Item -ItemType Directory -Force (Join-Path $stage 'lib\webp') | Out-Null
+  Copy-Item (Join-Path $webpNotices 'COPYING'), (Join-Path $webpNotices 'PATENTS') (Join-Path $stage 'lib\webp')
+}
 Copy-Item (Join-Path $sys 'tools\install\install.ps1') $stage
 New-Item -ItemType Directory -Force (Join-Path $stage 'src') | Out-Null
 Copy-Item -Recurse (Join-Path $sys 'src') (Join-Path $stage 'src\src')
