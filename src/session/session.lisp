@@ -120,7 +120,7 @@
 
 ;;; --- typed content parts ---------------------------------------------------
 ;;; Wire content is a string OR a vector of typed part objects (the chat wire's
-;;; own multi-part shape: {\"type\": \"text\"|\"image_url\"|\"file\", ...}).
+;;; own multi-part shape: {\"type\": \"text\"|\"image_url\"|\"video_url\"|\"file\", ...}).
 ;;; This is the lisp analogue of the Zig typed PromptMessage content
 ;;; (core.zig UserPart/DataContent): one owner of the content shape, so lanes
 ;;; and projections never re-derive what \"content\" may hold. Stored history
@@ -136,6 +136,15 @@
   ;; wire carries each.
   (json-object "type" "image_url"
                "image_url" (json-object "url" url)))
+
+(defun make-video-content-part (url)
+  "One {type: video_url} content part."
+  ;; The chat wire's video part as the servers that read video take it (the
+  ;; OpenAI-compatible chat of vLLM and Basalt): the image part's shape under
+  ;; its own name. URL is a data: URI; lanes decide how their wire
+  ;; carries it, and one with no video shape leaves it out.
+  (json-object "type" "video_url"
+               "video_url" (json-object "url" url)))
 
 (defun content-part-type (part)
   (and (hash-table-p part) (gethash "type" part)))

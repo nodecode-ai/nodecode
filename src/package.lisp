@@ -78,7 +78,7 @@ renderer, the program loop.")
    ;; --- the decoder (input.lisp) ---
    #:read-key #:ctrl-char-to-key #:parse-mouse-sequence
    ;; --- kitty graphics (image.lisp) ---
-   #:image-media-type #:image-dimensions #:png-dimensions #:file-octets
+   #:image-media-type #:video-media-type #:image-dimensions #:png-dimensions #:file-octets
    #:*png-transcoders* #:transcode-to-png #:transmit-image #:place-image
    #:request-kitty-graphics #:request-terminal-attributes #:request-cell-size #:current-multiplexer
    ;; --- sixel and half blocks (raster.lisp) ---
@@ -388,8 +388,9 @@ renderer, the program loop.")
   ;; IMAGE-MEDIA-TYPE is the terminal core's (term/image.lisp): what bytes
   ;; are is one question with one answer, asked by LOOK, by the channel
   ;; adapters, and by the carrier that decides what a terminal can be given.
+  ;; VIDEO-MEDIA-TYPE is its sibling there, the same answer for a film.
   (:import-from #:nodecode.term #:view #:update #:init #:settle-before-first-frame
-                #:image-media-type)
+                #:image-media-type #:video-media-type)
   (:export
    ;; --- session and turn loop (A2) ---
    #:intern-session #:admit #:hydrate-session #:agent-loop #:run #:forget
@@ -429,6 +430,9 @@ renderer, the program loop.")
    ;; same two answers LOOK gives an operator's file, for a cell facing
    ;; an attachment that arrived over a platform. ---
    #:image-media-type #:*image-max-bytes* #:display-fact
+   ;; --- and what a video is, the same way: its container by its bytes,
+   ;; and the ceiling one video may take (exec.lisp) ---
+   #:video-media-type #:*video-max-bytes*
    ;; --- around-hooks, inherited from the kernel (hook.lisp) ---
    #:*hooks* #:hook #:define-hook #:unhook #:observer
    ;; --- one cell, declared (organism/cell-dsl.lisp): the composition DSL

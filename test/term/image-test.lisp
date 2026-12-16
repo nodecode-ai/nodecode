@@ -54,6 +54,23 @@
       (+webp-64x48+ '(64 48) "the VP8 chunk")
       ((octets 1 2 3 4 5 6 7 8 9 10 11 12) nil "nothing to measure"))))
 
+(deftest video-bytes-say-what-they-are ()
+  ;; The image's authority, asked of a film: the ftyp box an ISO base media
+  ;; file opens with, or WebM's EBML header, and never a name. A HEIF photo
+  ;; and MPEG-4 audio open with an ftyp box too, and are no video.
+  (is-each (nlt:video-media-type)
+    ((iso-media-octets "isom") "video/mp4" "an MP4")
+    ((iso-media-octets "mp42") "video/mp4" "another MP4 brand")
+    ((iso-media-octets "qt  ") "video/quicktime" "a QuickTime movie")
+    ((octets #x1A #x45 #xDF #xA3 #x9F #x42 #x86 #x81 #x01 #x42 #xF7 #x81) "video/webm" "a WebM")
+    ((iso-media-octets "heic") nil "a HEIF photo is no video")
+    ((iso-media-octets "avif") nil "nor an AVIF one")
+    ((iso-media-octets "M4A ") nil "nor MPEG-4 audio")
+    ((cl-base64:base64-string-to-usb8-array +png-1x1-base64+) nil "a PNG is a picture")
+    ((octets 0 0 0 24 #x66 #x74 #x79 #x70) nil "too short to name a brand")
+    ("....ftypisom" nil "a string is not bytes"))
+  (is (null (nlt:image-media-type (iso-media-octets "isom"))) "and a video is no image"))
+
 (deftest a-png-carries-itself-and-anything-else-needs-a-transcoder ()
   ;; The graphics protocol takes PNG and raw pixels, nothing else, so the
   ;; transcoder list is the whole of what makes a JPEG showable — and with

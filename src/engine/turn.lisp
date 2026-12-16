@@ -100,7 +100,7 @@ Literal text. strings {\"name\": \"...\"} beside the form, read inside it as ($ 
 
 Files. (edit path old new) replaces the one occurrence of old in the file at path: a miss names where the file and old diverge, several occurrences give the count - widen old until it names one place. (write-file path text) writes a whole file, parents created. A relative path resolves against the session's folder. On a Lisp file the receipt ends with the paren verdict - the form that never closes or the ) that closes nothing, named by line - and, for a file this image loads itself from, what the write made live: the definitions it changed are evaluated back into this image under the file's own package, so `live here: ...' is already running in this process and `not live until a relaunch: ...' is what only a relaunch carries. (patch name old new) changes one subform of a definition you kept: name, old and new are written unquoted, as they stand in the definition, and neither is evaluated; the one occurrence of old becomes new, and the result is evaluated and kept again - a fix costs its two subforms, never the block over.
 
-Images. (look path) shows you an image file - PNG, JPEG, GIF or WebP, told by its bytes - from the next round, after this call's result, until this turn ends; its receipt stays in history, so look again to see it in a later turn. A model that will not take images reads a note in the image's place saying so, and look then refuses further images this turn.
+Images and video. (look path) shows you an image file - PNG, JPEG, GIF or WebP, told by its bytes - or a video file - MP4, QuickTime or WebM, up to 64 MiB, sent as it is: you see the frames your server samples, never its sound - from the next round, after this call's result, until this turn ends; its receipt stays in history, so look again to see it in a later turn. A model that will not take them reads a note in their place saying so, and look then refuses further images and video this turn.
 
 Notes. A snippet whose first line is a ;; comment makes that line its note: rounds leave your window as the session grows, and what survives them is that note, listed in the eviction stub with the seq of the result, which (recall-entry seq) reads whole - write there what you would need to resume from. The evicted window and recall: (help :context).
 
@@ -4455,7 +4455,17 @@ first, each group's images oldest first."
   "IMAGE, a (MEDIA-TYPE . BASE64) attachment, as a provider takes it
 (FIT-IMAGE): IMAGE itself when it already fits, or when nothing here can
 shrink it -- the provider's own answer then decides, as for any image it
-refuses (CALL-PROVIDER)."
+refuses (CALL-PROVIDER). One whose bytes open a video goes as itself, named
+by the media type those bytes declare (NLT:VIDEO-MEDIA-TYPE): nothing here
+re-encodes a film."
+  ;; The bytes decide, not the type an attachment arrived under: an operator's
+  ;; film sent through the session API's images field reaches the model as a
+  ;; video by this, as a LOOK's does. Its head is all that is decoded.
+  (when-let (video (ignore-errors
+                    (video-media-type
+                     (cl-base64:base64-string-to-usb8-array
+                      (subseq (cdr image) 0 (min 24 (length (cdr image))))))))
+    (return-from fitted-attachment (cons video (cdr image))))
   (with-handlers ((error () image))
     (let* ((octets (cl-base64:base64-string-to-usb8-array (cdr image)))
            (fitted (multiple-value-list (fit-image octets))))

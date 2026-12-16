@@ -2256,16 +2256,26 @@ and the pinned tools GONE and BACK since PROMPT last told it."
 ;;; and stop there. That is the Zig visible_user_images horizon — a replayed
 ;;; history never re-sends megabytes of base64 the model already looked at.
 
+;;; A video rides the same staging as a picture: a (MEDIA-TYPE . BASE64)
+;;; attachment of the turn, placed and withheld the same way, its media type
+;;; the one VIDEO-MEDIA-TYPE read off its bytes. Only the part it becomes
+;;; differs, so a lane can carry it in its wire's own video shape.
+
+(defun video-attachment-p (media-type)
+  "Whether MEDIA-TYPE, an attachment's, names a video rather than an image."
+  (and (stringp media-type) (uiop:string-prefix-p "video/" media-type)))
+
 (defun image-content-parts (images)
   "IMAGES as typed parts, in order: an image as a data: URI the lanes
-decode; a withheld one — (:WITHHELD . NOTE), what WITHHOLD-IMAGE-GROUPS
-leaves where a provider refused the image — as a text part carrying the
-note, standing exactly where the image would have."
+decode, a video the same in a video part; a withheld one — (:WITHHELD .
+NOTE), what WITHHOLD-IMAGE-GROUPS leaves where a provider refused the image
+— as a text part carrying the note, standing exactly where the image would
+have."
   (loop for (media-type . payload) in images
-        collect (if (eq media-type :withheld)
-                    (make-text-content-part payload)
-                    (make-image-content-part
-                     (format nil "data:~a;base64,~a" media-type payload)))))
+        for url = (and (stringp media-type) (format nil "data:~a;base64,~a" media-type payload))
+        collect (cond ((eq media-type :withheld) (make-text-content-part payload))
+                      ((video-attachment-p media-type) (make-video-content-part url))
+                      (t (make-image-content-part url)))))
 
 (defun attach-visible-images (messages groups)
   "MESSAGES with GROUPS' images attached, each group to the message it

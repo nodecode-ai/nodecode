@@ -1474,6 +1474,76 @@ turn carrying that id."
       (is (equal '(("call-first" (:withheld . "1 withheld")))
                  (nle::turn-images "look-withheld-turn"))))))
 
+;;; --- look at a video ----------------------------------------------------------
+;;; A film is staged as a picture is, under its call, but as its own bytes:
+;;; nothing here re-encodes one, and the transcript keeps a video fact with
+;;; no preview. The catalog that leaves this test's model unknown keeps the
+;;; gate out of the way; the gate has its own test.
+
+(defparameter *video-catalog*
+  "{\"zai\":{\"models\":{\"glm-5.3v\":{\"modalities\":{\"input\":[\"text\",\"image\"],\"output\":[\"text\"]}}}},\"google\":{\"models\":{\"gemini-3-pro\":{\"modalities\":{\"input\":[\"text\",\"image\",\"video\",\"audio\"],\"output\":[\"text\"]}}}}}"
+  "A models.dev catalog of two rows: a model that reads pictures and no video,
+and one that reads both.")
+
+(deftest look-attaches-a-video-to-the-turn-as-it-is ()
+  ;; The file is named .png (WITH-LOOK-IMAGE's): the bytes say it is an MP4.
+  (with-temp-file (nle::*models-catalog-path* :contents *video-catalog*)
+    (with-look-image (path "look-video" :turn-id "look-video-turn" :call "call-look"
+                                        :octets (iso-media-octets "isom"))
+      (nle::forget-turn-images "look-video-turn")
+      (let* ((nle::*model* "some-local-model")
+             (nle::*provider* "lan")
+             (nle::*tool-result-metadata* nil)
+             (receipt (nle:look path))
+             (fact (nlk:json-value nle::*tool-result-metadata* :object "video")))
+        (is-shape fact ("payload_kind" "file" "the fact names a file, not a payload")
+          ("source" "look") ("media_type" "video/mp4" "what the bytes are")
+          ("path" path "the file the model looked at") ("bytes" 32))
+        ;; No picture card: a terminal draws no film.
+        (is (null (nlk:json-value nle::*tool-result-metadata* :object "image")))
+        (is-carrying receipt "[video: " "video/mp4" "32 bytes" "next round" "sound not read")
+        ;; Staged under its call, its bytes as they are.
+        (is (equal `(("call-look" ("video/mp4" . ,(cl-base64:usb8-array-to-base64-string
+                                                   (iso-media-octets "isom")))))
+                   (nle::turn-images "look-video-turn")))))))
+
+(deftest look-refuses-a-video-a-model-does-not-read-or-one-too-big ()
+  ;; The image's gate asked about video: models.dev's modalities.input
+  ;; decides before any bytes are staged, a model it has no row for is
+  ;; tried. A film past *VIDEO-MAX-BYTES* is refused whole, never cut here.
+  (with-temp-file (nle::*models-catalog-path* :contents *video-catalog*)
+    (with-look-image (path "look-video-gate" :turn-id "look-video-gate-turn" :call "call-look"
+                                             :octets (iso-media-octets "isom"))
+      (nle::forget-turn-images "look-video-gate-turn")
+      (is (null (nle::model-reads-video-p "glm-5.3v" "zai")) "a row that names image and no video")
+      (is (eq t (nle::model-reads-images-p "glm-5.3v" "zai")) "though it reads pictures")
+      (is (eq t (nle::model-reads-video-p "gemini-3-pro" "google")))
+      (is (eq :unknown (nle::model-reads-video-p "some-local-model" "lan")))
+      (let ((nle::*model* "glm-5.3v") (nle::*provider* "zai"))
+        (is-carrying (report (refusal-text error (nle:look path))) "reads no video" "select-model"
+          (is (null (nle::turn-images "look-video-gate-turn")) "nothing staged")))
+      (let ((nle::*model* "some-local-model") (nle::*provider* "lan"))
+        (let ((nle:*video-max-bytes* 31))
+          (is-carrying (report (refusal-text error (nle:look path)))
+            "32-byte video" "ceiling one video may take" "ffmpeg"
+            (is (null (nle::turn-images "look-video-gate-turn")) "nothing staged")))
+        (is (search "video/mp4" (nle:look path)) "unknown is tried"))
+      (nle::forget-turn-images "look-video-gate-turn")
+      (dolist (wire '("anthropic" "openai-responses"))
+        (let ((nle::*model* "some-local-model") (nle::*provider* wire))
+          (is-carrying (report (refusal-text error (nle:look path)))
+            "carries no video" "ffmpeg"
+            (is (null (nle::turn-images "look-video-gate-turn")) "nothing staged"))))
+      (let ((nle::*model* "gemini-3-pro") (nle::*provider* "google"))
+        (is (search "video/mp4" (nle:look path)) "a row that names video looks")))))
+
+(deftest look-names-video-among-what-it-shows ()
+  ;; A file of neither kind is refused naming both lists, so a model holding
+  ;; one learns what would do; a .mp4 name buys nothing the bytes do not say.
+  (with-temp-file (path :type "mp4" :contents "not a film at all")
+    (is-carrying (report (refusal-text error (nle:look path)))
+      "not an image or video" "PNG, JPEG, GIF or WebP" "MP4, QuickTime or WebM")))
+
 (deftest look-reaches-the-provider-behind-the-round-that-looked (with-session-store ("look-loop"))
   ;; The whole loop: the model calls (look path) through eval, the
   ;; next round carries the receipt as the tool result and the image as a

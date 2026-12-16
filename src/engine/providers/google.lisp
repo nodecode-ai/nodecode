@@ -43,6 +43,15 @@ fileData."
         (json-object "fileData"
                      (json-object "mimeType" "image/jpeg" "fileUri" url)))))
 
+(defun google-video-part (url)
+  "One GenAI video part: a data: URI rides inlineData under its own media
+type, as GenAI takes a video inline; anything else is no part."
+  ;; Only a data: URI is staged (context.lisp IMAGE-CONTENT-PARTS); the
+  ;; fileData an image falls back to names a Files API upload, never ours.
+  (multiple-value-bind (media-type data) (parse-data-uri url)
+    (and media-type
+         (json-object "inlineData" (json-object "mimeType" media-type "data" data)))))
+
 (defparameter *google-skip-thought-signature-sentinel*
   "skip_thought_signature_validator"
   "Google's documented thoughtSignature sentinel for functionCall parts that
@@ -100,6 +109,7 @@ EXIT-WAKE-MESSAGE, or calls from another provider after a mid-turn switch).")
                (map-content-parts content
                                   :text-fn #'google-text-part
                                   :image-fn #'google-image-part
+                                  :video-fn #'google-video-part
                                   :drop-empty-text-p t)))))
 
 (defun google-request-body (context)

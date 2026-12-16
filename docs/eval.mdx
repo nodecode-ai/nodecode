@@ -35,7 +35,7 @@ Helpers are functions inside `eval`. Calling one as its own tool is refused with
 | `(edit path old new)` | Replaces the one occurrence of `old` in the file. Zero or several occurrences is an error. |
 | `(write-file path text)` | Writes the whole file. Creates parent folders. |
 | `(patch name old new)` | Changes one subform of a kept definition. Evaluates the result. Keeps it. Write `name`, `old` and `new` unquoted. |
-| `(look path)` | Attaches an image file to the turn. The model sees it at the next round. |
+| `(look path)` | Attaches an image or video file to the turn. The model sees it at the next round. |
 | `($ "name")` | Reads one entry of `strings`, exact. |
 | `(fork "task 1" "task 2" ...)` | Forks this session once per task, at most 4, and waits for them all. Each fork holds this whole context, works its one task on the session's model, and answers. Each fork's turn is bounded by `fork.seconds`, 900 by default. `(help :fork)` has the rest. |
 | `(help)` | Lists the functions and topics. `(help :eval)` and `(help :layer)` have the detail. |
@@ -44,11 +44,14 @@ Helpers are functions inside `eval`. Calling one as its own tool is refused with
 | --- | --- |
 | `sh` stdin | Empty. |
 | `sh` output capture | 1,000,000 characters. Past that the command is killed. |
-| `look` formats | PNG, JPEG, GIF, WebP |
+| `look` formats | PNG, JPEG, GIF, WebP; video: MP4, QuickTime, WebM |
 | `look` file size | 5 MiB |
+| `look` video size | 64 MiB |
 | Relative paths | Resolved against the session's folder. |
 
 On Windows, `sh` uses the `sh.exe` from Git for Windows.
+
+`look` tells a video from an image by its bytes, never its name. A video goes to the model as it is, never re-encoded. The server picks the frames it reads, and the sound is not read. The chat completions wire sends it as a `video_url` part and Gemini as `inlineData`. On the Responses and Messages wires `look` refuses a video: neither takes one inline. `look` refuses a video when `models.dev` lists the model without video input. A model `models.dev` does not know is tried. If the provider refuses the request, it is sent again with a note where the video was, as for an image.
 
 {/* source: src/engine/turn.lisp */}
 ## Result

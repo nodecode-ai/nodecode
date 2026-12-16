@@ -126,6 +126,37 @@ the header does not carry it."
           ((equal media "image/gif") (%gif-dimensions bytes))
           ((equal media "image/webp") (%webp-dimensions bytes)))))
 
+;;; --- what video bytes are ------------------------------------------------
+;;; The same authority for a video, beside the image's: LOOK admits a video
+;;; file by it and the turn's attachments tell a video from a picture by it
+;;; (exec.lisp, turn.lisp FITTED-ATTACHMENT), and it reads the bytes, never a
+;;; name. An ISO base media file (MP4, QuickTime, 3GP) opens with a box whose
+;;; type, at offset 4, is ftyp, its major brand the four bytes after; the
+;;; brand qt names QuickTime. HEIF and AVIF pictures and M4A audio open the
+;;; same way and are no video: their brands are named below, so a phone's
+;;; .heic photo is never sent to a model as a film. WebM opens with the EBML
+;;; header it shares with Matroska, whose difference is a DocType further in;
+;;; video/webm is the name a provider takes for either.
+
+(defparameter *iso-media-still-brands*
+  '("heic" "heix" "heim" "heis" "hevc" "hevx" "hevm" "hevs" "mif1" "msf1"
+    "avif" "avis" "avio" "jpeg" "jpgs" "crx " "M4A " "M4B " "M4P " "F4A " "F4B ")
+  "The ftyp major brands of ISO base media files that are no video: HEIF and
+AVIF pictures and picture sequences, a Canon raw, and MPEG-4 audio.")
+
+(defun video-media-type (octets)
+  "The media type OCTETS declare in their leading bytes — video/mp4,
+video/quicktime, video/webm — or NIL."
+  ;; The file's own bytes, never its name, as for an image (IMAGE-MEDIA-TYPE).
+  (when (and (vectorp octets) (not (stringp octets)) (>= (length octets) 12))
+    (flet ((text (start end) (map 'string #'code-char (subseq octets start end))))
+      (cond ((and (string= "ftyp" (text 4 8))
+                  (not (member (text 8 12) *iso-media-still-brands* :test #'string=)))
+             (if (string= "qt  " (text 8 12)) "video/quicktime" "video/mp4"))
+            ((and (eql #x1A (aref octets 0)) (eql #x45 (aref octets 1))
+                  (eql #xDF (aref octets 2)) (eql #xA3 (aref octets 3)))
+             "video/webm")))))
+
 ;;; --- what the graphics protocol can carry --------------------------------
 ;;; The kitty protocol takes PNG and raw pixel buffers, nothing else, so a
 ;;; JPEG, GIF or WebP reaches the terminal only through a transcoder. Named
