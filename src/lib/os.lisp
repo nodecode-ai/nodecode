@@ -3195,6 +3195,28 @@ keep-alive or TLS wrapper. Does not close anything."
 
 (defvar *cancel-socket-hooks* nil)
 
+(defvar *closing-keep-alive* nil
+  "The dexador keep-alive body whose MAYBE-CLOSE runs on this thread, or NIL.")
+
+;;; Dexador's close action hands a finished body's socket to the pool, and only
+;;; after it returns does MAYBE-CLOSE empty the body's slot. A cancel unwinding
+;;; the read between the two left the body holding a socket the pool may already
+;;; have handed to another request, and the walk's cleanup
+;;; (CLOSE-PROVIDER-STREAM-BODY) closed that request's connection. So the pool
+;;; return empties the slot itself, in one uninterruptible step with the
+;;; publication: before it the body still owns the socket and its cleanup closes
+;;; it, after it the body holds nothing.
+(defun publish-pooled-socket (next host-port stream more)
+  "Return STREAM to the pool (NEXT is dexador's PUSH-CONNECTION); when it is
+the socket of the keep-alive body closing on this thread, that body lets go of
+it in the same step."
+  (let ((body *closing-keep-alive*))
+    (if (and body (eq stream (dexador.keep-alive-stream:keep-alive-stream-stream body)))
+        (sb-sys:without-interrupts
+          (multiple-value-prog1 (apply next host-port stream more)
+            (setf (dexador.keep-alive-stream:keep-alive-stream-stream body) nil)))
+        (apply next host-port stream more))))
+
 (defun install-cancel-socket-hooks ()
   "Note the fd of a socket this thread opens or borrows while a cancellable
 wait is running. Idempotent. A missing library is skipped."
@@ -3226,7 +3248,15 @@ wait is running. Idempotent. A missing library is skipped."
            'dexador.connection-cache:push-connection 'cancel-fd
            (lambda (next host-port stream &rest more)
              (forget-cancel-fd (ignore-errors (stream-fd stream)))
-             (apply next host-port stream more))))
+             (publish-pooled-socket next host-port stream more))))
+        ;; The body a pool return comes from (PUBLISH-POOLED-SOCKET).
+        (when (and (fboundp 'dexador.keep-alive-stream::maybe-close)
+                   (not (sb-int:encapsulated-p 'dexador.keep-alive-stream::maybe-close 'cancel-fd)))
+          (sb-int:encapsulate
+           'dexador.keep-alive-stream::maybe-close 'cancel-fd
+           (lambda (next stream &rest more)
+             (let ((*closing-keep-alive* stream))
+               (apply next stream more)))))
         (setf *cancel-socket-hooks* t))))
   t)
 
