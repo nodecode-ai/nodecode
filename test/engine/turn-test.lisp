@@ -119,6 +119,16 @@ them spells the message out."
         ("export CLAUDE_CODE_MAX_CONTEXT_TOKENS=1048576" "and its real window, so no unrecognized-model warning")
         ("export CLAUDE_CODE_AUTO_MODE_SERVER=0" "and asks for no server-side checks, so no held tool call")))))
 
+(deftest docs-pages-name-no-private-source-or-serving-machine ()
+  ;; docs/pricing.mdx's source notes, hidden on the site but public in this repository, named
+  ;; the private gateway's files, the operators' words and the machine and engine serving Cyber v1.
+  (let ((pages (uiop:directory-files (asdf:system-relative-pathname "nodecode" "docs/") "*.mdx")))
+    (is (< 10 (length pages)) "the docs pages are found")
+    (dolist (page pages)
+      (let ((text (uiop:read-file-string page)))
+        (dolist (needle '("crates/gate/" "deploy/gate.toml" "web/src/lib/" "web/lib/" "v1se.thom" "peasantry1833" "B200" "--max-model-len"))
+          (is (null (search needle text)) (format nil "docs/~a names ~a" (file-namestring page) needle)))))))
+
 (deftest help-indexes-verbs-and-topics-and-answers-a-miss-with-the-index ()
   (is-carrying (index (nle:help))
     (dolist (verb nle::*help-verbs*)
