@@ -2909,64 +2909,55 @@ anything else replaces the member, and :REMOVE takes the member out)."
   ;; providers.<id>.api_key and gateway.operator_token, so the write that
   ;; creates it makes it 0600 and a file left readable by others is narrowed
   ;; back to its owner.
-  (let ((redacted
-          ;; the dotted paths where VALUE would write *REDACTED-SECRET* over a secret
-          (let ((found '()))
-            (map-json-leaves
-             value
-             (lambda (leaf keys)
-               ;; a secret's own sentinel, or a URL carrying it where
-               ;; (KEYS run innermost first, PATH reversed below)
-               ;; REDACT-URL-CREDENTIALS read a credential out
-               (when (and (stringp leaf)
-                          (if (secret-path-p keys)
-                              (string= leaf *redacted-secret*)
-                              (and (search "://" leaf) (search *redacted-secret* leaf))))
-                 (push (format nil "~{~a~^.~}" (reverse keys)) found))
-               leaf)
-             (reverse path))
-            (nreverse found))))
-   (cond
-    ((null file) (values :disabled nil))
-    (redacted
-     (values :failed
-             (format nil "~{~a~^, ~} would be written carrying ~s, the string a ~
-                          secret reads as -- write only the members you mean ~
-                          to change, or :remove to take one out"
-                     redacted *redacted-secret*)))
-    (t
-     (bt2:with-lock-held (*shared-config-write-lock*)
-       (with-handlers ((error (condition) (values :failed (princ-to-string condition))))
-         (bind ((existing (and (probe-file file) (uiop:read-file-string file)))
-                ((text added replaced removed) (nlk:set-jsonc-path (or existing "") path value)))
-           (when (or added replaced removed)
-             (nlk:write-file-atomically file text :mode :private)
-             ;; FILE-WRITE-DATE is second-granular and the memo keys on it
-             ;; together with the size, so two writes inside one second at
-             ;; equal length would otherwise read back stale.
-             (setf *shared-config-memo* nil))
-           ;; the diff as one line, ending with a count of the secret-named members moved
-           (let* ((dotted (format nil "~{~a~^.~}" (if (listp path) path (list path))))
-                  (prefix (concatenate 'string dotted ".")))
-             (flet ((relative (leaf)
-                      (cond ((string= leaf dotted) nil)
-                            ((uiop:string-prefix-p prefix leaf) (subseq leaf (length prefix)))
-                            (t leaf))))
-               ;; every answer is `PATH: what moved', and none moved a secret but the count says so
-               (values :written
-                       (format nil "~a: ~a~[~:;; ~:*~d secret~:p~]" dotted
-                               (cond
-                                 (removed "removed")
-                                 ((and (null added) (null replaced)) "unchanged")
-                                 ((and (= 1 (+ (length added) (length replaced)))
-                                       (null (relative (first (or added replaced)))))
-                                  (if added "added" "replaced"))
-                                 (t
-                                  (format nil "set ~{~a~^, ~} (~d added, ~d replaced)"
-                                          (mapcar (lambda (leaf) (or (relative leaf) "value"))
-                                                  (append added replaced))
-                                          (length added) (length replaced))))
-                               (count-if #'secret-key-p (append added replaced removed)))))))))))))
+  (let ((redacted '()))
+    (map-json-leaves
+     value
+     (lambda (leaf keys)
+       ;; The dotted path of a secret's own sentinel, or of a URL carrying
+       ;; it where REDACT-URL-CREDENTIALS read a credential out.
+       (when (and (stringp leaf)
+                  (if (secret-path-p keys)
+                      (string= leaf *redacted-secret*)
+                      (and (search "://" leaf) (search *redacted-secret* leaf))))
+         (push (section-key (reverse keys)) redacted))
+       leaf)
+     (reverse path))
+    (unless file (return-from persist-shared-config (values :disabled nil)))
+    (when redacted
+      (return-from persist-shared-config
+        (values :failed
+                (format nil "~{~a~^, ~} would be written carrying ~s, the string a ~
+                             secret reads as -- write only the members you mean ~
+                             to change, or :remove to take one out"
+                        (nreverse redacted) *redacted-secret*)))))
+  (bt2:with-lock-held (*shared-config-write-lock*)
+    (with-handlers ((error (condition) (values :failed (princ-to-string condition))))
+      (bind ((existing (and (probe-file file) (uiop:read-file-string file)))
+             ((text added replaced removed) (nlk:set-jsonc-path (or existing "") path value))
+             (changed (append added replaced)))
+        (when (or changed removed)
+          (nlk:write-file-atomically file text :mode :private)
+          ;; FILE-WRITE-DATE is second-granular and the memo keys on it
+          ;; together with the size, so two writes inside one second at
+          ;; equal length would otherwise read back stale.
+          (setf *shared-config-memo* nil))
+        ;; Every receipt names the path, what moved and how many secrets moved.
+        (let* ((dotted (section-key (alexandria:ensure-list path)))
+               (prefix (concatenate 'string dotted ".")))
+          (flet ((relative (leaf)
+                   (cond ((string= leaf dotted) "value")
+                         ((uiop:string-prefix-p prefix leaf) (subseq leaf (length prefix)))
+                         (t leaf))))
+            (values :written
+                    (format nil "~a: ~a~[~:;; ~:*~d secret~:p~]" dotted
+                            (cond (removed "removed")
+                                  ((null changed) "unchanged")
+                                  ((and (null (rest changed)) (string= (first changed) dotted))
+                                   (if added "added" "replaced"))
+                                  (t (format nil "set ~{~a~^, ~} (~d added, ~d replaced)"
+                                             (mapcar #'relative changed)
+                                             (length added) (length replaced))))
+                            (count-if #'secret-key-p (append changed removed))))))))))
 
 (defun persist-shared-model-pin (key provider model)
   "general.KEY — default_model or auxiliary_model — as the pin object
@@ -3300,17 +3291,19 @@ model's own (NIL) when that is auto as well. => (values EFFORT ROUTED-P)."
         ((null path) '())
         (t (error "a config path is a list of member keys, not ~s" path))))
 
-(defun redact-secrets (value key &aux (above (if (listp key) (reverse key) (list key))))
+(defun redact-secrets (value key)
   "VALUE with every string member that holds a secret (SECRET-PATH-P: its own
 name, or for a list's element the list's) replaced by *REDACTED-SECRET*, and
 what a URL carries as a credential read the same way (REDACT-URL-CREDENTIALS),
 recursively; KEY is the name VALUE itself sits under, or the names from the
 root that reach it."
-  (map-json-leaves value
-                   (lambda (leaf keys)
-                     (cond ((not (and (stringp leaf) (plusp (length leaf)))) leaf)
-                           ((secret-path-p (append keys above)) *redacted-secret*)
-                           (t (redact-url-credentials leaf))))))
+  (map-json-leaves
+   value
+   (lambda (leaf keys)
+     (cond ((not (and (stringp leaf) (plusp (length leaf)))) leaf)
+           ((secret-path-p keys) *redacted-secret*)
+           (t (redact-url-credentials leaf))))
+   (reverse (alexandria:ensure-list key))))
 
 (define-error config-read-error (error) (path diagnostic)
   (:documentation "CONFIG-GET could not read the shared config file at PATH.")
