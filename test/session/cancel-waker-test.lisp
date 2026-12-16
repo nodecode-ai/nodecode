@@ -231,7 +231,9 @@
   ;; Intentionally RED before the SSE ownership repair. Exercise the real
   ;; WALK-PROVIDER-STREAM, not a copy of its waker. Dexador publishes the raw
   ;; socket in its close action before MAYBE-CLOSE clears the wrapper slot;
-  ;; hold that exact interval while another thread borrows the connection.
+  ;; hold the close action open after publication while another thread
+  ;; borrows the connection. The pool return empties the slot as it publishes,
+  ;; so the cancel's unwind finds nothing of the socket left to close.
   (%with-cancel-fixture (turn listener "waker-sse-pool")
     (let* ((key (format nil "http://127.0.0.1:~d" (usocket:get-local-port listener)))
            (saved dexador.connection-cache::*connection-pool*)
@@ -272,7 +274,7 @@
                                   (error (condition) condition)))
                        (sb-thread:signal-semaphore done))))
              (is (sb-thread:wait-on-semaphore pooled :timeout 5) "the real SSE read published its socket")
-             (is (eq raw (dexador.keep-alive-stream:keep-alive-stream-stream body)) "the wrapper still holds the raw slot in the publication interval")
+             (is (null (dexador.keep-alive-stream:keep-alive-stream-stream body)) "the pool return let go of the wrapper's hold on the published socket")
              (setf stolen (dexador.connection-cache:steal-connection key))
              (is (eq stolen raw) "another thread borrowed the published socket")
              (is (and stolen (not (%stream-cut-p stolen))) "the borrowed socket works before the old read is cancelled")
@@ -280,7 +282,10 @@
              (is (and stolen (not (%stream-cut-p stolen))) "cancelling the old SSE read leaves the new owner usable")
              (sb-thread:signal-semaphore release)
              (is (sb-thread:wait-on-semaphore done :timeout 5) "the provider worker exits after its owned barrier releases")
-             (is (eq outcome :cancelled) "the real provider walk reports the requested cancellation"))
+             (is (eq outcome :cancelled) "the real provider walk reports the requested cancellation")
+             ;; The cancel unwound the old read out of the close action, after
+             ;; the pool took the socket: its cleanup must not close it then.
+             (is (and stolen (open-stream-p stolen) (not (%stream-cut-p stolen))) "the old read's unwind leaves the new owner's socket open"))
         (sb-thread:signal-semaphore release)
         (when worker (ignore-errors (bt2:join-thread worker)))
         (ignore-errors (dexador.connection-cache:steal-connection key))
