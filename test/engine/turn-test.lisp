@@ -2930,9 +2930,7 @@ and the first call past the plan succeeds. CALLS-VAR counts lane calls."
                       :scope :request)
                (wire-message "assistant" :content "after retry")))
         (nle::call-provider (user-context)))
-      (let ((retries (remove-if-not (lambda (event)
-                                      (typep event 'nlk:provider-retry-event))
-                                    (nle::collect-session-events "retry-fact"))))
+      (let ((retries (session-events "retry-fact" :type 'nlk:provider-retry-event)))
         (is (= 1 (length retries)) "one retry produced one durable fact")
         (is (= 502 (nlk:provider-retry-event-status (first retries))))
         (is (= 1 (nlk:provider-retry-event-attempt (first retries))))
@@ -2947,8 +2945,7 @@ and the first call past the plan succeeds. CALLS-VAR counts lane calls."
 
 (defun voided-attempt-facts (session-id)
   "The turn.attempt_voided facts of SESSION-ID, oldest first."
-  (remove-if-not (lambda (event) (typep event 'nlk::attempt-voided-event))
-                 (nle::collect-session-events session-id)))
+  (session-events session-id :type 'nlk::attempt-voided-event))
 
 (deftest stream-retry-seals-what-the-failed-attempt-streamed (with-session-store ("seal-retry"))
   ;; Without this, reasoning streamed before a cut and retry would be
@@ -2991,16 +2988,10 @@ and the first call past the plan succeeds. CALLS-VAR counts lane calls."
             (is (equal "rerun" (nlk::attempt-voided-event-disposition fact)))
             (is (search "[DONE]" (nlk::attempt-voided-event-detail fact)))
             (is (integerp (nlk::attempt-voided-event-stream-duration-ms fact))))))
-      (let* ((events (nle::collect-session-events "seal-retry"))
-             (voided-at (position-if (lambda (e)
-                                       (typep e 'nlk::attempt-voided-event))
-                                     events))
-             (retry-at (position-if (lambda (e)
-                                      (typep e 'nlk:provider-retry-event))
-                                    events))
-             (usages (remove-if-not (lambda (e)
-                                      (typep e 'nlk:turn-usage-event))
-                                    events)))
+      (let* ((kinds (mapcar #'nlk:event-kind (session-events "seal-retry")))
+             (voided-at (position "turn.attempt_voided" kinds :test #'equal))
+             (retry-at (position "turn.provider_retry" kinds :test #'equal))
+             (usages (session-events "seal-retry" :type 'nlk:turn-usage-event)))
         (is (and voided-at retry-at (< voided-at retry-at)))
         (is (= 1 (length usages)) "the cut attempt's spend billed once")
         (when usages
@@ -3021,10 +3012,18 @@ lane function, so nothing dials."
    :provider provider :lane "openai-completions" :endpoint "http://stub.invalid"
    :model model :api-key "stub"))
 
+(defmacro with-failover-lane-stub ((chain &rest stubs) &body body)
+  "Freeze CHAIN's candidates on an inert lane while STUBS script its replies."
+  `(with-stubbed-fdefinitions
+       ((nle::failover-chain () ,chain)
+        (nle::failover-candidate-config (provider model)
+          (stub-effective-provider-config provider model))
+        ,@stubs)
+     ,@body))
+
 (defun provider-fallback-facts (session-id)
   "The turn.provider_fallback facts of SESSION-ID, oldest first."
-  (remove-if-not (lambda (event) (typep event 'nlk:provider-fallback-event))
-                 (nle::collect-session-events session-id)))
+  (session-events session-id :type 'nlk:provider-fallback-event))
 
 (deftest failover-chain-reads-the-shared-config-and-skips-half-entries ()
   (with-temp-file (path :contents "{\"failover\": {\"chain\": [{\"provider\": \"alt\", \"model\": \"m2\"}, {\"provider\": \"alt2\"}, {}]}}")
@@ -3059,10 +3058,8 @@ lane function, so nothing dials."
            (selection nle::*model*)
            (calls 0)
            (parts '()))
-      (with-stubbed-fdefinitions
-          ((nle::failover-chain () '((:provider "alt" :model "alt-model")))
-           (nle::failover-candidate-config (provider model)
-             (stub-effective-provider-config provider model))
+      (with-failover-lane-stub
+          ('((:provider "alt" :model "alt-model"))
            (nle::call-provider-streaming (context &key on-part)
              (incf calls)
              (if (equal "alt-model" (nle::effective-provider-config-model context.provider-config))
@@ -3113,10 +3110,8 @@ lane function, so nothing dials."
   (with-durable-turn (turn "refusal-fallback" :command-id "refusal-fallback-cmd" :input "go" :current t :retry-delay 0)
     (let ((selection nle::*model*)
           (calls 0))
-      (with-stubbed-fdefinitions
-          ((nle::failover-chain () '((:provider "alt" :model "alt-model")))
-           (nle::failover-candidate-config (provider model)
-             (stub-effective-provider-config provider model))
+      (with-failover-lane-stub
+          ('((:provider "alt" :model "alt-model"))
            (nle::call-provider-streaming (context &key on-part)
              (incf calls)
              (if (equal "alt-model" (nle::effective-provider-config-model context.provider-config))
@@ -3146,10 +3141,8 @@ lane function, so nothing dials."
   ;; cadence carried over from the refused attempt kept that attempt's first
   ;; token, and the wait came out negative (the qa collector refused the page).
   (with-durable-turn (turn "refusal-ttft" :command-id "refusal-ttft-cmd" :input "go" :current t :retry-delay 0)
-    (with-stubbed-fdefinitions
-        ((nle::failover-chain () '((:provider "alt" :model "alt-model")))
-         (nle::failover-candidate-config (provider model)
-           (stub-effective-provider-config provider model))
+    (with-failover-lane-stub
+        ('((:provider "alt" :model "alt-model"))
          (nle::call-provider-streaming (context &key on-part)
            (cond ((equal "alt-model" (nle::effective-provider-config-model context.provider-config))
                   (sleep 0.05)
@@ -3164,8 +3157,7 @@ lane function, so nothing dials."
                   (error 'nle::provider-refused
                          :detail "the provider refused to answer (finish reason refusal)")))))
       (nle::call-provider (user-context))))
-  (let ((fact (find-if (lambda (event) (typep event 'nlk:provider-request-event))
-                       (nle::collect-session-events "refusal-ttft"))))
+  (let ((fact (session-event "refusal-ttft" :type 'nlk:provider-request-event)))
     (is-present (fact fact) "the candidate's request fact"
       (is (equal "alt-model" (nlk:provider-request-event-model fact)))
       ;; 40 under the 50 ms slept: the coarse clock's lag, as in
@@ -3197,11 +3189,9 @@ lane function, so nothing dials."
 
 (deftest a-trigger-switched-off-keeps-the-failure-on-the-selection ()
   (let ((calls 0))
-    (with-stubbed-fdefinitions
-        ((nle::failover-chain () '((:provider "alt" :model "alt-model")))
+    (with-failover-lane-stub
+        ('((:provider "alt" :model "alt-model"))
          (nle::failover-triggers () '("rate_limit" "outage" "broken_answer"))
-         (nle::failover-candidate-config (provider model)
-           (stub-effective-provider-config provider model))
          (nle::call-provider-streaming (context &key on-part)
            (incf calls)
            (if (equal "alt-model" (nle::effective-provider-config-model context.provider-config))
@@ -3213,10 +3203,8 @@ lane function, so nothing dials."
 
 (deftest a-probe-asks-one-model-and-never-the-chain ()
   (let ((calls 0))
-    (with-stubbed-fdefinitions
-        ((nle::failover-chain () '((:provider "alt" :model "alt-model")))
-         (nle::failover-candidate-config (provider model)
-           (stub-effective-provider-config provider model))
+    (with-failover-lane-stub
+        ('((:provider "alt" :model "alt-model"))
          (nle::call-provider-streaming (context &key on-part)
            (incf calls)
            (if (equal "alt-model" (nle::effective-provider-config-model context.provider-config))
@@ -3289,10 +3277,8 @@ refusal; NIL, an answer; past the list, an answer)."
     (with-durable-turn (turn "failover-slow" :command-id "failover-slow-cmd" :input "go" :current t :retry-delay 0)
       (let ((turn-id (nlk:durable-turn-turn-id turn))
             (watched '()))
-        (with-stubbed-fdefinitions
-            ((nle::failover-chain () '((:provider "alt" :model "alt-model")))
-             (nle::failover-candidate-config (provider model)
-               (stub-effective-provider-config provider model))
+        (with-failover-lane-stub
+            ('((:provider "alt" :model "alt-model"))
              (nle::call-provider-streaming (context &key on-part)
                (push (and nle::*attempt-watch* (nle::attempt-watch-next nle::*attempt-watch*)) watched)
                (if (equal "alt-model" (nle::effective-provider-config-model context.provider-config))
@@ -3311,8 +3297,7 @@ refusal; NIL, an answer; past the list, an answer)."
           (when facts
             (is (equal "slow_start" (nlk:provider-fallback-event-reason (first facts))))
             (is (equal "skipped from the room" (nlk:provider-fallback-event-detail (first facts))))))
-        (is (null (remove-if-not (lambda (event) (typep event 'nlk:provider-retry-event))
-                                 (nle::collect-session-events "failover-slow"))) "no retry was spent on the cold start")))))
+        (is (zerop (count-session-events "failover-slow" "turn.provider_retry")) "no retry was spent on the cold start")))))
 
 (deftest an-attempt-with-nothing-behind-it-is-never-watched ()
   ;; No chain: no candidate, no watch, and no deadline -- the attempt waits as
@@ -3344,12 +3329,9 @@ refusal; NIL, an answer; past the list, an answer)."
     (with-durable-turn (turn "failover-dead" :command-id "failover-dead-cmd" :input "go" :current t :retry-delay 0)
       (let* ((nle::*max-stream-retries* 0)
              (nle::*max-request-retries* 0))
-        (with-stubbed-fdefinitions
-            ((nle::failover-chain ()
-               '((:provider "alt-a" :model "ma")
-                 (:provider "alt-b" :model "mb")))
-             (nle::failover-candidate-config (provider model)
-               (stub-effective-provider-config provider model))
+        (with-failover-lane-stub
+            ('((:provider "alt-a" :model "ma")
+               (:provider "alt-b" :model "mb"))
              (nle::call-provider-streaming (context &key on-part)
                (error 'nle::provider-error
                       :status 503 :scope :request
@@ -3387,12 +3369,9 @@ refusal; NIL, an answer; past the list, an answer)."
              (who (format nil "~a/~a"
                           (nle::effective-provider-config-provider context.provider-config)
                           (nle::effective-provider-config-model context.provider-config))))
-        (with-stubbed-fdefinitions
-            ((nle::failover-chain ()
-               '((:provider "alt-a" :model "ma")
-                 (:provider "alt-b" :model "mb")))
-             (nle::failover-candidate-config (provider model)
-               (stub-effective-provider-config provider model))
+        (with-failover-lane-stub
+            ('((:provider "alt-a" :model "ma")
+               (:provider "alt-b" :model "mb"))
              (nle::call-provider-streaming (context &key on-part)
                (let ((model (nle::effective-provider-config-model context.provider-config)))
                  (cond ((equal model "ma")
@@ -3424,12 +3403,9 @@ refusal; NIL, an answer; past the list, an answer)."
              (nle::*max-request-retries* 0)
              (selection nle::*model*)
              (answer-on "mb"))
-        (with-stubbed-fdefinitions
-            ((nle::failover-chain ()
-               '((:provider "alt-a" :model "ma")
-                 (:provider "alt-b" :model "mb")))
-             (nle::failover-candidate-config (provider model)
-               (stub-effective-provider-config provider model))
+        (with-failover-lane-stub
+            ('((:provider "alt-a" :model "ma")
+               (:provider "alt-b" :model "mb"))
              (nle::call-provider-streaming (context &key on-part)
                (let ((model (nle::effective-provider-config-model context.provider-config)))
                  (cond ((equal model answer-on)
@@ -3475,11 +3451,9 @@ refusal; NIL, an answer; past the list, an answer)."
           (asked '())
           (triggers (mapcar #'car nle::+failover-triggers+))
           (chain '((:provider "alt" :model "alt-model"))))
-      (with-stubbed-fdefinitions
-          ((nle::failover-chain () chain)
+      (with-failover-lane-stub
+          (chain
            (nle::failover-triggers () triggers)
-           (nle::failover-candidate-config (provider model)
-             (stub-effective-provider-config provider model))
            (nle::call-provider-streaming (context &key on-part)
              (let ((model (nle::effective-provider-config-model context.provider-config)))
                (push model asked)
@@ -3523,10 +3497,8 @@ refusal; NIL, an answer; past the list, an answer)."
         ("provider request failed" "in the failure's own sentence")))
     (is (= 1 calls) "no retry against an address nothing listens on")
     (setf calls 0)
-    (with-stubbed-fdefinitions
-        ((nle::failover-chain () '((:provider "alt" :model "alt-model")))
-         (nle::failover-candidate-config (provider model)
-           (stub-effective-provider-config provider model))
+    (with-failover-lane-stub
+        ('((:provider "alt" :model "alt-model"))
          (nle::call-provider-streaming (context &key on-part)
            (if (equal "alt-model" (nle::effective-provider-config-model context.provider-config))
                (progn (incf calls) (wire-message "assistant" :content "answered on the candidate"))

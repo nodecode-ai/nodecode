@@ -2815,14 +2815,12 @@ which the separate turn.usage fact owns. The round index rides *PROVIDER-ROUND*.
          (request-retries-used 0)
          ;; Failover state: the identity the turn was ADMITTED on (the
          ;; chain never leads back to it) and the candidates this call has
-         ;; tried, oldest first, each (:provider P :model M :reason R).
+         ;; tried, newest first, each (:provider P :model M :reason R).
          (selection-config context.provider-config)
-         (selection-provider selection-config.provider)
-         (selection-model selection-config.model)
          (fallback-tried '())
          ;; The selection's own failure, (:reason R :status S :said TEXT),
          ;; when it sent the round down the chain: the terminal copy opens
-         ;; on it (AMEND-TERMINAL-FAILOVER-NOTE).
+         ;; on it (FAIL-ATTEMPT).
          (selection-verdict nil)
          ;; Whether a refusal moved this round to a candidate: the candidate
          ;; answers this round alone (NEXT-ROUND-CONTEXT).
@@ -3008,25 +3006,28 @@ did not say."
                (when (and fallback-tried (null (getf (first fallback-tried) :reason)))
                  ;; past its :provider P :model M, the entry's tail is the verdict
                  (setf (cddddr (first fallback-tried)) (verdict-of e))))
-             (amend-terminal-failover-note (e)
-               ;; The honest terminal copy: when a chain was walked and every
-               ;; candidate failed, the failure that stands lists every model
-               ;; the round tried, the selection first, each with what its
-               ;; provider said (the PROVIDER-ERROR report).
-               (note-candidate-verdict e)
-               (when fallback-tried
+             (fail-attempt (attempt e &key exhausted-p (report-chain-p t))
+               (seal-streamed-attempt attempt (provider-error-detail e) "stood")
+               (when (and exhausted-p (continuing-p))
+                 (setf (provider-error-note e)
+                       "(the stream budget is spent; what streamed across the attempts is kept)"))
+               ;; Terminal copy names every model tried, selection first,
+               ;; with its own provider's words.
+               (when (and report-chain-p fallback-tried)
+                 (note-candidate-verdict e)
                  (setf (provider-error-chain e)
                        (append (and selection-verdict
-                                    (list (list* :provider selection-provider
-                                                 :model selection-model
+                                    (list (list* :provider selection-config.provider
+                                                 :model selection-config.model
                                                  selection-verdict)))
-                               (reverse fallback-tried)))))
+                               (reverse fallback-tried))))
+               (error e))
              (next-candidate (chain)
                ;; The first entry of CHAIN this round has not run on: not
                ;; the model it runs on now, not the selection, not one tried.
                (flet ((pair (entry) (list (getf entry :provider) (getf entry :model))))
                  (let ((ran (list* (list config.provider config.model)
-                                   (list selection-provider selection-model)
+                                   (list selection-config.provider selection-config.model)
                                    (mapcar #'pair fallback-tried))))
                    (find-if (lambda (entry) (not (member (pair entry) ran :test #'equal))) chain))))
              (try-fallback (attempt e)
@@ -3137,6 +3138,22 @@ did not say."
                    (retarget turns boundary (and context.session-id
                                                  (nlk:retained-history-floors context.session-id))
                              context.visible-images))))
+             (recover-length-cut (attempt finish-reason usage)
+               ;; Only the first context-edge length cut reruns after
+               ;; eviction. Bill the cut with the provider's actual usage
+               ;; and seal the stream; it must not become replayed history.
+               (when (and (not length-cut-recovered-p)
+                          (context-edge-length-cut-p context finish-reason usage)
+                          (evict-and-retarget))
+                 (setf length-cut-recovered-p t)
+                 (when *current-durable-turn*
+                   (apply #'record-round-usage *current-durable-turn* :finish-reason finish-reason :voided t
+                          (append (round-identity attempt) (provider-usage-fact-args usage)))
+                   (notify-turn-facts-committed))
+                 (seal-streamed-attempt attempt "context-edge length cut" "rerun" :estimate-p nil)
+                 (emit-stream-part on-part :stream-retry
+                                   :payload (list :attempt 1 :limit 1 :delay-seconds 0.0))
+                 t))
              (retarget (turns boundary floors images)
                ;; The context re-aimed at TURNS from BOUNDARY with IMAGES: => T.
                (setf context (context-with context :messages (messages-with-visible-images
@@ -3319,9 +3336,7 @@ did not say."
               (let* ((provider-id config.provider)
                      (model-id config.model)
                      (total (and usage usage.total-tokens))
-                     (output (and usage
-                                  usage.output-tokens))
-                     (cut-recovered nil))
+                     (output (and usage usage.output-tokens)))
                 ;; A server that detects the loop itself stops the generation
                 ;; and says so -- vLLM's repetition detection answers
                 ;; finish_reason "repetition" -- and what it kept is the loop
@@ -3369,37 +3384,9 @@ did not say."
                     (observe-context-estimate provider-id model-id
                                               (compiled-context-estimated-tokens context)
                                               prompt)))
-                ;; A context-edge length cut is a failed attempt, not durable
-                ;; history: the truncated message (and any half-written tool
-                ;; call in it) is discarded, its real spend bills as a voided
-                ;; usage fact, one recovery eviction re-aims the window, and
-                ;; the loop re-streams. Once per call: a second cut means the
-                ;; cause is not the window (a server output cap), and the
-                ;; round records as-is.
-                (when (and (not length-cut-recovered-p)
-                           (context-edge-length-cut-p context finish-reason
-                                                      usage)
-                           (evict-and-retarget))
-                  (setf length-cut-recovered-p t
-                        cut-recovered t)
-                  (when *current-durable-turn*
-                    (apply #'record-round-usage *current-durable-turn* :finish-reason finish-reason :voided t
-                           (append (round-identity attempt) (provider-usage-fact-args usage)))
-                    (notify-turn-facts-committed))
-                  ;; The cut message is sealed into the transcript like any
-                  ;; other voided attempt (the provider's own usage already
-                  ;; billed it above, so no estimate), then live consumers
-                  ;; void what is left, the same signal a transport retry
-                  ;; sends.
-                  (seal-streamed-attempt attempt "context-edge length cut" "rerun"
-                                         :estimate-p nil)
-                  (emit-stream-part on-part :stream-retry
-                                    :payload (list :attempt 1 :limit 1
-                                                   :delay-seconds 0.0)))
-                (unless cut-recovered
-                  (multiple-value-bind (merged continued-from)
+                (unless (recover-length-cut attempt finish-reason usage)
+                  (multiple-value-bind (message continued-from)
                       (merge-continuation message)
-                    (setf message merged)
                     ;; The emptiness check runs on the merged message: a
                     ;; continued attempt whose own stream is still silent
                     ;; carries the sealed cut text, so the seal counts — and
@@ -3526,8 +3513,7 @@ did not say."
             ;; the estimate that produced it must never be observed as a
             ;; window ceiling. Nothing left to withhold means it stands.
             ((typep e 'provider-no-output-room)
-             (seal-streamed-attempt attempt (provider-error-detail e) "stood")
-             (error e))
+             (fail-attempt attempt e :report-chain-p nil))
             ((and (< overflow-recoveries +max-overflow-recoveries+)
                   (provider-overflow-error-p e))
              ;; Ceiling evidence: the server measured this exact request as
@@ -3566,11 +3552,8 @@ did not say."
                     (try-fallback attempt e)
                     (or (not refusal-p) (setf refusal-fallback-p t))))
              nil)
+            ((not (retryable-provider-error-p e)) (fail-attempt attempt e))
             (t
-             (unless (retryable-provider-error-p e)
-               (seal-streamed-attempt attempt (provider-error-detail e) "stood")
-               (amend-terminal-failover-note e)
-               (error e))
              ;; A lost path's clock starts at its first failure and stops at
              ;; any other: a host that resolves again and then fails is no
              ;; longer the outage, and the budget the wait spent is its own
@@ -3628,12 +3611,7 @@ did not say."
                                   (round *lost-path-patience* 60))))
                   ;; An exhausted budget keeps its last attempt too — and
                   ;; the failure says what survived.
-                  (seal-streamed-attempt attempt (provider-error-detail e) "stood")
-                  (when (continuing-p)
-                    (setf (provider-error-note e)
-                          "(the stream budget is spent; what streamed across the attempts is kept)"))
-                  (amend-terminal-failover-note e)
-                  (error e))
+                  (fail-attempt attempt e :exhausted-p t))
                  (t
                   ;; The failed attempt may have streamed parts: seal them
                   ;; durably before the retry fact, under the attempt index
