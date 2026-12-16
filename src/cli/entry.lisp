@@ -1443,7 +1443,8 @@ journalctl until it is interrupted."
 (defun parse-ui-args (words)
   "Parse argv WORDS for `nodecode ui' into a plist (:HELP :LISPTRON :PORT :TOKEN :CHANNEL :STARTUP-ID)."
   (let ((rest (copy-list words))
-        (help nil) (lisptron nil) (port nil) (token nil) (channel "stable") (startup-id nil))
+        (help nil) (lisptron nil) (port nil) (token nil) (channel "stable") (startup-id nil)
+        (dump-core nil))
     (flet ((need (flag)
              (unless rest (launch-usage-error "ui ~a needs a value" flag))
              (pop rest)))
@@ -1459,9 +1460,10 @@ journalctl until it is interrupted."
                      ((string= w "--token") (setf token (need w)))
                      ((string= w "--channel") (setf channel (need w)))
                      ((string= w "--startup-id") (setf startup-id (need w)))
+                     ((string= w "--dump-core") (setf dump-core t))
                      (t (launch-usage-error "ui: unknown argument ~a" w)))))
     (list :help help :lisptron lisptron :port port :token token
-          :channel channel :startup-id startup-id)))
+          :channel channel :startup-id startup-id :dump-core dump-core)))
 
 (defun resolve-ui-lisptron-root (explicit)
   "Find the lisptron source directory from EXPLICIT, $NODECODE_LISPTRON, $LISPTRON_ROOT, or the native cell link."
@@ -1494,8 +1496,10 @@ user takes; the load of a fresh bundle takes none, so serve loads its own beside
        (let ((*read-default-float-format* 'single-float))
          (if (probe-file boot-asd)
              (progn
-               (nlk::call-with-compile-lock
-                (lambda () (asdf:load-asd boot-asd) (asdf:load-system "lisptron-boot")))
+               ;; a UI core has it in already (and LOAD-TREE then lisptron itself)
+               (unless (find-package "LISPTRON.BOOT")
+                 (nlk::call-with-compile-lock
+                  (lambda () (asdf:load-asd boot-asd) (asdf:load-system "lisptron-boot"))))
                (funcall (find-symbol "LOAD-TREE" "LISPTRON.BOOT") root
                         :locked #'nlk::call-with-compile-lock))
              (let ((t0 (get-internal-real-time)))
@@ -1508,6 +1512,22 @@ user takes; the load of a fresh bundle takes none, so serve loads its own beside
                      :ms (round (* 1000 (- (get-internal-real-time) t0)) internal-time-units-per-second)
                      :why "its tree has no src/boot/"))))))))
 
+(defun dump-ui-core (root)
+  "`nodecode ui --dump-core': load lisptron from the tree ROOT's fresh bundle and save this
+process, no store opened and no organism reached, as that bundle's UI core (ROOT's
+src/boot/ui-core.lisp names its file): `nodecode serve' runs it once a window's process
+started without one, and the next starts from it with lisptron in it. Never returns."
+  (unless root
+    (print-answer-and-quit "ui --dump-core: lisptron tree not found" 1 :error))
+  (let* ((how (load-ui-lisptron root))
+         (prepare (and (find-package "LISPTRON.BOOT") (find-symbol "PREPARE-UI-CORE" "LISPTRON.BOOT"))))
+    (unless (and (eq (getf how :how) :bundle) prepare (fboundp prepare))
+      (print-answer-and-quit
+       (format nil "ui --dump-core: lisptron did not load from a fresh bundle (~(~a~)~@[: ~a~])"
+               (getf how :how) (getf how :why))
+       1 :error))
+    (nlk::dump-executable (namestring (funcall prepare (getf how :fasl) root)))))
+
 (defun ui-main (words store-path)
   "Run the native desktop window in its own OS process: read-only WAL store +
 loopback gateway link to the running organism."
@@ -1518,6 +1538,8 @@ loopback gateway link to the running organism."
       (print-answer-and-quit
        (nlk:verb-help-text (nlk:find-verb "ui" *launch-verbs*) :command "nodecode")
        0 :output))
+    (when (getf opts :dump-core)
+      (dump-ui-core (resolve-ui-lisptron-root (getf opts :lisptron))))
     (let* ((store-path (or store-path nlk::*default-store-path*))
            (root (resolve-ui-lisptron-root (getf opts :lisptron)))
            (port (or (getf opts :port)
@@ -1532,9 +1554,16 @@ loopback gateway link to the running organism."
            (progn
              (when (probe-file store-path)
                (nlk:open-store-readonly :path store-path))
-             (let ((how (load-ui-lisptron root)))
-               (format *error-output* "~&ui: lisptron loaded ~:[through ASDF~;from its bundle~] in ~d ms~@[: ~a~]~%"
-                       (eq (getf how :how) :bundle) (getf how :ms) (getf how :why))
+             (let ((store-ms (floor (* 1000 (get-internal-real-time)) internal-time-units-per-second))
+                   (how (load-ui-lisptron root)))
+               ;; ms since this process started: SBCL's internal real time starts with it
+               (format *error-output* "~&ui: lisptron loaded ~a in ~d ms~@[: ~a~] (store open at ~d ms, lisptron in at ~d ms)~%"
+                       (case (getf how :how)
+                         (:bundle "from its bundle")
+                         (:core "in its UI core already")
+                         (t "through ASDF"))
+                       (getf how :ms) (getf how :why) store-ms
+                       (floor (* 1000 (get-internal-real-time)) internal-time-units-per-second))
                (finish-output *error-output*))
              (let ((pkg (find-package "LISPTRON.NODECODE")))
                (unless pkg

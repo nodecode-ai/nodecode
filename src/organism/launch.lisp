@@ -1418,9 +1418,16 @@ cache, with one line for the failures that will ride along in the image."
 cache — then dump this process as PATH, an executable image whose
 *IMAGE-FOLDER-KEY* names what it holds. DUMP never returns."
   (warm-dump-records)
+  (dump-executable path :folder-key (folder-key)))
+
+(defun dump-executable (path &key folder-key)
+  "Dump this process as PATH, an executable image that starts at MAIN as its origin does, the
+binary this process runs (*IMAGE-ORIGIN*), its *IMAGE-FOLDER-KEY* FOLDER-KEY when given: the
+`warm-dump' verb's dump, and `nodecode ui --dump-core''s (the window's process with lisptron in
+it). Never returns."
   (disarm-timers)
-  (setf *image-origin* sb-ext:*runtime-pathname*
-        *image-folder-key* (folder-key))
+  (setf *image-origin* sb-ext:*runtime-pathname*)
+  (when folder-key (setf *image-folder-key* folder-key))
   ;; The dump is program-op's seam, spelled out. Uiop's dump hooks run
   ;; (ASDF clears its configuration); the restored flag is reset so the
   ;; new image's own RESTORE-IMAGE runs instead of refusing — this
