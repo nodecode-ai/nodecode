@@ -1472,11 +1472,16 @@ journalctl until it is interrupted."
     (and cand (probe-file cand) (truename (uiop:ensure-directory-pathname cand)))))
 
 (defun load-ui-lisptron (root)
-  "Load lisptron-nodecode from ROOT into this dedicated UI process."
+  "Load lisptron-nodecode from ROOT into this dedicated UI process: through the tree's own
+boot when it has one (src/boot/lisptron-boot.asd: the one-file bundle `nodecode serve' loads
+too, when fresh, else ASDF and the bundle made again a little later), else ASDF alone. What
+compiles, the boot's own file included, does so under the compile lock every process of this
+user takes; the load of a fresh bundle takes none, so serve loads its own beside this one."
   (let* ((root (uiop:ensure-directory-pathname root))
          (nodecode-dir (merge-pathnames "src/nodecode/" root))
          (top-asd (merge-pathnames "lisptron.asd" root))
-         (nc-asd (merge-pathnames "src/nodecode/lisptron-nodecode.asd" root)))
+         (nc-asd (merge-pathnames "src/nodecode/lisptron-nodecode.asd" root))
+         (boot-asd (merge-pathnames "src/boot/lisptron-boot.asd" root)))
     (mapc #'asdf:register-immutable-system (asdf:already-loaded-systems))
     (dolist (m '("SB-BSD-SOCKETS" "SB-POSIX" "SB-INTROSPECT" "SB-CLTL2" "SB-ROTATE-BYTE" "SB-MD5"))
       (when (find-package m)
@@ -1487,9 +1492,21 @@ journalctl until it is interrupted."
     (nlk::muffled-load
      (lambda ()
        (let ((*read-default-float-format* 'single-float))
-         (when (probe-file top-asd) (asdf:load-asd top-asd))
-         (when (probe-file nc-asd) (asdf:load-asd nc-asd))
-         (asdf:load-system "lisptron-nodecode"))))))
+         (if (probe-file boot-asd)
+             (progn
+               (nlk::call-with-compile-lock
+                (lambda () (asdf:load-asd boot-asd) (asdf:load-system "lisptron-boot")))
+               (funcall (find-symbol "LOAD-TREE" "LISPTRON.BOOT") root
+                        :locked #'nlk::call-with-compile-lock))
+             (let ((t0 (get-internal-real-time)))
+               (nlk::call-with-compile-lock
+                (lambda ()
+                  (when (probe-file top-asd) (asdf:load-asd top-asd))
+                  (when (probe-file nc-asd) (asdf:load-asd nc-asd))
+                  (asdf:load-system "lisptron-nodecode")))
+               (list :how :asdf
+                     :ms (round (* 1000 (- (get-internal-real-time) t0)) internal-time-units-per-second)
+                     :why "its tree has no src/boot/"))))))))
 
 (defun ui-main (words store-path)
   "Run the native desktop window in its own OS process: read-only WAL store +
@@ -1515,7 +1532,10 @@ loopback gateway link to the running organism."
            (progn
              (when (probe-file store-path)
                (nlk:open-store-readonly :path store-path))
-             (load-ui-lisptron root)
+             (let ((how (load-ui-lisptron root)))
+               (format *error-output* "~&ui: lisptron loaded ~:[through ASDF~;from its bundle~] in ~d ms~@[: ~a~]~%"
+                       (eq (getf how :how) :bundle) (getf how :ms) (getf how :why))
+               (finish-output *error-output*))
              (let ((pkg (find-package "LISPTRON.NODECODE")))
                (unless pkg
                  (print-answer-and-quit "ui: lisptron-nodecode package did not load" 1 :error))
