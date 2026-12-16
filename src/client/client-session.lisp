@@ -2046,7 +2046,7 @@ shell, the web page or a program began in HERE and spoke in, or NIL: what
   ;; fire or a layer evaluation began on nobody's word here (SOURCE, the kind
   ;; of request that began the session: `gateway' for a shell, the page and
   ;; rpc, null for one imported or not yet run). The folder is spelled as
-  ;; SESSIONS-FOLD-DIRECTORY spells it.
+  ;; SESSION-PICKER-DIRECTORY spells it.
   (loop with best = nil
         for entry in entries
         for updated = (json-value entry :text "updated_at")

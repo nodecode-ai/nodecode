@@ -6020,7 +6020,7 @@ and the DELIVERY its handler declares."
         (is (equal paragraph (funcall mark "word01" "word40")) "a paragraph copies as its own line")
         (is (equal (format nil "~a~%ls -la" command) (funcall mark "echo gh" "ls -la")) "the command whole, the next line under it")
         ;; A drag from the command's first character to its last: the mark
-        ;; is read off the transcript's own lines (SPAN-MARK-ROWS).
+        ;; is read off the transcript's own lines (MARK-RUNS).
         (setf model.selection nil)
         (let ((y0 (1+ opens)) (y1 (1+ ends))
               (x0 (1+ (nle::text-display-width (subseq (aref rows opens) 0 (search "echo gh" (aref rows opens)))))))

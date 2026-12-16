@@ -5177,6 +5177,38 @@ every one of them."
       (is (= 2 usage.reasoning-tokens))
       (is (null usage.total-tokens) "GenAI does not invent a missing total"))))
 
+(deftest tool-buffer-cell-compat-helpers-keep-arguments-and-extra-keys ()
+  ;; Provider cells call ASSEMBLY-TOOL-FRAGMENT and LIFECYCLE-TOOL-PROGRESS
+  ;; directly, including hand-built buffers carrying :TYPE or pre-accumulated
+  ;; :ARGUMENTS.
+  (let* ((parts '())
+         (asm (nle::make-lane-assembly
+               :on-part (lambda (part) (push part parts)))))
+    (nle::open-tool-buffer asm 0 :id "c1" :name "eval" :arguments "")
+    (nle::assembly-tool-fragment asm 0 "{\"form\":")
+    (nle::assembly-tool-fragment asm 0 "\"(+ 1 2)\"}")
+    (let ((buf (list :id "c2" :type "function" :name "" :arguments "{\"a\":"
+                     :started-p nil :drained-p nil)))
+      (nle::lifecycle-tool-progress asm 1 buf "{\"a\":")
+      (is (null (getf buf :started-p)) "unnamed buffer waits before opening")
+      (setf (getf buf :name) "sh")
+      (nle::lifecycle-tool-progress asm 1 buf nil)
+      (is (getf buf :started-p) "naming opens the bracket and flushes buffered text")
+      (setf (getf buf :arguments) "{\"a\":1}")
+      (nle::lifecycle-tool-progress asm 1 buf "1}")
+      (is (equal "{\"a\":1}" (getf buf :arguments)) "no double append"))
+    (let* ((events (nreverse parts))
+           (deltas (loop for p in events
+                         when (eq (nle::stream-part-kind p) :tool-input-delta)
+                           collect (list (nle::stream-part-id p)
+                                         (nle::stream-part-text p)
+                                         (nle::stream-part-arguments p)))))
+      (is (equal '(("c1" "{\"form\":" "{\"form\":")
+                   ("c1" "\"(+ 1 2)\"}" "{\"form\":\"(+ 1 2)\"}")
+                   ("c2" "{\"a\":" "{\"a\":")
+                   ("c2" "1}" "{\"a\":1}"))
+                 deltas)))))
+
 ;;; =========================================================================
 ;;; stream-part projection gates: reasoning rows and stream reset
 ;;; =========================================================================

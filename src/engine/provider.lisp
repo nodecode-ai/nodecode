@@ -2053,30 +2053,42 @@ them itself, one per block (the Anthropic lane's reasoning_blocks)."
       id
       (nlk:make-durable-id "call")))
 
-(defun advance-tool-buffer (asm index &key fragment drain
+(defun advance-tool-buffer (asm index &key fragment drain (append-p t)
                                          (buf (and (stringp fragment) (cdr (assoc index asm.tool-buffers)))))
   "Fold a wire fragment into the call at INDEX, or pass BUF to open, rename or drain a call."
   ;; Only chat can announce a call before its name arrives. Flush everything
   ;; buffered on its first named delta; an unnamed call brackets at drain time
   ;; with no synthetic delta. A fragment alone never creates a missing call.
   (when buf
-    (when fragment
+    (when (and append-p (stringp fragment))
       (setf (getf buf :arguments) (accumulate-tool-arguments (getf buf :arguments) fragment)))
-    (destructuring-bind (&key id name arguments started-p drained-p) buf
+    (destructuring-bind (&key id name arguments started-p drained-p &allow-other-keys) buf
       (unless (and drain drained-p)
-        (when drain (setf (getf buf :drained-p) t))
-        (when (and (not started-p) (or drain (and (stringp name) (plusp (length name)))))
-          (setf (getf buf :started-p) t)
-          (emit-stream-part asm.on-part :tool-input-start :id id :index index :tool-name name))
-        (cond
-          (drain
-           (emit-stream-part asm.on-part :tool-input-end :id id :index index)
-           (emit-stream-part asm.on-part :tool-call :id id :index index :tool-name name :arguments arguments))
-          ((getf buf :started-p)
-           (let ((text (if started-p fragment arguments)))
-             (when (and (stringp text) (plusp (length text)))
-               (emit-stream-part asm.on-part :tool-input-delta :id id :index index :tool-name name
-                                 :text text :arguments arguments)))))))))
+        (let ((id (or id ""))
+              (name (or name "")))
+          (when drain (setf (getf buf :drained-p) t))
+          (when (and (not started-p) (or drain (and (stringp (getf buf :id)) (plusp (length name)))))
+            (setf (getf buf :started-p) t)
+            (emit-stream-part asm.on-part :tool-input-start :id id :index index :tool-name name))
+          (cond
+            (drain
+             (emit-stream-part asm.on-part :tool-input-end :id id :index index)
+             (emit-stream-part asm.on-part :tool-call :id id :index index :tool-name name :arguments arguments))
+            ((getf buf :started-p)
+             (let ((text (if started-p fragment arguments)))
+               (when (and (stringp text) (plusp (length text)))
+                 (emit-stream-part asm.on-part :tool-input-delta :id id :index index :tool-name name
+                                   :text text :arguments arguments))))))))))
+
+(defun lifecycle-tool-progress (asm index buf fragment)
+  "Bracket one accumulated tool-call buffer after FRAGMENT was appended to it."
+  (advance-tool-buffer asm index :buf buf :fragment fragment :append-p nil))
+
+(defun assembly-tool-fragment (asm index fragment)
+  "Append FRAGMENT to the accumulated arguments of the call ASM buffers at
+INDEX and re-bracket the call; nothing unless FRAGMENT is a string and a call
+is buffered there."
+  (advance-tool-buffer asm index :fragment fragment))
 
 (defun open-tool-buffer (asm index &key id name arguments)
   "Buffer one call at INDEX. Mint its ID once; open the bracket when its name arrives."
