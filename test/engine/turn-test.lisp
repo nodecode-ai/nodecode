@@ -2930,9 +2930,7 @@ and the first call past the plan succeeds. CALLS-VAR counts lane calls."
                       :scope :request)
                (wire-message "assistant" :content "after retry")))
         (nle::call-provider (user-context)))
-      (let ((retries (remove-if-not (lambda (event)
-                                      (typep event 'nlk:provider-retry-event))
-                                    (nle::collect-session-events "retry-fact"))))
+      (let ((retries (session-events "retry-fact" :type 'nlk:provider-retry-event)))
         (is (= 1 (length retries)) "one retry produced one durable fact")
         (is (= 502 (nlk:provider-retry-event-status (first retries))))
         (is (= 1 (nlk:provider-retry-event-attempt (first retries))))
@@ -2947,8 +2945,7 @@ and the first call past the plan succeeds. CALLS-VAR counts lane calls."
 
 (defun voided-attempt-facts (session-id)
   "The turn.attempt_voided facts of SESSION-ID, oldest first."
-  (remove-if-not (lambda (event) (typep event 'nlk::attempt-voided-event))
-                 (nle::collect-session-events session-id)))
+  (session-events session-id :type 'nlk::attempt-voided-event))
 
 (deftest stream-retry-seals-what-the-failed-attempt-streamed (with-session-store ("seal-retry"))
   ;; Without this, reasoning streamed before a cut and retry would be
@@ -2991,16 +2988,10 @@ and the first call past the plan succeeds. CALLS-VAR counts lane calls."
             (is (equal "rerun" (nlk::attempt-voided-event-disposition fact)))
             (is (search "[DONE]" (nlk::attempt-voided-event-detail fact)))
             (is (integerp (nlk::attempt-voided-event-stream-duration-ms fact))))))
-      (let* ((events (nle::collect-session-events "seal-retry"))
-             (voided-at (position-if (lambda (e)
-                                       (typep e 'nlk::attempt-voided-event))
-                                     events))
-             (retry-at (position-if (lambda (e)
-                                      (typep e 'nlk:provider-retry-event))
-                                    events))
-             (usages (remove-if-not (lambda (e)
-                                      (typep e 'nlk:turn-usage-event))
-                                    events)))
+      (let* ((kinds (mapcar #'nlk:event-kind (session-events "seal-retry")))
+             (voided-at (position "turn.attempt_voided" kinds :test #'equal))
+             (retry-at (position "turn.provider_retry" kinds :test #'equal))
+             (usages (session-events "seal-retry" :type 'nlk:turn-usage-event)))
         (is (and voided-at retry-at (< voided-at retry-at)))
         (is (= 1 (length usages)) "the cut attempt's spend billed once")
         (when usages
@@ -3021,10 +3012,18 @@ lane function, so nothing dials."
    :provider provider :lane "openai-completions" :endpoint "http://stub.invalid"
    :model model :api-key "stub"))
 
+(defmacro with-failover-lane-stub ((chain &rest stubs) &body body)
+  "Freeze CHAIN's candidates on an inert lane while STUBS script its replies."
+  `(with-stubbed-fdefinitions
+       ((nle::failover-chain () ,chain)
+        (nle::failover-candidate-config (provider model)
+          (stub-effective-provider-config provider model))
+        ,@stubs)
+     ,@body))
+
 (defun provider-fallback-facts (session-id)
   "The turn.provider_fallback facts of SESSION-ID, oldest first."
-  (remove-if-not (lambda (event) (typep event 'nlk:provider-fallback-event))
-                 (nle::collect-session-events session-id)))
+  (session-events session-id :type 'nlk:provider-fallback-event))
 
 (deftest failover-chain-reads-the-shared-config-and-skips-half-entries ()
   (with-temp-file (path :contents "{\"failover\": {\"chain\": [{\"provider\": \"alt\", \"model\": \"m2\"}, {\"provider\": \"alt2\"}, {}]}}")
@@ -3059,15 +3058,14 @@ lane function, so nothing dials."
            (selection nle::*model*)
            (calls 0)
            (parts '()))
-      (with-stubbed-fdefinitions
-          ((nle::failover-chain () '((:provider "alt" :model "alt-model")))
-           (nle::failover-candidate-config (provider model)
-             (stub-effective-provider-config provider model))
+      (with-failover-lane-stub
+          ('((:provider "alt" :model "alt-model"))
            (nle::call-provider-streaming (context &key on-part)
              (incf calls)
              (if (equal "alt-model" (nle::effective-provider-config-model context.provider-config))
                  (wire-message "assistant" :content "answered on the candidate")
                  (progn
+                   (nle::emit-stream-part on-part :response-metadata :model "primary" :reasoning-effort "high")
                    (nle::emit-stream-part on-part :reasoning-delta
                                           :text "six minutes of thinking")
                    (error 'nle::provider-error
@@ -3078,7 +3076,9 @@ lane function, so nothing dials."
              (user-context)
              :on-part (lambda (part)
                         (when (eq :stream-fallback part.kind) (push part.payload parts))))
-          (declare (ignore usage finish metadata))
+          (declare (ignore usage finish))
+          (is (null (getf metadata :model)) "the candidate did not report a model")
+          (is (null (getf metadata :effort)) "the candidate did not report an effort")
           (is (equal "answered on the candidate" (gethash "content" message)))
           (is (equal "alt-model" (nle::effective-provider-config-model active.provider-config)))
           (is (= 1 (length parts)))
@@ -3110,10 +3110,8 @@ lane function, so nothing dials."
   (with-durable-turn (turn "refusal-fallback" :command-id "refusal-fallback-cmd" :input "go" :current t :retry-delay 0)
     (let ((selection nle::*model*)
           (calls 0))
-      (with-stubbed-fdefinitions
-          ((nle::failover-chain () '((:provider "alt" :model "alt-model")))
-           (nle::failover-candidate-config (provider model)
-             (stub-effective-provider-config provider model))
+      (with-failover-lane-stub
+          ('((:provider "alt" :model "alt-model"))
            (nle::call-provider-streaming (context &key on-part)
              (incf calls)
              (if (equal "alt-model" (nle::effective-provider-config-model context.provider-config))
@@ -3143,10 +3141,8 @@ lane function, so nothing dials."
   ;; cadence carried over from the refused attempt kept that attempt's first
   ;; token, and the wait came out negative (the qa collector refused the page).
   (with-durable-turn (turn "refusal-ttft" :command-id "refusal-ttft-cmd" :input "go" :current t :retry-delay 0)
-    (with-stubbed-fdefinitions
-        ((nle::failover-chain () '((:provider "alt" :model "alt-model")))
-         (nle::failover-candidate-config (provider model)
-           (stub-effective-provider-config provider model))
+    (with-failover-lane-stub
+        ('((:provider "alt" :model "alt-model"))
          (nle::call-provider-streaming (context &key on-part)
            (cond ((equal "alt-model" (nle::effective-provider-config-model context.provider-config))
                   (sleep 0.05)
@@ -3161,8 +3157,7 @@ lane function, so nothing dials."
                   (error 'nle::provider-refused
                          :detail "the provider refused to answer (finish reason refusal)")))))
       (nle::call-provider (user-context))))
-  (let ((fact (find-if (lambda (event) (typep event 'nlk:provider-request-event))
-                       (nle::collect-session-events "refusal-ttft"))))
+  (let ((fact (session-event "refusal-ttft" :type 'nlk:provider-request-event)))
     (is-present (fact fact) "the candidate's request fact"
       (is (equal "alt-model" (nlk:provider-request-event-model fact)))
       ;; 40 under the 50 ms slept: the coarse clock's lag, as in
@@ -3194,11 +3189,9 @@ lane function, so nothing dials."
 
 (deftest a-trigger-switched-off-keeps-the-failure-on-the-selection ()
   (let ((calls 0))
-    (with-stubbed-fdefinitions
-        ((nle::failover-chain () '((:provider "alt" :model "alt-model")))
+    (with-failover-lane-stub
+        ('((:provider "alt" :model "alt-model"))
          (nle::failover-triggers () '("rate_limit" "outage" "broken_answer"))
-         (nle::failover-candidate-config (provider model)
-           (stub-effective-provider-config provider model))
          (nle::call-provider-streaming (context &key on-part)
            (incf calls)
            (if (equal "alt-model" (nle::effective-provider-config-model context.provider-config))
@@ -3210,10 +3203,8 @@ lane function, so nothing dials."
 
 (deftest a-probe-asks-one-model-and-never-the-chain ()
   (let ((calls 0))
-    (with-stubbed-fdefinitions
-        ((nle::failover-chain () '((:provider "alt" :model "alt-model")))
-         (nle::failover-candidate-config (provider model)
-           (stub-effective-provider-config provider model))
+    (with-failover-lane-stub
+        ('((:provider "alt" :model "alt-model"))
          (nle::call-provider-streaming (context &key on-part)
            (incf calls)
            (if (equal "alt-model" (nle::effective-provider-config-model context.provider-config))
@@ -3286,10 +3277,8 @@ refusal; NIL, an answer; past the list, an answer)."
     (with-durable-turn (turn "failover-slow" :command-id "failover-slow-cmd" :input "go" :current t :retry-delay 0)
       (let ((turn-id (nlk:durable-turn-turn-id turn))
             (watched '()))
-        (with-stubbed-fdefinitions
-            ((nle::failover-chain () '((:provider "alt" :model "alt-model")))
-             (nle::failover-candidate-config (provider model)
-               (stub-effective-provider-config provider model))
+        (with-failover-lane-stub
+            ('((:provider "alt" :model "alt-model"))
              (nle::call-provider-streaming (context &key on-part)
                (push (and nle::*attempt-watch* (nle::attempt-watch-next nle::*attempt-watch*)) watched)
                (if (equal "alt-model" (nle::effective-provider-config-model context.provider-config))
@@ -3308,8 +3297,7 @@ refusal; NIL, an answer; past the list, an answer)."
           (when facts
             (is (equal "slow_start" (nlk:provider-fallback-event-reason (first facts))))
             (is (equal "skipped from the room" (nlk:provider-fallback-event-detail (first facts))))))
-        (is (null (remove-if-not (lambda (event) (typep event 'nlk:provider-retry-event))
-                                 (nle::collect-session-events "failover-slow"))) "no retry was spent on the cold start")))))
+        (is (zerop (count-session-events "failover-slow" "turn.provider_retry")) "no retry was spent on the cold start")))))
 
 (deftest an-attempt-with-nothing-behind-it-is-never-watched ()
   ;; No chain: no candidate, no watch, and no deadline -- the attempt waits as
@@ -3341,12 +3329,9 @@ refusal; NIL, an answer; past the list, an answer)."
     (with-durable-turn (turn "failover-dead" :command-id "failover-dead-cmd" :input "go" :current t :retry-delay 0)
       (let* ((nle::*max-stream-retries* 0)
              (nle::*max-request-retries* 0))
-        (with-stubbed-fdefinitions
-            ((nle::failover-chain ()
-               '((:provider "alt-a" :model "ma")
-                 (:provider "alt-b" :model "mb")))
-             (nle::failover-candidate-config (provider model)
-               (stub-effective-provider-config provider model))
+        (with-failover-lane-stub
+            ('((:provider "alt-a" :model "ma")
+               (:provider "alt-b" :model "mb"))
              (nle::call-provider-streaming (context &key on-part)
                (error 'nle::provider-error
                       :status 503 :scope :request
@@ -3384,12 +3369,9 @@ refusal; NIL, an answer; past the list, an answer)."
              (who (format nil "~a/~a"
                           (nle::effective-provider-config-provider context.provider-config)
                           (nle::effective-provider-config-model context.provider-config))))
-        (with-stubbed-fdefinitions
-            ((nle::failover-chain ()
-               '((:provider "alt-a" :model "ma")
-                 (:provider "alt-b" :model "mb")))
-             (nle::failover-candidate-config (provider model)
-               (stub-effective-provider-config provider model))
+        (with-failover-lane-stub
+            ('((:provider "alt-a" :model "ma")
+               (:provider "alt-b" :model "mb"))
              (nle::call-provider-streaming (context &key on-part)
                (let ((model (nle::effective-provider-config-model context.provider-config)))
                  (cond ((equal model "ma")
@@ -3421,12 +3403,9 @@ refusal; NIL, an answer; past the list, an answer)."
              (nle::*max-request-retries* 0)
              (selection nle::*model*)
              (answer-on "mb"))
-        (with-stubbed-fdefinitions
-            ((nle::failover-chain ()
-               '((:provider "alt-a" :model "ma")
-                 (:provider "alt-b" :model "mb")))
-             (nle::failover-candidate-config (provider model)
-               (stub-effective-provider-config provider model))
+        (with-failover-lane-stub
+            ('((:provider "alt-a" :model "ma")
+               (:provider "alt-b" :model "mb"))
              (nle::call-provider-streaming (context &key on-part)
                (let ((model (nle::effective-provider-config-model context.provider-config)))
                  (cond ((equal model answer-on)
@@ -3472,11 +3451,9 @@ refusal; NIL, an answer; past the list, an answer)."
           (asked '())
           (triggers (mapcar #'car nle::+failover-triggers+))
           (chain '((:provider "alt" :model "alt-model"))))
-      (with-stubbed-fdefinitions
-          ((nle::failover-chain () chain)
+      (with-failover-lane-stub
+          (chain
            (nle::failover-triggers () triggers)
-           (nle::failover-candidate-config (provider model)
-             (stub-effective-provider-config provider model))
            (nle::call-provider-streaming (context &key on-part)
              (let ((model (nle::effective-provider-config-model context.provider-config)))
                (push model asked)
@@ -3520,10 +3497,8 @@ refusal; NIL, an answer; past the list, an answer)."
         ("provider request failed" "in the failure's own sentence")))
     (is (= 1 calls) "no retry against an address nothing listens on")
     (setf calls 0)
-    (with-stubbed-fdefinitions
-        ((nle::failover-chain () '((:provider "alt" :model "alt-model")))
-         (nle::failover-candidate-config (provider model)
-           (stub-effective-provider-config provider model))
+    (with-failover-lane-stub
+        ('((:provider "alt" :model "alt-model"))
          (nle::call-provider-streaming (context &key on-part)
            (if (equal "alt-model" (nle::effective-provider-config-model context.provider-config))
                (progn (incf calls) (wire-message "assistant" :content "answered on the candidate"))
@@ -3879,6 +3854,30 @@ refusal; NIL, an answer; past the list, an answer)."
     (is (notany (lambda (msg) (nth-value 1 (gethash "finish_reason" msg)))
                 messages))))
 
+
+(deftest stream-retry-keeps-response-metadata-on-its-own-usage (with-session-store ("retry-usage"))
+  (let ((nle::*reasoning-effort* "low")
+        (nle::*retry-base-delay* 0)
+        (calls 0))
+    (with-streaming-provider-stub
+        (context on-part
+         (when (= 1 (incf calls))
+           (nle::emit-stream-part on-part :response-metadata :model "cut-model" :reasoning-effort "high")
+           (nle::emit-stream-part on-part :text-delta :text "cut")
+           (error 'nle::provider-stream-incomplete :detail "stream cut"))
+         ;; The winning attempt reports neither its model nor its effort.
+         (values (wire-message "assistant" :content "recovered")
+                 (nle::make-provider-usage :input-tokens 5 :output-tokens 1)
+                 "stop"))
+      (nle:run "go" :session (nle:intern-session "retry-usage") :command-id "retry-usage-cmd"))
+    (is (= 2 calls))
+    (destructuring-bind (cut winner) (session-events "retry-usage" :type 'nlk:turn-usage-event)
+      (is (nlk:turn-usage-event-voided cut))
+      (is (equal "cut-model" (nlk:turn-usage-event-response-model cut)))
+      (is (equal "high" (nlk:turn-usage-event-reasoning-effort cut)))
+      (is (not (nlk:turn-usage-event-voided winner)))
+      (is (null (nlk:turn-usage-event-response-model winner)) "no model reported by the winner")
+      (is (equal "low" (nlk:turn-usage-event-reasoning-effort winner)) "the requested effort applies"))))
 
 (deftest turn-usage-records-the-identity-the-stream-answered-with ()
   ;; The finish divider must be able to say a relay served another model, and
@@ -5678,12 +5677,11 @@ next boot resume."
         (request-context on-part
          (incf calls)
          (if (= calls 1)
-             (values (wire-message "assistant"
-                                   :content "truncated mid-thought")
-                     (nle::make-provider-usage :input-tokens 100
-                                               :output-tokens 50
-                                               :total-tokens 150)
-                     "length" nil)
+             (progn
+               (nle::emit-stream-part on-part :text-delta :text "truncated mid-thought")
+               (values (wire-message "assistant" :content "truncated mid-thought")
+                       (nle::make-provider-usage :input-tokens 100 :output-tokens 50 :total-tokens 150)
+                       "length" nil))
              (values (wire-message "assistant" :content "recovered")
                      (nle::make-provider-usage :input-tokens 40
                                                :output-tokens 5
@@ -5694,6 +5692,8 @@ next boot resume."
         (declare (ignore usage finish-reason))
         (is (equal "recovered" (gethash "content" reply)))))
     (is (= 2 calls) "one cut produces exactly one recovery retry")
+    (destructuring-bind (cut) (voided-attempt-facts "length-cut")
+      (is (equal "truncated mid-thought" (nlk::attempt-voided-event-text cut))))
     (let ((voided (remove-if-not #'nlk:turn-usage-event-voided
                                  (session-events
                                   "length-cut"
@@ -7531,10 +7531,9 @@ cloudflare-workers-ai's and databricks' do: one in the path, one the host.")
   ;; the tripwire for the incident that docstring records: a /models test that
   ;; rewrote the developer's real ~/.nodecode/config.jsonc.
   (is (null nle::*shared-config-path*))
-  (multiple-value-bind (outcome detail)
-      (nle::persist-shared-model-pin "default_model" "p" "m")
-    (is (eq :disabled outcome) "a NIL path is disabled, not failed")
-    (is (null detail) "and carries no error to report")))
+  (is-values (outcome detail) (nle::persist-shared-model-pin "default_model" "p" "m")
+    (outcome eq :disabled "a NIL path is disabled, not failed")
+    (detail null "and carries no error to report")))
 
 (deftest shared-config-write-sets-provider-and-model-in-one-write ()
   (with-temp-shared-config ("{\"general\": {\"theme\": \"T\"}}" path)
@@ -7547,45 +7546,38 @@ cloudflare-workers-ai's and databricks' do: one in the path, one the host.")
                                     "general" "default_model" "model"))))
   (with-temp-shared-config ("{\"general\": {}}" path)
     (let ((before (uiop:read-file-string path)))
-      (dolist (case '(("" . "m") ("p" . "") ("  " . "m")))
-        (multiple-value-bind (outcome detail)
-            (nle::persist-shared-model-pin "default_model" (car case) (cdr case))
-          (is (eq :failed outcome)
-              (format nil "~s is refused: a half pair names a model under
-                           whatever lane the file happened to carry" case))
-          (is detail "and says so")))
+      ;; A half pair would name the model under whichever lane the file carried.
+      (is-table (provider model)
+        (equal '(:failed "provider and model are both required")
+               (multiple-value-list (nle::persist-shared-model-pin "default_model" provider model)))
+        ("" "m" "missing provider")
+        ("p" "" "missing model")
+        ("  " "m" "blank provider"))
       (is (equal before (uiop:read-file-string path))))))
 
-(deftest shared-config-write-creates-the-file-and-its-directory ()
-  (let* ((directory (temp-path "cfgdir"))
-         (path (merge-pathnames "config.jsonc" directory)))
-    (nlk:with-cleanup ((ignore-errors (uiop:delete-directory-tree directory :validate t)))
-      (is (null (probe-file path)) "the fixture names nothing yet")
-      (is (eq :written (nle::persist-shared-config
-                        '("general") '(:default_provider "p" :default_model "m1")
-                        :file path)))
-      (let ((nle::*shared-config-path* path)
-            (nle::*shared-config-memo* nil))
-        (is (equal "p" (nlk:json-value (nle::read-shared-config) :string
-                                       "general" "default_provider")))
-        (is (equal "m1" (nlk:json-value (nle::read-shared-config) :string
-                                        "general" "default_model")))))))
+(deftest shared-config-write-creates-the-file-and-its-directory
+    (with-temp-trees ((directory "cfgdir")))
+  (let ((nle::*shared-config-path* (merge-pathnames "config.jsonc" directory))
+        (nle::*shared-config-memo* nil))
+    (is (null (probe-file nle::*shared-config-path*)) "the fixture names nothing yet")
+    (is (eq :written (nle::persist-shared-config
+                      '("general") '(:default_provider "p" :default_model "m1"))))
+    (let ((config (nle:read-shared-config)))
+      (is-shape config
+        ((:string "general" "default_provider") "p")
+        ((:string "general" "default_model") "m1")))))
 
-(deftest shared-config-write-answers-the-diff-it-made ()
-  (with-temp-shared-config ("{\"general\": {\"theme\": \"T\"}}" path)
-    (multiple-value-bind (outcome detail)
-        (nle::persist-shared-config '("general") '(:default_provider "p" :theme "U"))
-      (is (eq :written outcome))
-      (is (equal "general: set default_provider, theme (1 added, 1 replaced)" detail)))
-    (multiple-value-bind (outcome detail)
-        (nle::persist-shared-config '("general" "theme") "U")
-      (is (eq :written outcome))
-      (is (equal "general.theme: unchanged" detail) "a satisfied write says so"))
-    (multiple-value-bind (outcome detail)
-        (nle::persist-shared-config '("general" "theme" "deeper") "x")
-      (is (eq :failed outcome) "a path through a scalar is refused")
-      (is (search "not an object" detail) "with the splice's own reason")
-      (is (search "\"theme\": \"U\"" (uiop:read-file-string path))))))
+(deftest shared-config-write-answers-the-diff-it-made
+    (with-temp-shared-config ("{\"general\": {\"theme\": \"T\"}}" path))
+  (is-table (keys value receipt)
+    (equal receipt (multiple-value-list (nle::persist-shared-config keys value)))
+    ('("general") '(:default_provider "p" :theme "U")
+     '(:written "general: set default_provider, theme (1 added, 1 replaced)"))
+    ('("general" "theme") "U" '(:written "general.theme: unchanged") "a satisfied write says so"))
+  (is-values (outcome detail) (nle::persist-shared-config '("general" "theme" "deeper") "x")
+    (outcome eq :failed "a path through a scalar is refused")
+    ((search "not an object" detail) is "with the splice's own reason"))
+  (is (search "\"theme\": \"U\"" (uiop:read-file-string path))))
 
 (deftest config-set-and-config-get-are-the-model-facing-pair ()
   ;; CONFIG-SET answers the diff and signals a refusal; CONFIG-GET answers
@@ -7607,12 +7599,37 @@ cloudflare-workers-ai's and databricks' do: one in the path, one the host.")
     (is (equal "openai-responses" (nle:config-get '("providers" "p" "sdk"))))
     (is (null (nle:config-get '("channels" "telegram"))) "an absent path is NIL")
     (is (equal "[set]" (getf (getf (nle:config-get) :gateway) :operator_token)))
-    (is (handler-case (progn (nle:config-set '("providers" "p" "sdk" "x") 1) nil)
-          (error (e) (search "not an object" (princ-to-string e)))))
-    (is (handler-case (progn (nle:config-set '("a") nil) nil)
-          (error (e) (search "NIL is ambiguous" (princ-to-string e))))))
-  (is (handler-case (progn (nle:config-set '("a") 1) nil)
-        (error (e) (search "not writable" (princ-to-string e))))))
+    (is-table (keys value diagnostic)
+      (search diagnostic (refusal-text error (nle:config-set keys value)))
+      ('("providers" "p" "sdk" "x") 1 "not an object")
+      ('("a") nil "NIL is ambiguous")))
+  (is (search "not writable" (refusal-text error (nle:config-set '("a") 1)))))
+
+(deftest config-get-reports-the-file-and-the-reader-diagnostic
+    (with-temp-shared-config ("{not json" path))
+  (let ((condition (signals-error nle:config-read-error (nle:config-get)))
+        (diagnostic (nth-value 1 (nle:read-shared-config))))
+    (when condition
+      (is (equal path (nle:config-read-error-path condition)))
+      (is (equal diagnostic (nle:config-read-error-diagnostic condition)))
+      (is (equal (format nil "the shared config does not read: ~a" diagnostic)
+                 (princ-to-string condition))))))
+
+(deftest config-get-can-retry-a-repaired-file
+    (with-temp-shared-config ("{\"goal\":{\"turns\":?}}" path))
+  ;; Keep the memo key identical: only RETRY-READ can dislodge the failure.
+  (set-file-times path 1000)
+  (let ((nle::*shared-config-memo* nil)
+        (repaired nil))
+    (flet ((repair (condition)
+             (unless repaired
+               (setf repaired t)
+               (overwrite-in-place (nle:config-read-error-path condition)
+                                   "{\"goal\":{\"turns\":3}}" 1000)
+               (invoke-restart (find-restart 'nle:retry-read condition)))))
+      (is (eql 3 (handler-bind ((nle:config-read-error #'repair))
+                   (nle:config-get '("goal" "turns")))))
+      (is repaired))))
 
 (deftest config-set-refuses-a-dotted-name-nothing-would-read ()
   ;; A model asked to raise goal.check_seconds wrote (config-set
@@ -7621,16 +7638,12 @@ cloudflare-workers-ai's and databricks' do: one in the path, one the host.")
   ;; every goal check went on being killed at the default 600 s. A dot does not
   ;; nest: the write is refused with the list that was meant.
   (with-temp-shared-config ("{\"goal\": {\"turns\": 3}}" path)
-    (let ((before (uiop:read-file-string path))
-          (write (handler-case (progn (nle:config-set "goal.check_seconds" 1920) nil)
-                   (error (e) (princ-to-string e))))
-          (read (handler-case (progn (nle:config-get "goal.check_seconds") nil)
-                  (error (e) (princ-to-string e)))))
-      (is-present write "the dotted name is refused"
-        (is (search "'(\"goal\" \"check_seconds\")" write) "naming the path that was meant"))
+    (let ((before (uiop:read-file-string path)))
+      (is-carrying (write (refusal-text error (nle:config-set "goal.check_seconds" 1920)))
+        ("'(\"goal\" \"check_seconds\")" "the write refusal names the path that was meant"))
       (is (equal before (uiop:read-file-string path)) "and nothing is written")
-      (is-present read "a read of it is refused the same way, never an absent NIL"
-        (is (search "a dot does not nest" read))))
+      (is-carrying (read (refusal-text error (nle:config-get "goal.check_seconds")))
+        ("a dot does not nest" "a read is refused the same way, never an absent NIL")))
     (is (equal "goal.check_seconds: added"
                (nle:config-set '("goal" "check_seconds") 1920)))
     (is (eql 1920 (nle:config-get '("goal" "check_seconds"))) "the list form nests")
@@ -7656,18 +7669,16 @@ cloudflare-workers-ai's and databricks' do: one in the path, one the host.")
     (let ((before (uiop:read-file-string path))
           (section (nle:config-get '("providers"))))
       (is (equal nle::*redacted-secret* (getf (getf section :a) :api_key)))
-      (multiple-value-bind (outcome detail)
-          (nle::persist-shared-config '("providers") section)
-        (is (eq :failed outcome) "writing that section back is refused")
-        (is (search "providers.a.api_key" detail) "the refusal names each member")
-        (is (search "providers.b.api_key" detail))
-        (is (search ":remove" detail) "and points at the verb that was wanted"))
+      (is-values (outcome detail) (nle::persist-shared-config '("providers") section)
+        (outcome eq :failed "writing that section back is refused")
+        ((search "providers.a.api_key" detail) is "the refusal names each member")
+        ((search "providers.b.api_key" detail) is)
+        ((search ":remove" detail) is "and points at the verb that was wanted"))
       (is (equal before (uiop:read-file-string path)))
-      (multiple-value-bind (outcome detail)
-          (nle::persist-shared-config '("gateway" "operator_token")
-                                      nle::*redacted-secret*)
-        (is (eq :failed outcome) "a secret named directly by path is refused too")
-        (is (search "gateway.operator_token" detail)))
+      (is-values (outcome detail)
+          (nle::persist-shared-config '("gateway" "operator_token") nle::*redacted-secret*)
+        (outcome eq :failed "a secret named directly by path is refused too")
+        ((search "gateway.operator_token" detail) is))
       (is (eq :written (nle::persist-shared-config '("providers" "a" "sdk")
                                                    "openai-completions")))
       (is (equal "sk-live-a" (nlk:json-value (nle::read-shared-config) :string
@@ -7675,20 +7686,19 @@ cloudflare-workers-ai's and databricks' do: one in the path, one the host.")
       (is (eq :written (nle::persist-shared-config '("providers" "a" "api_key")
                                                    "sk-rotated"))))))
 
-(deftest shared-config-write-leaves-the-file-the-operators-alone ()
+(deftest shared-config-write-leaves-the-file-the-operators-alone
+    (with-temp-trees ((directory "cfgmode")))
   ;; config.jsonc holds every provider's api_key and the gateway's
   ;; operator_token: the write that creates it makes it 0600, and a file
   ;; another writer left readable by the group or by others is narrowed back
   ;; to its owner (2026-10-26: the operator's own file read 0644).
-  (let* ((directory (temp-path "cfgmode"))
-         (path (merge-pathnames "config.jsonc" directory)))
+  (let ((path (merge-pathnames "config.jsonc" directory)))
     (flet ((mode () (logand #o777 (sb-posix:stat-mode (sb-posix:stat (namestring path))))))
-      (nlk:with-cleanup ((ignore-errors (uiop:delete-directory-tree directory :validate t)))
-        (is (eq :written (nle::persist-shared-config '("general") '(:theme "T") :file path)))
-        (is (= #o600 (mode)) "the file the write creates is the operator's alone")
-        (sb-posix:chmod (namestring path) #o644)
-        (is (eq :written (nle::persist-shared-config '("general" "theme") "U" :file path)))
-        (is (= #o600 (mode)) "and a file left 0644 is narrowed to 0600")))))
+      (is (eq :written (nle::persist-shared-config '("general") '(:theme "T") :file path)))
+      (is (= #o600 (mode)) "the file the write creates is the operator's alone")
+      (sb-posix:chmod (namestring path) #o644)
+      (is (eq :written (nle::persist-shared-config '("general" "theme") "U" :file path)))
+      (is (= #o600 (mode)) "and a file left 0644 is narrowed to 0600"))))
 
 (deftest config-get-reads-no-credential-in-any-shape ()
   ;; A Lean model of SECRET-KEY-P (2026-10-26) found these: a secret's name
@@ -7741,9 +7751,9 @@ cloudflare-workers-ai's and databricks' do: one in the path, one the host.")
     ("// the operator's own note" "the comment survived")
     (:absent "sk-dead" "and the member is gone whole"))
   (let ((providers (nlk:json-value (nle::read-shared-config) :object "providers")))
-    (is (equal 1 (hash-table-count providers)) "one provider left")
-    (is (equal "sk-live" (nlk:json-value (nle::read-shared-config) :string
-                                         "providers" "keep" "api_key"))))
+    (is-shape providers
+      (hash-table-count = 1 "one provider left")
+      ((:string "keep" "api_key") "sk-live")))
   (is (equal "providers.gone: unchanged" (nle:config-set '("providers" "gone") :remove)))
   (is (equal "providers.keep.api_key: removed; 1 secret"
              (nle:config-set '("providers" "keep" "api_key") :remove))))
@@ -7828,20 +7838,16 @@ cloudflare-workers-ai's and databricks' do: one in the path, one the host.")
   ;; that a decode-and-re-encode writer would have turned into `false`.
   (let ((before (uiop:read-file-string path)))
     (is (eq :written (nle::persist-shared-model-pin "default_model" "loco-al" "new-model")))
-    (let ((after (uiop:read-file-string path)))
-      (is (equal (replace-once before "\"old-model\"" "\"new-model\"") after))
-      (let ((decoded (let ((nle::*shared-config-memo* nil))
-                       (nle::read-shared-config))))
-        (is (equal "new-model" (nlk:json-value decoded :string
-                                               "general" "default_model" "model")))
-        (is (equal 85 (nlk:json-value decoded :integer "general"
-                                      "context_window_policy" "evict_trigger_pct")))
-        (is (equal "secret" (nlk:json-value decoded :string
-                                            "gateway" "operator_token")))
-        (is-present (anthropic (nlk:json-value decoded :object
-                                               "providers" "anthropic"))
-            "the empty provider block is still an object"
-            (is (zerop (hash-table-count anthropic))))))))
+    (is (equal (replace-once before "\"old-model\"" "\"new-model\"") (uiop:read-file-string path)))
+    (let* ((nle::*shared-config-memo* nil)
+           (decoded (nle:read-shared-config)))
+      (is-shape decoded
+        ((:string "general" "default_model" "model") "new-model")
+        ((:integer "general" "context_window_policy" "evict_trigger_pct") 85)
+        ((:string "gateway" "operator_token") "secret"))
+      (is-present (anthropic (nlk:json-value decoded :object "providers" "anthropic"))
+        "the empty provider block is still an object"
+        (is (zerop (hash-table-count anthropic)))))))
 
 (deftest credential-point-answers-a-key-and-its-request-attributes ()
   ;; The seam an auth cell rides: after the config tier and auth.json's
