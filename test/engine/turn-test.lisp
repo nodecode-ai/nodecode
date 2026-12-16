@@ -5140,6 +5140,75 @@ every one of them."
     (is (= 75 usage.total-tokens))
     (is (null usage.reasoning-tokens))))
 
+(deftest chat-usage-zero-cache-read-is-already-disjoint ()
+  (let ((usage (nle::make-provider-usage)))
+    (nle::apply-chat-usage usage (json-obj "prompt_tokens" 10 "cache_read_tokens" 0
+                                         "prompt_tokens_details" (json-obj "cached_tokens" 8)
+                                         "cache_write_5m_tokens" 7
+                                         "cache_creation" (json-obj "ephemeral_5m_input_tokens" 2)))
+    (is (= 10 usage.input-tokens))
+    (is (zerop usage.cached-input-tokens))
+    (is (null usage.total-tokens) "chat needs both counts to infer a total")
+    (is (= 9 usage.cache-write-5m-tokens))
+    (is (zerop usage.cache-write-1h-tokens))))
+
+(deftest anthropic-usage-split-survives-a-late-zero ()
+  (let ((usage (nle::make-provider-usage)))
+    (nle::apply-anthropic-usage usage (json-obj "input_tokens" 15 "cache_creation_input_tokens" 77
+                                              "cache_creation" (json-obj "ephemeral_1h_input_tokens" 5)))
+    (is (= 15 usage.total-tokens) "Messages can infer the total from input alone")
+    (nle::apply-anthropic-usage usage (json-obj "output_tokens" 0 "cache_creation_input_tokens" 0))
+    (is (zerop usage.output-tokens))
+    (is (= 5 usage.cache-write-tokens))
+    (is (= 5 usage.cache-write-1h-tokens))
+    (is (null usage.cache-write-5m-tokens))))
+
+(deftest google-usage-refolds-split-prompt-on-partial-metadata (let ((nle::*provider* "google")
+                                                                   (nle::*api-key* "k")))
+  (with-mock-sse-stream
+      (:truncated
+       "{\"usageMetadata\":{\"promptTokenCount\":12,\"cachedContentTokenCount\":3}}"
+       "{\"usageMetadata\":{\"cachedContentTokenCount\":5,\"candidatesTokenCount\":0}}"
+       "{\"usageMetadata\":{\"thoughtsTokenCount\":2}}")
+    (let ((usage (nth-value 1 (nle::call-google-streaming (user-context)))))
+      (is (= 7 usage.input-tokens))
+      (is (= 5 usage.cached-input-tokens))
+      (is (zerop usage.output-tokens))
+      (is (= 2 usage.reasoning-tokens))
+      (is (null usage.total-tokens) "GenAI does not invent a missing total"))))
+
+(deftest tool-buffer-cell-compat-helpers-keep-arguments-and-extra-keys ()
+  ;; Provider cells call ASSEMBLY-TOOL-FRAGMENT and LIFECYCLE-TOOL-PROGRESS
+  ;; directly, including hand-built buffers carrying :TYPE or pre-accumulated
+  ;; :ARGUMENTS.
+  (let* ((parts '())
+         (asm (nle::make-lane-assembly
+               :on-part (lambda (part) (push part parts)))))
+    (nle::open-tool-buffer asm 0 :id "c1" :name "eval" :arguments "")
+    (nle::assembly-tool-fragment asm 0 "{\"form\":")
+    (nle::assembly-tool-fragment asm 0 "\"(+ 1 2)\"}")
+    (let ((buf (list :id "c2" :type "function" :name "" :arguments "{\"a\":"
+                     :started-p nil :drained-p nil)))
+      (nle::lifecycle-tool-progress asm 1 buf "{\"a\":")
+      (is (null (getf buf :started-p)) "unnamed buffer waits before opening")
+      (setf (getf buf :name) "sh")
+      (nle::lifecycle-tool-progress asm 1 buf nil)
+      (is (getf buf :started-p) "naming opens the bracket and flushes buffered text")
+      (setf (getf buf :arguments) "{\"a\":1}")
+      (nle::lifecycle-tool-progress asm 1 buf "1}")
+      (is (equal "{\"a\":1}" (getf buf :arguments)) "no double append"))
+    (let* ((events (nreverse parts))
+           (deltas (loop for p in events
+                         when (eq (nle::stream-part-kind p) :tool-input-delta)
+                           collect (list (nle::stream-part-id p)
+                                         (nle::stream-part-text p)
+                                         (nle::stream-part-arguments p)))))
+      (is (equal '(("c1" "{\"form\":" "{\"form\":")
+                   ("c1" "\"(+ 1 2)\"}" "{\"form\":\"(+ 1 2)\"}")
+                   ("c2" "{\"a\":" "{\"a\":")
+                   ("c2" "1}" "{\"a\":1}"))
+                 deltas)))))
+
 ;;; =========================================================================
 ;;; stream-part projection gates: reasoning rows and stream reset
 ;;; =========================================================================

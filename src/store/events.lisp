@@ -2073,33 +2073,35 @@ will run."
 ;;; provider that did not report a number left it unknown, and the fold must
 ;;; not invent a zero (the Zig disjoint-usage rule, src/ai/core.zig Usage).
 
-(define-event (turn-usage-event :record record-turn-usage) +kind-turn-usage+
+(defmacro define-usage-event (name kind description before &optional after recorder-description)
+  "Declare usage evidence sharing the same counter and model field definitions."
+  `(define-event ,name ,kind ,description
+     (,@before ,@'(
+        (input-tokens :integer "input-tokens")
+        (output-tokens :integer "output-tokens")
+        (cached-input-tokens :integer "cached-input-tokens")
+        (total-tokens :integer "total-tokens")
+        (reasoning-tokens :integer "reasoning-tokens")
+        (cache-write-tokens :integer "cache-write-tokens")
+        (cache-write-5m-tokens :integer "cache-write-5m-tokens")
+        (cache-write-1h-tokens :integer "cache-write-1h-tokens")
+        (cost-known :boolean "cost_known" :default nil)
+        (cost-usd :number "cost_usd" :default 0.0)
+        (finish-reason :string "finish-reason")
+        (model :string "model" :default "")
+        (provider :string "provider" :default "")
+        (response-model :string "response-model")
+        (reasoning-effort :string "reasoning-effort"))
+      ,@after)
+     ,recorder-description))
+
+(define-usage-event (turn-usage-event :record record-turn-usage) +kind-turn-usage+
   "One provider round's usage and finish reason."
   ;; INPUT-TOKENS is non-cached input only; absent numbers stay NIL (the
   ;; 8-slot disjoint contract of core.zig Usage: context use is input +
   ;; cached-input).
-  ((input-tokens :integer "input-tokens")
-   (output-tokens :integer "output-tokens")
-   (cached-input-tokens :integer "cached-input-tokens")
-   (total-tokens :integer "total-tokens")
-   (reasoning-tokens :integer "reasoning-tokens")
-   (cache-write-tokens :integer "cache-write-tokens")
-   (cache-write-5m-tokens :integer "cache-write-5m-tokens")
-   (cache-write-1h-tokens :integer "cache-write-1h-tokens")
-   (cost-known :boolean "cost_known" :default nil)
-   (cost-usd :number "cost_usd" :default 0.0)
-   (finish-reason :string "finish-reason")
-   (model :string "model" :default "")
-   ;; The lane the round actually bound and the effort it ran under —
-   ;; identity facts, not counters: the finish divider renders
-   ;; `provider/model (effort)` from them rather than from live globals a
-   ;; later /models or /think would have already moved. RESPONSE-MODEL is
-   ;; the id the provider's own stream named; it stays NIL when the stream
-   ;; did not say, and the divider surfaces it only when it disagrees with
-   ;; the requested MODEL.
-   (provider :string "provider" :default "")
-   (response-model :string "response-model")
-   (reasoning-effort :string "reasoning-effort")
+  ()
+  (
    ;; True for an attempt whose message was discarded (a context-edge length
    ;; cut fed back into recovery): billed spend, not a durable round.
    (voided :boolean "voided" :default nil)
@@ -2115,26 +2117,11 @@ will run."
   ;; estimated because a cancel cut the stream before the provider reported.
   "Durably record one provider round's usage evidence against TURN.")
 
-(define-event side-call-usage-event +kind-side-call-usage+
+(define-usage-event side-call-usage-event +kind-side-call-usage+
   "One side call's usage: a call on the side-work model that no turn's round
 made -- a session's title, the organism's note, a (complete ...) of the
 model's own. PURPOSE says which."
-  ((purpose :string "purpose" :default "")
-   (input-tokens :integer "input-tokens")
-   (output-tokens :integer "output-tokens")
-   (cached-input-tokens :integer "cached-input-tokens")
-   (total-tokens :integer "total-tokens")
-   (reasoning-tokens :integer "reasoning-tokens")
-   (cache-write-tokens :integer "cache-write-tokens")
-   (cache-write-5m-tokens :integer "cache-write-5m-tokens")
-   (cache-write-1h-tokens :integer "cache-write-1h-tokens")
-   (cost-known :boolean "cost_known" :default nil)
-   (cost-usd :number "cost_usd" :default 0.0)
-   (finish-reason :string "finish-reason")
-   (model :string "model" :default "")
-   (provider :string "provider" :default "")
-   (response-model :string "response-model")
-   (reasoning-effort :string "reasoning-effort")))
+  ((purpose :string "purpose" :default "")))
 
 (defun record-side-call-usage (session-id purpose &rest usage
                                &key input-tokens output-tokens cached-input-tokens total-tokens

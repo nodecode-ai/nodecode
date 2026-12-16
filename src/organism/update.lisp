@@ -375,21 +375,19 @@ the image carries none; refuses (UPGRADE-REFUSAL) when it is gone for good."
                                         (cells-old (ignore-errors (nlk::shipped-cells-directory))))
   "What the release laid out at DIRECTORY means for this image: the core
 tree against this image's own, and the shipped cells tree when both sides
-carry one. => ((PLAN . ROOT) ...), the core first."
+carry one. => (values PLANS VERDICT HELD), PLANS as ((PLAN . ROOT) ...),
+core first. A restart on either side outweighs a hot change on the other."
   (unless core-old
     (nlk::upgrade-fail "this image carries no source tree of its own to compare against"))
   (unless (probe-file core-new)
     (nlk::upgrade-fail "no source tree at ~a" (uiop:native-namestring core-new)))
-  (append (list (cons (nlk::classify-upgrade core-old core-new) core-new))
-          (when (and cells-old (probe-file cells-old) (probe-file cells-new))
-            (list (cons (nlk::classify-upgrade cells-old cells-new) cells-new)))))
-
-(defun plans-verdict (plans)
-  (let ((verdicts (mapcar (lambda (pair) (getf (car pair) :verdict)) plans)))
-    (or (find :restart verdicts) (find :hot verdicts) :same)))
-
-(defun plans-held (plans)
-  (loop for (plan . nil) in plans append (getf plan :held)))
+  (flet ((classify (old new) (cons (nlk::classify-upgrade old new) new)))
+    (let* ((plans (cons (classify core-old core-new)
+                        (when (and cells-old (probe-file cells-old) (probe-file cells-new))
+                          (list (classify cells-old cells-new)))))
+           (verdicts (loop for (plan) in plans collect (getf plan :verdict))))
+      (values plans (or (find :restart verdicts) (find :hot verdicts) :same)
+              (loop for (plan) in plans append (getf plan :held))))))
 
 (defun held-text (held)
   (format nil "~a — ~a~@[ +~d more~]"
@@ -522,12 +520,10 @@ HOLD, VERSION is the operator's own pick and holds this home there."
           (list :from from :to to :verdict :refused :held nil
                 :line (or *refused-text* (format nil "~a runs at the next launch" to))
                 :applied :live)))
-      (let* ((plans (release-plans-at (or (current-release-directory to) (stage-release to))))
-             (verdict (plans-verdict plans))
+      (bind (((plans verdict held) (release-plans-at (or (current-release-directory to) (stage-release to))))
              (line (format nil "~{~a: ~a~^; ~}"
                            (loop for (plan) in plans for label in '("core" "cells")
                                  collect label collect (nlk::upgrade-plan-line plan))))
-             (held (plans-held plans))
              (result (list :from from :to to :verdict verdict :line line :held held)))
         (cond
           (check (append result (list :applied :checked)))
@@ -1345,10 +1341,9 @@ can. => the line the shell shows, or NIL when there is nothing to say."
     (let ((own nlk:*source-root*)
           (root (truename root)))
       (when (and own (not (equal (namestring (truename own)) (namestring root))))
-        (bind ((plans (release-plans-at
-                       (uiop:pathname-parent-directory-pathname
-                        (uiop:pathname-parent-directory-pathname root))))
-               (verdict (plans-verdict plans))
+        (bind (((plans verdict held)
+                (release-plans-at
+                 (uiop:pathname-parent-directory-pathname (uiop:pathname-parent-directory-pathname root))))
                ((count files) (nlk::converge plans :version version :source-root root
                                                    :allow-held (eq verdict :restart))))
           (hold-source-release)
@@ -1357,7 +1352,7 @@ can. => the line the shell shows, or NIL when there is nothing to say."
             (:hot (format nil "~d definition~:p across ~d file~:p now live" count files))
             (:restart
              (format nil "~d definition~:p across ~d file~:p now live; boot state waits for the next launch (~a)"
-                     count files (held-text (plans-held plans))))))))))
+                     count files (held-text held)))))))))
 
 ;;; --- the verb --------------------------------------------------------------
 

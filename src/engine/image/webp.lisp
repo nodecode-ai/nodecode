@@ -53,10 +53,6 @@ allows 16384 x 16384, whose planes alone would take a gigabyte of heap.")
 (defun %webp-octets (length)
   (make-array length :element-type '(unsigned-byte 8) :initial-element 0))
 
-(defun %webp-le (data at &optional (bytes 3))
-  "The BYTES-byte little-endian number in DATA at AT."
-  (loop for k below bytes sum (ash (aref data (+ at k)) (* 8 k))))
-
 (defmacro %webp-table (name element-type documentation &rest values)
   "Define NAME, a global vector of ELEMENT-TYPE holding VALUES."
   `(progn
@@ -525,14 +521,14 @@ already through the loop filter."
            (sb-ext:muffle-conditions sb-ext:compiler-note))
   (when (< (- end start) 10)
     (%webp-fail "a VP8 frame shorter than its 10-byte header"))
-  (let ((tag (%webp-le data start)))
+  (let ((tag (image-uint data start 3 t)))
     (when (logbitp 0 tag)
       (%webp-fail "a VP8 frame that is no keyframe"))
     (unless (and (= (aref data (+ start 3)) #x9d) (= (aref data (+ start 4)) #x01)
                  (= (aref data (+ start 5)) #x2a))
       (%webp-fail "a VP8 keyframe without its start code"))
-    (let* ((width (logand (%webp-le data (+ start 6) 2) #x3fff))
-           (height (logand (%webp-le data (+ start 8) 2) #x3fff))
+    (let* ((width (logand (image-uint data (+ start 6) 2 t) #x3fff))
+           (height (logand (image-uint data (+ start 8) 2 t) #x3fff))
            (first-start (+ start 10))
            (first-end (+ first-start (ash tag -5))))
       (declare (type fixnum width height first-start first-end))
@@ -984,7 +980,7 @@ already through the loop filter."
               (when (> at end) (%webp-fail "VP8 partition sizes that run past the frame"))
               (setf partitions (make-array count) partition-mask (1- count))
               (dotimes (i (1- count))
-                (let ((size (%webp-le data (+ sizes (* 3 i)))))
+                (let ((size (image-uint data (+ sizes (* 3 i)) 3 t)))
                   (when (> (+ at size) end) (%webp-fail "a VP8 partition that runs past the frame"))
                   (setf (svref partitions i) (%make-vp8-bits data at (+ at size)))
                   (incf at size)))
@@ -1646,33 +1642,38 @@ word that alpha is used."
   (declare (type (simple-array (unsigned-byte 8) (*)) data) (type fixnum start end))
   (loop with at = start
         while (<= (+ at 8) end)
-        collect (let ((size (%webp-le data (+ at 4) 4)))
+        collect (let ((size (image-uint data (+ at 4) 4 t)))
                   (prog1 (list (map 'string #'code-char (subseq data at (+ at 4)))
                                (+ at 8) (min end (+ at 8 size)))
                     (setf at (+ at 8 size (logand size 1)))))))
 
+(defun %webp-coded-picture (id data start end &optional width height alpha)
+  "Decode one VP8 or VP8L chunk, straight to its output channels. With a canvas
+size, require it and keep RGBA, inserting an optional ALPH plane for VP8."
+  (flet ((check (kind w h)
+           (when (and width (or (/= w width) (/= h height)))
+             (%webp-fail "a ~a of ~dx~d in a canvas of ~dx~d" kind w h width height))))
+    (if (string= id "VP8 ")
+        (multiple-value-bind (yp up vp w h y-stride uv-stride) (vp8-decode data start end)
+          (check "VP8 frame" w h)
+          (let* ((channels (if width 4 3))
+                 (pix (webp-yuv-to-rgb yp up vp w h y-stride uv-stride channels)))
+            (when alpha
+              (let ((plane (%webp-alpha data (first alpha) (second alpha) w h)))
+                (dotimes (i (* w h)) (setf (aref pix (+ 3 (* 4 i))) (aref plane i)))))
+            (values pix w h channels)))
+        (multiple-value-bind (pix w h alpha-p) (vp8l-decode data start end)
+          (check "VP8L picture" w h)
+          (if width (values pix w h 4) (%webp-picture pix w h alpha-p))))))
+
 (defun %webp-frame (data chunks width height)
-  "The picture of CHUNKS (an optional ALPH, then VP8 or VP8L) of DATA, which
-must be WIDTH x HEIGHT: 4 bytes R G B A a pixel."
-  (let ((alpha nil))
-    (loop for (id start end) in chunks
-          do (cond
-               ((string= id "ALPH") (setf alpha (list start end)))
-               ((string= id "VP8 ")
-                (multiple-value-bind (yp up vp w h y-stride uv-stride) (vp8-decode data start end)
-                  (unless (and (= w width) (= h height))
-                    (%webp-fail "a VP8 frame of ~dx~d in a canvas of ~dx~d" w h width height))
-                  (let ((pix (webp-yuv-to-rgb yp up vp w h y-stride uv-stride 4)))
-                    (when alpha
-                      (let ((plane (%webp-alpha data (first alpha) (second alpha) w h)))
-                        (dotimes (i (* w h)) (setf (aref pix (+ 3 (* 4 i))) (aref plane i)))))
-                    (return-from %webp-frame pix))))
-               ((string= id "VP8L")
-                (multiple-value-bind (pix w h) (vp8l-decode data start end)
-                  (unless (and (= w width) (= h height))
-                    (%webp-fail "a VP8L picture of ~dx~d in a canvas of ~dx~d" w h width height))
-                  (return-from %webp-frame pix)))))
-    (%webp-fail "a WebP frame with no VP8 or VP8L picture")))
+  "The first coded picture in CHUNKS, on the agreed canvas: four bytes per pixel."
+  (loop with alpha = nil
+        for (id start end) in chunks
+        when (string= id "ALPH") do (setf alpha (list start end))
+        when (member id '("VP8 " "VP8L") :test #'string=)
+          return (values (%webp-coded-picture id data start end width height alpha))
+        finally (%webp-fail "a WebP frame with no VP8 or VP8L picture")))
 
 (defun %webp-picture (pix width height alpha)
   "PIX, 4 bytes a pixel, as WEBP-DECODE answers it: whole with ALPHA, else R G B."
@@ -1696,23 +1697,19 @@ it cannot read and for a canvas past *WEBP-MAX-PIXELS*."
                  (string= "RIFF" (map 'string #'code-char (subseq data 0 4)))
                  (string= "WEBP" (map 'string #'code-char (subseq data 8 12))))
       (%webp-fail "bytes that open no RIFF WEBP file"))
-    (let* ((end (min length (+ 8 (%webp-le data 4 4))))
+    (let* ((end (min length (+ 8 (image-uint data 4 4 t))))
            (chunks (%webp-chunks data 12 end)))
       (unless chunks (%webp-fail "a WebP file of no chunks"))
       (destructuring-bind (id start chunk-end) (first chunks)
         (cond
-          ((string= id "VP8 ")
-           (multiple-value-bind (yp up vp w h y-stride uv-stride) (vp8-decode data start chunk-end)
-             (values (webp-yuv-to-rgb yp up vp w h y-stride uv-stride 3) w h 3)))
-          ((string= id "VP8L")
-           (multiple-value-bind (pix w h alpha) (vp8l-decode data start chunk-end)
-             (%webp-picture pix w h alpha)))
+          ((member id '("VP8 " "VP8L") :test #'string=)
+           (%webp-coded-picture id data start chunk-end))
           ((string= id "VP8X")
            (when (< (- chunk-end start) 10) (%webp-fail "a VP8X chunk shorter than 10 bytes"))
            (let* ((flags (aref data start))
                   (alpha-flag (logbitp 4 flags))
-                  (width (1+ (%webp-le data (+ start 4))))
-                  (height (1+ (%webp-le data (+ start 7))))
+                  (width (1+ (image-uint data (+ start 4) 3 t)))
+                  (height (1+ (image-uint data (+ start 7) 3 t)))
                   (rest (rest chunks)))
              (%webp-check-size width height)
              (if (logbitp 1 flags)
@@ -1720,10 +1717,10 @@ it cannot read and for a canvas past *WEBP-MAX-PIXELS*."
                    (unless frame (%webp-fail "an animated WebP with no frame"))
                    (destructuring-bind (fstart fend) (rest frame)
                      (when (< (- fend fstart) 16) (%webp-fail "an ANMF chunk shorter than its header"))
-                     (let* ((x (* 2 (%webp-le data fstart)))
-                            (y (* 2 (%webp-le data (+ fstart 3))))
-                            (fw (1+ (%webp-le data (+ fstart 6))))
-                            (fh (1+ (%webp-le data (+ fstart 9)))))
+                     (let* ((x (* 2 (image-uint data fstart 3 t)))
+                            (y (* 2 (image-uint data (+ fstart 3) 3 t)))
+                            (fw (1+ (image-uint data (+ fstart 6) 3 t)))
+                            (fh (1+ (image-uint data (+ fstart 9) 3 t))))
                        (when (or (> (+ x fw) width) (> (+ y fh) height))
                          (%webp-fail "an animation frame outside its canvas"))
                        (let ((pix (%webp-frame data (%webp-chunks data (+ fstart 16) fend) fw fh))
@@ -1738,16 +1735,7 @@ it cannot read and for a canvas past *WEBP-MAX-PIXELS*."
           (t (%webp-fail "a WebP whose first chunk is ~s, not VP8, VP8L or VP8X" id)))))))
 
 (defun webp-pixels (octets)
-  "OCTETS, a WebP, decoded to PIXELS for FIT-IMAGE: *IMAGE-DECODERS*'s
-image/webp. Signals IMAGE-UNFIT, saying why, for bytes it cannot read --
-and for any other error inside the decoder, so a file no one foresaw costs
-the picture, never the turn."
-  (handler-case (multiple-value-bind (data width height channels) (webp-decode octets)
-                  (%make-pixels width height channels data))
-    (webp-malformed (e)
-      (error 'image-unfit :reason (format nil "the WebP does not decode here: ~a" (webp-malformed-reason e))))
-    (error (e)
-      (error 'image-unfit :reason (format nil "the WebP does not decode here: ~a" e)))))
+  (decode-pixel-image #'webp-decode octets "WebP"))
 
 ;;;; --- Go's license, for the parts ported from golang.org/x/image ------------
 ;;;;

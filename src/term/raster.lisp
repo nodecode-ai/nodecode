@@ -199,29 +199,41 @@ left as the cells under them are."
 
 ;;; --- half blocks ----------------------------------------------------------
 
-(defun half-block-grid (colors width height sgr)
-  "COLORS, WIDTH x HEIGHT packed RGBs with -1 for clear (RASTER-COLORS), as
-cells: a vector of rows, each a vector of WIDTH entries, every one NIL where
-both its pixels are clear or (CHAR FG BG), the upper half block over the
-lower pixel's ground, the lower one alone over :KEEP, the cell's own
-ground. SGR answers a packed colour's SGR text, foreground when its second
-argument is true."
-  (let ((cache (make-hash-table)))
+(declaim (inline %block-grid))
+
+(defun %block-grid (colors width height cw ch sgr draw)
+  "Visit CW by CH tiles in a packed pixel raster. DRAW gets their recycled
+pixels, the opaque mask and an SGR lookup; pixels outside the raster are clear."
+  (declare (dynamic-extent draw))
+  (let* ((pixels (make-array (* cw ch)))
+         (columns (max 0 (ceiling width cw)))
+         (grid (make-array (max 0 (ceiling height ch))))
+         (cache (make-hash-table)))
     (flet ((text (color foreground-p)
              (alexandria:ensure-gethash (if foreground-p color (- -2 color)) cache
-                                        (funcall sgr color foreground-p))))
-      (coerce
-       (loop for top from 0 below height by 2
-             collect (coerce
-                      (loop for x below width
-                            for up = (aref colors (+ (* top width) x))
-                            for down = (if (< (1+ top) height) (aref colors (+ (* (1+ top) width) x)) -1)
-                            collect (cond ((and (minusp up) (minusp down)) nil)
-                                          ((minusp down) (list #\UPPER_HALF_BLOCK (text up t) :keep))
-                                          ((minusp up) (list #\LOWER_HALF_BLOCK (text down t) :keep))
-                                          (t (list #\UPPER_HALF_BLOCK (text up t) (text down nil)))))
-                      'simple-vector))
-       'simple-vector))))
+                                       (funcall sgr color foreground-p))))
+      (dotimes (y (length grid) grid)
+        (let ((row (setf (aref grid y) (make-array columns))) (top (* y ch)))
+          (dotimes (x columns)
+            (let* ((left (* x cw))
+                   (opaque (loop for i below (length pixels)
+                                 for px = (+ left (mod i cw)) for py = (+ top (floor i cw))
+                                 for color = (if (and (< px width) (< py height))
+                                                 (aref colors (+ (* py width) px)) -1)
+                                 do (setf (aref pixels i) color)
+                                 unless (minusp color) sum (ash 1 i))))
+              (setf (aref row x) (funcall draw pixels opaque #'text)))))))))
+
+(defun half-block-grid (colors width height sgr)
+  "Packed COLORS as upper/lower half-block cells; a lone pixel keeps the
+cell's ground. SGR answers its color's SGR text, with foreground true."
+  (%block-grid colors width height 1 2 sgr
+               (lambda (pixels opaque text)
+                 (case opaque
+                   (1 (list #\UPPER_HALF_BLOCK (funcall text (aref pixels 0) t) :keep))
+                   (2 (list #\LOWER_HALF_BLOCK (funcall text (aref pixels 1) t) :keep))
+                   (3 (list #\UPPER_HALF_BLOCK (funcall text (aref pixels 0) t)
+                            (funcall text (aref pixels 1) nil)))))))
 
 ;;; --- the cells a picture covers ------------------------------------------
 ;;; The renderer's half of the bargain a sixel strikes: its pixels live in the
@@ -398,47 +410,22 @@ are one colour."
           (values mask a b)))))
 
 (defun mosaic-grid (colors width height sgr cell)
-  "COLORS, WIDTH x HEIGHT packed RGBs with -1 for clear (RASTER-COLORS), as
-cells of CELL, (2 . 4) octants or (2 . 3) sextants, laid out as
-HALF-BLOCK-GRID lays its own: each cell NIL where all its pixels are clear,
-else (CHAR FG BG), its pixels split between two colours, or between their
-mean and :KEEP, the cell's own ground, where some are clear. SGR answers a
-packed colour's SGR text, foreground when its second argument is true."
+  "Packed COLORS as CELL's (2 . 4) octants or (2 . 3) sextants: two colors
+for an opaque tile, one color and :KEEP for its clear pixels, NIL when empty."
   (destructuring-bind (cw . ch) cell
     (let* ((octants (= ch 4))
            (glyphs (if octants *octant-glyphs* *sextant-glyphs*))
            (nearest (if octants *octant-nearest* *sextant-nearest*))
-           (n (* cw ch))
-           (full (1- (ash 1 n)))
-           (pixels (make-array n))
-           (cache (make-hash-table)))
-      (flet ((text (color foreground-p)
-               (alexandria:ensure-gethash (if foreground-p color (- -2 color)) cache
-                                          (funcall sgr color foreground-p))))
-        (coerce
-         (loop for top from 0 below height by ch
-               collect
-               (coerce
-                (loop for left from 0 below width by cw
-                      collect
-                      (let ((opaque 0))
-                        (dotimes (i n)
-                          (let ((x (+ left (mod i cw))) (y (+ top (floor i cw))))
-                            (setf (aref pixels i)
-                                  (if (and (< x width) (< y height)) (aref colors (+ (* y width) x)) -1))
-                            (unless (minusp (aref pixels i)) (setf opaque (logior opaque (ash 1 i))))))
-                        (cond
-                          ((zerop opaque) nil)
-                          ((/= opaque full)
-                           (let ((fg (%mean-color pixels opaque 1)))
-                             (list (aref glyphs (aref nearest opaque)) (text fg t) :keep)))
-                          (t
-                           (multiple-value-bind (mask fg bg) (%two-colors pixels)
-                             (if (aref glyphs mask)
-                                 (list (aref glyphs mask) (text fg t) (text bg nil))
-                                 (list (aref glyphs (logxor mask full)) (text bg t) (text fg nil))))))))
-                'simple-vector))
-         'simple-vector)))))
+           (full (1- (ash 1 (* cw ch)))))
+      (%block-grid colors width height cw ch sgr
+                   (lambda (pixels opaque text)
+                     (cond ((zerop opaque) nil)
+                           ((/= opaque full)
+                            (list (aref glyphs (aref nearest opaque)) (funcall text (%mean-color pixels opaque 1) t) :keep))
+                           (t (multiple-value-bind (mask fg bg) (%two-colors pixels)
+                                (if (aref glyphs mask)
+                                    (list (aref glyphs mask) (funcall text fg t) (funcall text bg nil))
+                                    (list (aref glyphs (logxor mask full)) (funcall text bg t) (funcall text fg nil)))))))))))
 
 (defun paint-block-images (buffer placements)
   "Lay each half-block placement of PLACEMENTS into BUFFER's cells, over what

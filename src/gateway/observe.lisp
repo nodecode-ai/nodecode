@@ -174,10 +174,11 @@ wrote, what it cost, and its flags."
   "TEXT on one line, runs of whitespace one space, at most LIMIT characters."
   (clip (one-line text) limit :ellipsis ""))
 
-(defun sum-known (values)
-  "The sum of VALUES' numbers, or NIL when none is one."
-  (when-let (numbers (remove-if-not #'numberp values))
-    (reduce #'+ numbers)))
+(defun sum-known (objects &optional (read #'identity))
+  "Sum numeric readings in order, or NIL when nothing reported a number."
+  (loop with total = nil for object in objects for value = (funcall read object)
+        when (numberp value) do (setf total (if total (+ total value) value))
+        finally (return total)))
 
 (defun session-timeline-json (session-id &aux (now (iso-8601-ms (nlk::iso-now))))
   "SESSION-ID's turns as where their time and money went, with the totals."
@@ -247,9 +248,9 @@ wrote, what it cost, and its flags."
                                                                  switch.to-model)
                                                     "reason" switch.reason))
                   "flags" (coerce flags 'vector)))))
-    (labels ((across (key) (loop for turn in turn-objects append (coerce (gethash key turn) 'list)))
-             (total (key &optional (objects (across "calls")))
-               (sum-known (mapcar (lambda (object) (gethash key object)) objects))))
+    (let ((call-objects (loop for turn in turn-objects append (coerce (gethash "calls" turn) 'list))))
+      (flet ((total (key &optional (objects call-objects))
+               (sum-known objects (lambda (object) (gethash key object)))))
       (json-object
        "session_id" session-id
        "turns" (coerce turn-objects 'vector)
@@ -268,7 +269,7 @@ wrote, what it cost, and its flags."
         :opt "reasoning" (total "reasoning")
         :opt "wait_ms" (total "wait_ms")
         :opt "stream_ms" (total "stream_ms")
-        :opt "step_ms" (total "ms" (across "steps"))
+        :opt "step_ms" (total "ms" (loop for turn in turn-objects append (coerce (gethash "steps" turn) 'list)))
         :opt "usual_wait_ms" usual-wait
         :opt "peak_prompt" (and calls
                                 (loop for call in calls
@@ -277,7 +278,7 @@ wrote, what it cost, and its flags."
                                                   (or (nlk:turn-usage-event-cached-input-tokens usage) 0)
                                                   (or (nlk:turn-usage-event-cache-write-tokens usage) 0))))
         :opt "window" (and used (model-capability-context-tokens
-                                 (resolve-model-capability used.model used.provider))))))))
+                                 (resolve-model-capability used.model used.provider)))))))))
 
 (define-gateway-route handle-gateway-timeline-http (env session-id)
   "GET /api/gateway/sessions/<id>/timeline — where the session's time and
@@ -335,6 +336,9 @@ days, today counting as one -- \"today\", \"30d\", \"all\" (NIL), else seven."
     (multiple-value-bind (second minute hour) (decode-universal-time now)
       (- now second (* 60 minute) (* 3600 hour) (* 86400 (1- days))))))
 
+(defun usage-range-where (start)
+  (and start (list "occurred_at >= ?" (iso-time (- start +unix-epoch+)))))
+
 (defun local-day (universal)
   "UNIVERSAL's local date as YYYY-MM-DD."
   (bind (((_ _ _ day month year) (decode-universal-time universal)))
@@ -362,7 +366,8 @@ days, today counting as one -- \"today\", \"30d\", \"all\" (NIL), else seven."
                  :when (plusp sum.turns) "turns" sum.turns
                  :when (plusp sum.turns) "failed_turns" sum.failed
                  :when (plusp sum.turns) "error_rate" (/ sum.failed sum.turns 1d0))))
-    (apply #'copy-json-object object more)))
+    (loop for (key value) on more by #'cddr do (setf (gethash key object) value))
+    object))
 
 (defun descending (&rest keys)
   "A sort predicate: the greater by the first of KEYS first, the next breaking a tie."
@@ -371,11 +376,14 @@ days, today counting as one -- \"today\", \"30d\", \"all\" (NIL), else seven."
           for x = (funcall key a) and y = (funcall key b)
           unless (= x y) return (> x y))))
 
+(defun sorted-entries (table predicate &key (key #'identity))
+  "Sort TABLE's alist by PREDICATE, starting in the table's enumeration order."
+  (sort (nreverse (alexandria:hash-table-alist table)) predicate :key key))
+
 (defun ranked (table &optional limit)
   "TABLE's (NAME . USAGE-SUM) entries, costliest first, then busiest; the
 first LIMIT of them when LIMIT is given."
-  (let ((entries (sort (nreverse (alexandria:hash-table-alist table))
-                       (descending #'us-cost #'us-calls) :key #'cdr)))
+  (let ((entries (sorted-entries table (descending #'us-cost #'us-calls) :key #'cdr)))
     (if (and limit (> (length entries) limit)) (subseq entries 0 limit) entries)))
 
 (defun asked-where (where &key row literal)
@@ -922,8 +930,8 @@ day, each model with its failed attempts, each folder with its failed turns,
 and the costliest sessions."
   (nlk::with-store-reader ()
     (let* ((start (usage-range-start range now))
-           (where (and start (list "occurred_at >= ?" (iso-time (- start +unix-epoch+)))))
-           (since (if where (second where) ""))
+           (where (usage-range-where start))
+           (since (or (second where) ""))
            (prices (make-hash-table :test #'equal))
            (sizes (usage-band-sizes since prices))
            (spend (usage-spend since))
@@ -991,7 +999,7 @@ and the costliest sessions."
           (multiple-value-bind (wait-p50 wait-p90 medians streamed) (request-waits where)
             (json-object
              "range" range
-             :opt "from" (and start (iso-time (- start +unix-epoch+)))
+             :opt "from" (second where)
              "totals" (usage-sum-json total
                                       "unpriced" (- (us-calls total) (us-priced total) account)
                                       "account_calls" account
@@ -1052,11 +1060,14 @@ over the range (USAGE-JSON); seven days when unsaid."
 ;;; that failed, and the newest model calls. A step failed when its result is
 ;;; the ERROR: text every reader of a tool result already keys on.
 
+(defun step-activity (name arguments)
+  (with-handlers ((error () nil))
+    (tool-arguments-activity name (if (stringp arguments) arguments ""))))
+
 (defun step-families (name arguments)
   "What one call of tool NAME with ARGUMENTS did, as (FAMILY . ITEMS) in the
 order it did them, or NIL when no activity family names it."
-  (when-let (activity (with-handlers ((error () nil))
-                        (tool-arguments-activity name (if (stringp arguments) arguments ""))))
+  (when-let (activity (step-activity name arguments))
     (if-let (entries (activity-entries activity))
       (loop for family in (remove-duplicates (mapcar #'first entries) :from-end t)
             collect (cons family (count family entries :key #'first)))
@@ -1065,13 +1076,13 @@ order it did them, or NIL when no activity family names it."
 (defun step-title (name arguments)
   "One call of tool NAME in words, as its card titles it, else NAME."
   (or (with-handlers ((error () nil))
-        (when-let (activity (tool-arguments-activity name (if (stringp arguments) arguments "")))
+        (when-let (activity (step-activity name arguments))
           (prompt-line (activity-title activity) 120)))
       name))
 
 (defun by-count (table)
   "TABLE's (KEY COUNT . MORE) entries in its own order, then the commonest first."
-  (sort (nreverse (alexandria:hash-table-alist table)) #'> :key #'second))
+  (sorted-entries table #'> :key #'second))
 
 (defun spend-by-step-json (rounds)
   "Where ROUNDS' money went, each (POSITION TURN PRICE VOIDED .
@@ -1108,9 +1119,7 @@ the money when most rounds have a price, else the model calls."
          "unpriced" unpriced
          "by" (if money "cost" "calls")
          "parts" (loop-vector for (key cost share calls)
-                              in (sort (nreverse (alexandria:hash-table-alist parts))
-                                       ;; The weightiest first, then the most model calls.
-                                       (descending #'weight #'third))
+                              in (sorted-entries parts (descending #'weight #'third))
                               for plist = (and (keywordp key) (activity-family-plist key))
                               collect (json-object :when plist "family" (string-downcase key)
                                                    :when plist "verb" (getf plist :past)
@@ -1129,7 +1138,7 @@ steps by family, the slowest of them, where the money went by step
 switches, the failed turns, and the newest calls."
   (nlk::with-store-reader ()
     (let* ((start (usage-range-start range now))
-           (where (and start (list "occurred_at >= ?" (iso-time (- start +unix-epoch+)))))
+           (where (usage-range-where start))
            (results (make-hash-table :test #'equal))
            (families (make-hash-table :test #'eq))
            (others (make-hash-table :test #'equal))
@@ -1236,7 +1245,7 @@ switches, the failed turns, and the newest calls."
                           (when (realp stream) (setf (gethash "stream_ms" call) stream))))))
         (json-object
          "range" range
-         :opt "from" (and start (iso-time (- start +unix-epoch+)))
+         :opt "from" (second where)
          "steps" (json-object "count" steps "failed" failed-steps :when (plusp step-ms) "ms" step-ms)
          "families" (loop-vector for (family used items failed) in (by-count families)
                                  for plist = (activity-family-plist family)
@@ -1387,6 +1396,25 @@ failed turns -- each only when it says something."
                      (format nil "~:d of ~a failed." (or (usage-field totals "failed_turns") 0)
                              (counted turns "turn"))))))
 
+(defun usage-table-rows (usage kind &optional limit)
+  "Shared Usage table data, in gateway order and before either surface's
+layout. Keep session time and unpriced call counts explicit: the two
+surfaces use different copy for those."
+  (loop for item in (coerce (usage-field usage kind) 'list)
+        for n from 0 while (or (null limit) (< n limit))
+        collect (flet ((field (key) (usage-field item key)))
+                  (dispatch kind equal
+                    ("models"
+                     (list (field "model") (field "calls")
+                           (share-text (field "cached_share")) (usd-text (field "cost_usd"))))
+                    ("sessions"
+                     (let ((title (field "title")) (id (field "id")) (cost (field "cost_usd")))
+                       (list (if (plusp (length title)) title id) (folder-tail (field "folder"))
+                             (field "ms") (and cost (usd-text cost)) id (field "calls"))))
+                    ("folders"
+                     (list (folder-tail (field "folder")) (field "sessions")
+                           (field "ms") (usd-text (field "cost_usd"))))))))
+
 (defun usage-report-text (usage)
   "USAGE, the usage read (USAGE-JSON, or the copy its route sent), as the
 lines a text surface prints: the Usage view's sentence and its tables."
@@ -1400,29 +1428,19 @@ lines a text surface prints: the Usage view's sentence and its tables."
         (when (usage-field usage "wait_p50_ms")
           (format out "First word ~a typical (TTFT p50), ~a at p90.~%"
                   (ms-text (usage-field usage "wait_p50_ms")) (ms-text (usage-field usage "wait_p90_ms"))))
-        (when-let (models (coerce (or (usage-field usage "models") #()) 'list))
+        (when-let (models (usage-table-rows usage "models" 6))
           (format out "~%~32a ~8@a ~6@a ~9@a~%" "model" "calls" "cache" "spend")
-          (dolist (model (subseq models 0 (min 6 (length models))))
-            (format out "~32a ~8:d ~6@a ~9@a~%" (clip (usage-field model "model") 32)
-                    (usage-field model "calls")
-                    (share-text (usage-field model "cached_share"))
-                    (usd-text (usage-field model "cost_usd")))))
-        (when-let (rows (coerce (or (usage-field usage "sessions") #()) 'list))
+          (loop for (label calls cache spend) in models
+                do (format out "~32a ~8:d ~6@a ~9@a~%" (clip label 32) calls cache spend)))
+        (when-let (rows (usage-table-rows usage "sessions" 5))
           (format out "~%~a~%" (if cost "costliest sessions" "busiest sessions"))
-          (dolist (row (subseq rows 0 (min 5 (length rows))))
-            (format out "~32a ~16a ~8@a ~9@a~%"
-                    (clip (let ((title (usage-field row "title")))
-                            (if (plusp (length title)) title (usage-field row "id")))
-                          32)
-                    (clip (folder-tail (usage-field row "folder")) 16) (took (usage-field row "ms"))
-                    (if (usage-field row "cost_usd") (usd-text (usage-field row "cost_usd"))
-                        (format nil "~:d calls" (usage-field row "calls"))))))
-        (when-let (folders (coerce (or (usage-field usage "folders") #()) 'list))
+          (loop for (label folder ms spend nil calls) in rows
+                do (format out "~32a ~16a ~8@a ~9@a~%" (clip label 32) (clip folder 16)
+                           (took ms) (or spend (format nil "~:d calls" calls)))))
+        (when-let (folders (usage-table-rows usage "folders" 5))
           (format out "~%~32a ~16@a ~8@a ~9@a~%" "folder" "sessions" "time" "spend")
-          (dolist (folder (subseq folders 0 (min 5 (length folders))))
-            (format out "~32a ~16:d ~8@a ~9@a~%" (clip (folder-tail (usage-field folder "folder")) 32)
-                    (usage-field folder "sessions") (took (usage-field folder "ms"))
-                    (usd-text (usage-field folder "cost_usd")))))))))
+          (loop for (label sessions ms spend) in folders
+                do (format out "~32a ~16:d ~8@a ~9@a~%" (clip label 32) sessions (took ms) spend)))))))
 
 (defun headless-usage (args session-id)
   "The /usage answer without a shell: the usage read over the range ARGS

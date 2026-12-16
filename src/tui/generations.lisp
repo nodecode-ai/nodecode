@@ -730,11 +730,9 @@ the chosen change and what it carries in view, the top with none chosen."
             ;; what the change carries is kept in view while its row is
             (setf offset (max 0 (min head (max (min offset head) (- last rows -1)))))))
       (setf history.top offset)
-      (loop for i from 0 below rows
-            for line = (nth (+ offset i) lines)
-            for r = (+ top i)
-            while line
-            do (ecase (first line)
+      (map-sheet-window lines offset top rows
+        (lambda (line r)
+          (ecase (first line)
                  (:row (paint-history-row history canvas r px pw (second line) focus current wide))
                  (:detail (canvas-fill canvas (- px 2) r (+ pw 4) 1 (sheet-ink nil :ground lift))
                           (paint-segs canvas r (+ px 11) (- pw 11) (second line) lift))
@@ -759,7 +757,7 @@ the chosen change and what it carries in view, the top with none chosen."
                          (at (canvas-put canvas px r "───" ink)))
                     (setf at (canvas-put canvas at r (clip-text-to-width words (- (+ px pw) at)) ink))
                     (when (< at (+ px pw))
-                      (canvas-put canvas at r (make-string (- (+ px pw) at) :initial-element #\─) ink))))))
+                      (canvas-put canvas at r (make-string (- (+ px pw) at) :initial-element #\─) ink)))))))
       (paint-scroll-marks canvas (+ px pw 1) top (+ top rows -1) offset rows (length lines) pane))))
 
 (defun paint-history-chips (history canvas r px pw ground)

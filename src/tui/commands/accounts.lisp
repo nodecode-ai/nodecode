@@ -22,22 +22,19 @@ out; an OFF-LOOP failure is said in one row."
              (make-picker-row :key range :label label :detail detail :value value
                               :mark mark :mark-tone tone))
            (pad (text) (format nil "~34a" (stub-clip (or text "") 34)))
-           (table (title header items label detail &optional (value (constantly nil)))
+           (table (title header items detail &optional (value (constantly nil)))
              (when items
                (cons (row (pad title) header)
-                     (loop for item in items
-                           collect (row (pad (format nil "  ~a" (funcall label item))) (funcall detail item)
-                                        :value (funcall value item)))))))
+                     (loop for (label . cells) in items
+                           collect (row (pad (format nil "  ~a" label)) (apply detail cells)
+                                        :value (apply value cells)))))))
     (cond
       ((null usage) (list (row "Adding it up…" "")))
       ((off-loop-failure usage)
        (list (row "Could not read usage" (off-loop-failure usage) :mark "×" :tone :danger)))
       (t
        (let* ((totals (usage-field usage "totals"))
-              (cost (usage-field totals "cost_usd"))
-              (models (coerce (or (usage-field usage "models") #()) 'list))
-              (sessions (coerce (or (usage-field usage "sessions") #()) 'list))
-              (folders (coerce (or (usage-field usage "folders") #()) 'list)))
+              (cost (usage-field totals "cost_usd")))
          (append
           ;; The nodecode.ai account first, as the footer's meter last read it.
           (account-slab-rows range)
@@ -61,25 +58,16 @@ out; an OFF-LOOP failure is said in one row."
                              (ms-text (usage-field usage "wait_p90_ms"))))
                 (row (pad "Failed turns")
                      (format nil "~:d  turn.failed" (or (usage-field totals "failed_turns") 0))))
-          (table "Models" "calls · from cache · spend" (subseq models 0 (min 8 (length models)))
-                 (lambda (model) (usage-field model "model"))
-                 (lambda (model) (format nil "~:d · ~a · ~a" (usage-field model "calls")
-                                         (share-text (usage-field model "cached_share"))
-                                         (usd-text (usage-field model "cost_usd")))))
-          (table (if cost "Costliest sessions" "Busiest sessions") "enter opens one" sessions
-                 (lambda (session &aux (title (usage-field session "title")))
-                   (if (plusp (length title)) title (usage-field session "id")))
-                 (lambda (session) (format nil "~a · ~a · ~a" (folder-tail (usage-field session "folder"))
-                                           (ms-text (usage-field session "ms"))
-                                           (if (usage-field session "cost_usd")
-                                               (usd-text (usage-field session "cost_usd"))
-                                               (counted (usage-field session "calls") "call"))))
-                 (lambda (session) (list :session (usage-field session "id"))))
-          (table "Folders" "sessions · time · spend" folders
-                 (lambda (folder) (folder-tail (usage-field folder "folder")))
-                 (lambda (folder) (format nil "~:d · ~a · ~a" (usage-field folder "sessions")
-                                          (ms-text (usage-field folder "ms"))
-                                          (usd-text (usage-field folder "cost_usd")))))))))))
+          (table "Models" "calls · from cache · spend" (usage-table-rows usage "models" 8)
+                 (lambda (calls cache spend) (format nil "~:d · ~a · ~a" calls cache spend)))
+          (table (if cost "Costliest sessions" "Busiest sessions") "enter opens one"
+                 (usage-table-rows usage "sessions")
+                 (lambda-ignoring (folder ms spend id calls)
+                   (format nil "~a · ~a · ~a" folder (ms-text ms) (or spend (counted calls "call"))))
+                 (lambda-ignoring (folder ms spend id calls) (list :session id)))
+          (table "Folders" "sessions · time · spend" (usage-table-rows usage "folders")
+                 (lambda (sessions ms spend)
+                   (format nil "~:d · ~a · ~a" sessions (ms-text ms) spend)))))))))
 
 (defun dialog-read (model thunk continuation &aux (dialog model.dialog))
   "OFF-LOOP for the dialog open now: CONTINUATION takes (MODEL DIALOG VALUE)

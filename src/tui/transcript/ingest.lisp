@@ -411,32 +411,27 @@ background when it handed its job off (until the exit's reducer closes it)."
   ;; matches on call id first, falling back to the tool name only when no row
   ;; carries the id -- a later call of the round still streaming has none yet,
   ;; and it is not this one.
-  (let ((row (flet ((newest (predicate)
-                      (find-if (lambda (row)
-                                 (and (eq :tool-call (transcript-row-kind row))
-                                      (row-turn-matches-p row turn-id)
-                                      (funcall predicate row)))
-                               (gethash "tail_rows" st '()) :from-end t)))
-               (or (and call-id
-                        (newest (lambda (row) (equal call-id (transcript-row-tool-call-id row)))))
-                   (newest (lambda (row)
-                             (and (null (transcript-row-tool-call-id row))
-                                  (equal (or name "") (transcript-row-tool-name row)))))
-                   (tail-row st :kind :tool-call :role "assistant"
-                             :turn-id turn-id :tool-name (or name ""))))))
-    (setf (transcript-row-tool-call-id row) (or (transcript-row-tool-call-id row) call-id)
-          (transcript-row-text row) (or result "")
-          (transcript-row-tool-status row) (cond ((json-value metadata :object "stopped") "stopped")
-                                                 (error-p "error")
-                                                 ;; handed off: the job runs on, its box below
-                                                 ((equal "running" (json-value metadata :string
-                                                                               "background_shell" "status"))
-                                                  "background")
-                                                 (t "complete"))
-          (transcript-row-error-p row) (and error-p t)
-          (transcript-row-metadata row) (and (hash-table-p metadata) (bounded-result-metadata metadata))
-          (transcript-row-retention row) :persisted-history
-          (transcript-row-hydrated row) t)))
+  (let ((by-id nil) (by-name nil))
+    ;; One pass, retaining the newest match of each kind. Any exact ID
+    ;; outranks even a newer anonymous call with the same tool name.
+    (dolist (row (gethash "tail_rows" st))
+      (when (and (eq :tool-call row.kind) (row-turn-matches-p row turn-id))
+        (cond ((and call-id (equal call-id row.tool-call-id)) (setf by-id row))
+              ((and (null row.tool-call-id) (equal (or name "") row.tool-name))
+               (setf by-name row)))))
+    (let ((row (or by-id by-name
+                   (tail-row st :kind :tool-call :role "assistant" :turn-id turn-id :tool-name (or name "")))))
+      (setf row.tool-call-id (or row.tool-call-id call-id)
+            row.text (or result "")
+            row.tool-status (cond ((json-value metadata :object "stopped") "stopped")
+                                  (error-p "error")
+                                  ((equal "running" (json-value metadata :string "background_shell" "status"))
+                                   "background")
+                                  (t "complete"))
+            row.error-p (and error-p t)
+            row.metadata (and (hash-table-p metadata) (bounded-result-metadata metadata))
+            row.retention :persisted-history
+            row.hydrated t))))
 
 (define-ingest ingest-system-notice (st text &key turn-id error-p outcome metadata
                                                 (retention :persisted-history))

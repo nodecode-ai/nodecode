@@ -94,10 +94,11 @@ anything, and never named by WITHOUT."
   "A comma- or blank-separated list of kind names, empties dropped."
   (and text (remove "" (uiop:split-string text :separator ", ") :test #'string=)))
 
-(defun plan-facts (plan &optional kind)
-  "Every fact the plan's homes hold, newest home first; KIND narrows."
-  (let ((facts (loop for home in (plan-homes plan) append home.facts)))
-    (if kind (remove kind facts :key #'fact-kind :test-not #'eq) facts)))
+(defun plan-facts (plan &optional kind unique-by)
+  "Facts newest home first; KIND narrows. UNIQUE-BY keeps the first per key."
+  (let ((facts (loop for home in plan.homes
+                     append (if kind (remove kind home.facts :key #'fact-kind :test-not #'eq) home.facts))))
+    (if unique-by (remove-duplicates facts :key unique-by :test #'equal :from-end t) facts)))
 
 (defun plan-takeover-units (plan)
   "The systemd user units the plan's worlds declare, deduped."
@@ -129,18 +130,10 @@ first mention (its last when FROM-END is NIL)."
                              (remove-duplicates (mapcar #'fact-source facts)
                                                 :test #'equal :from-end from-end))))
 
-(defun merged-facts (plan kind &key fill union (from-end t) (facts (plan-facts plan kind))
-                     &aux (groups '()))
-  "FACTS (KIND's, by default) one per id, in the order the newest home first
-names them, each id's merged by MERGE-FACTS."
-  ;; A home splits what one id means: an endpoint in one file and its key in
-  ;; another, a bot's token in the environment and its manners in a config.
-  (dolist (fact facts)
-    (nlk:if-let (group (assoc fact.id groups :test #'equal))
-      (nconc group (list fact))
-      (push (list fact.id fact) groups)))
-  (loop for (nil . group) in (nreverse groups)
-        collect (merge-facts group :fill fill :union union :from-end from-end)))
+(defun merged-facts (facts &rest rules)
+  "One fact per id: a home splits an endpoint from its key, a bot from its manners."
+  (loop for (nil . group) in (nlk::ordered-groups facts #'fact-id)
+        collect (apply #'merge-facts group rules)))
 
 (defun fact-with (fact source &rest members &aux (value (copy-list fact.value)))
   "FACT, named as read from SOURCE (its own when NIL), with MEMBERS, a plist,
@@ -217,35 +210,31 @@ read from holding that key: what a home keeps in its environment under
 `MOCK_KEY' is the key of the endpoint that says `MOCK_KEY', whatever provider
 the variable's name would have filed it under. A key another id's endpoint took
 lands once, under that endpoint."
-  (flet ((key-holder (name)
-           (find-if (lambda (fact) (and (equal name (getf fact.value :env)) (getf fact.value :key)))
-                    facts)))
-    (remove-if (lambda (fact) (member fact spent))
-               (mapcar (lambda (fact &aux (name (getf fact.value :key-env))
-                                          (holder (and name (null (getf fact.value :key)) (key-holder name))))
-                         (cond ((null holder) fact)
-                               ;; The same id merges by itself; another's key is spent here.
-                               (t (let ((same (equal (fact-id holder) fact.id)))
-                                    (unless same (pushnew holder spent))
-                                    (fact-with fact (and (not same)
-                                                         (format nil "~a, ~a" fact.source (fact-source holder)))
-                                               :key (getf (fact-value holder) :key))))))
-                       facts))))
+  (let ((keys (make-hash-table :test #'equal)))
+    (dolist (fact facts)
+      (when (getf fact.value :key)
+        (alexandria:ensure-gethash (getf fact.value :env) keys fact)))
+    (flet ((join (fact &aux (name (getf fact.value :key-env))
+                            (holder (and name (null (getf fact.value :key)) (gethash name keys))))
+             (if holder
+                 (let ((other (not (equal (fact-id holder) fact.id))))
+                   ;; Another id's key is spent here. The same id merges by itself.
+                   (when other (pushnew holder spent))
+                   (fact-with fact (and other (format nil "~a, ~a" fact.source (fact-source holder)))
+                              :key (getf (fact-value holder) :key)))
+                 fact)))
+      (remove-if (lambda (fact) (member fact spent)) (mapcar #'join facts)))))
 
 (defun homed-model-facts (plan)
   "The plan's :MODEL facts, a pick that names the provider one endpoint of its
 world was moved off (PROVIDER-FACT) naming the id that endpoint landed under."
-  (let ((moved (loop for fact in (plan-facts plan :provider)
-                     when (getf fact.value :claimed)
-                       collect (list fact.world (getf fact.value :claimed) fact.id))))
-    (mapcar (lambda (fact &aux (to (remove-duplicates
-                                    (loop for (world claimed id) in moved
-                                          when (and (equal world fact.world)
-                                                    (equal claimed (getf fact.value :provider)))
-                                            collect id)
-                                    :test #'equal)))
-              (if (and to (null (rest to))) (fact-with fact nil :provider (first to)) fact))
-            (plan-facts plan :model))))
+  (let ((moved (make-hash-table :test #'equal)))
+    (dolist (fact (plan-facts plan :provider))
+      (nlk:when-let (claimed (getf fact.value :claimed))
+        (pushnew fact.id (gethash (cons fact.world claimed) moved) :test #'equal)))
+    (loop for fact in (plan-facts plan :model)
+          for to = (gethash (cons fact.world (getf fact.value :provider)) moved)
+          collect (if (and to (null (rest to))) (fact-with fact nil :provider (first to)) fact))))
 
 (defun plan-providers (plan &aux (landed '()))
   ;; A box with no catalog cache yet: the plan needs its rows, so wait on the fetch.
@@ -253,8 +242,7 @@ world was moved off (PROVIDER-FACT) naming the id that endpoint landed under."
     (nlk:when-let (fetch (nle::refresh-models-catalog))
       (ignore-errors (bt2:join-thread fetch))))
   ;; One entry per id, newest world first, the halves a home splits (endpoint, key) rejoined.
-  (dolist (fact (merged-facts plan :provider :fill '(:key :key-env :base :sdk :models)
-                                   :facts (joined-provider-facts plan)))
+  (dolist (fact (merged-facts (joined-provider-facts plan) :fill '(:key :key-env :base :sdk :models)))
     (destructuring-bind (&key id key key-env base sdk models &allow-other-keys) fact.value
       ;; A named environment variable is a key only while that variable is
       ;; actually set here: the name alone moves nothing.
@@ -290,13 +278,13 @@ world was moved off (PROVIDER-FACT) naming the id that endpoint landed under."
                          :destination (format nil "auth.json api_keys.~a" id)
                          :action (lambda () (nle::save-provider-api-key id key)))))))))
   ;; The grants that stay behind, so the operator knows what to connect again.
-  (dolist (fact (remove-duplicates (plan-facts plan :oauth) :key #'fact-id :test #'equal :from-end t))
+  (dolist (fact (plan-facts plan :oauth #'fact-id))
     (add-item plan "providers" "skipped" :fact fact
               :reason (format nil "an OAuth grant of ~a's own client; connect ~a again in /setup"
                               fact.world fact.id)))
   (plan-default-model plan landed))
 
-(defun placed-model-facts (plan landed)
+(defun placed-model-facts (plan landed &aux (providers (plan-facts plan :provider)) (ids (reverse landed)))
   "The plan's :MODEL facts (HOMED-MODEL-FACTS), a pick that names no provider
 placed on the one provider of LANDED that serves it -- its catalog, or the
 home's own list for it -- under the id that provider serves it by, the name
@@ -309,12 +297,12 @@ one kept as :SERVING."
            (or (catalog-model-id id name)
                (and (some (lambda (fact) (and (equal id fact.id)
                                               (member name (getf fact.value :models) :test #'equal)))
-                          (plan-facts plan :provider))
+                          providers)
                     name))))
     (mapcar (lambda (fact &aux (name (getf fact.value :model)))
               (if (getf fact.value :provider)
                   fact
-                  (let ((serving (loop for id in (reverse landed)
+                  (let ((serving (loop for id in ids
                                        for model = (served id name)
                                        when model collect (cons id model))))
                     (if (and serving (null (rest serving)))
@@ -322,6 +310,11 @@ one kept as :SERVING."
                                             :written name)
                         (fact-with fact nil :serving (mapcar #'car serving))))))
             (homed-model-facts plan))))
+
+(defun add-model-usage (tally fact)
+  "Add one world's counts to TALLY, whether grouped by model or by model and key."
+  (dolist (key '(:score :tokens :days))
+    (incf (getf tally key) (getf fact.value key))))
 
 (defun tallied-model-facts (plan landed &aux (keyed (plan-facts plan :provider))
                                              (signed (mapcar #'fact-world (plan-facts plan :oauth)))
@@ -337,7 +330,7 @@ organism holds, as :MODEL facts on the id that key is under, the tally as
   ;; plan's tokens stay with Claude Code: they never pick a model to bill to
   ;; a key, Claude Code's own refused one or a plugin's.
   (dolist (fact (plan-facts plan :tally))
-    (destructuring-bind (&key provider model score tokens days last effort &allow-other-keys) fact.value
+    (destructuring-bind (&key provider model last effort &allow-other-keys) fact.value
       (let* ((ids (unless (and (null provider) (member fact.world signed :test #'equal))
                     (remove-duplicates
                      (loop for any in keyed
@@ -351,30 +344,27 @@ organism holds, as :MODEL facts on the id that key is under, the tally as
              (id (and ids (null (rest ids)) (first ids))))
         (when (and id (or (member id landed :test #'equal) (auth-key-present-p id)))
           (let* ((name (or (catalog-model-id id model) model))
-                 (held (gethash (cons id name) picks)))
-            (if held
-                ;; the same model on the same key, run from two worlds
-                (destructuring-bind (&key ((:score s)) ((:tokens n)) ((:days d)) ((:last l)) ((:effort e)) worlds)
-                    (getf held :tally)
-                  (setf (getf held :tally)
-                        (list :score (+ s score) :tokens (+ n tokens) :days (+ d days) :last (max l last)
-                              :effort (or e effort) :worlds (append worlds (list fact.world)))))
-                (setf (gethash (cons id name) picks)
-                      (list :model name :provider id :source fact.source :world fact.world
-                            :tally (list :score score :tokens tokens :days days :last last
-                                         :effort effort :worlds (list fact.world))))))))))
-  (mapcar (lambda (pick)
-            (destructuring-bind (&key model provider source world tally) pick
-              (make-fact :kind :model :id model :world world :source source
-                         :value (list :model model :provider provider :tally tally))))
-          (sort (loop for pick being the hash-values of picks collect pick)
-                #'> :key (lambda (pick) (getf (getf pick :tally) :score)))))
+                 (held (alexandria:ensure-gethash (cons id name) picks
+                         (make-fact :kind :model :id name :world fact.world :source fact.source
+                                    :value (list :model name :provider id
+                                                 :tally (list :score 0 :tokens 0 :days 0 :last last
+                                                              :effort nil :worlds nil)))))
+                 (tally (getf (fact-value held) :tally)))
+            (add-model-usage tally fact)
+            (setf (getf tally :last) (max last (getf tally :last))
+                  (getf tally :effort) (or (getf tally :effort) effort))
+            (push fact.world (getf tally :worlds)))))))
+  (sort (loop for fact being the hash-values of picks
+              for tally = (getf fact.value :tally)
+              do (setf (getf tally :worlds) (nreverse (getf tally :worlds)))
+              collect fact)
+        #'> :key (lambda (fact) (getf (getf fact.value :tally) :score))))
 
 (defun model-key (name)
   "NAME as models compare across providers: no provider prefix, no `[1m]'
 or `@default' tail, dots as dashes, lowercase."
   (let* ((name (subseq name (1+ (or (position #\/ name :from-end t) -1))))
-         (name (subseq name 0 (or (position-if (lambda (ch) (member ch '(#\[ #\@))) name) (length name)))))
+         (name (subseq name 0 (position-if (lambda (ch) (member ch '(#\[ #\@))) name))))
     (substitute #\- #\. (string-downcase name))))
 
 (defun served-model-id (plan id name &aux (key (model-key name)))
@@ -396,12 +386,11 @@ the providers this import lands that serve it. Else NIL."
   ;; The default is deepseek, and the closing block says where Opus can run
   ;; here and that it bills per token.
   (dolist (fact (plan-facts plan :tally))
-    (destructuring-bind (&key model score tokens days &allow-other-keys) fact.value
-      (let ((held (alexandria:ensure-gethash (model-key model) scores
-                    (list :model model :score 0 :tokens 0 :days 0 :worlds '()))))
-        (loop for (key n) on (list :score score :tokens tokens :days days) by #'cddr
-              do (incf (getf held key) n))
-        (pushnew fact.world (getf held :worlds) :test #'equal))))
+    (let* ((model (getf fact.value :model))
+           (held (alexandria:ensure-gethash (model-key model) scores
+                   (list :model model :score 0 :tokens 0 :days 0 :worlds '()))))
+      (add-model-usage held fact)
+      (pushnew fact.world (getf held :worlds) :test #'equal)))
   (let ((top (first (sort (loop for held being the hash-values of scores collect held)
                           #'> :key (lambda (held) (getf held :score)))))
         (picked (gethash (model-key (getf (fact-value pick) :model)) scores)))
@@ -429,8 +418,9 @@ the providers this import lands that serve it. Else NIL."
   (nlk:if-let (row (nlk:find-agent-world world)) (nlk:agent-world-label row) world))
 
 (defun plan-default-model (plan landed)
-  (let* ((facts (sort (placed-model-facts plan landed)
-                      #'< :key (lambda (fact) (or (getf fact.value :depth) 99))))
+  (let* ((placed (placed-model-facts plan landed))
+         (any (first placed))
+         (facts (sort placed #'< :key (lambda (fact) (or (getf fact.value :depth) 99))))
          ;; The model the homes ran most, lately, on a key that lands here;
          ;; else the shallowest pick of the newest home whose provider the
          ;; plan can actually reach.
@@ -449,7 +439,7 @@ the providers this import lands that serve it. Else NIL."
     (destructuring-bind (&key provider model written tally &allow-other-keys) (and fact fact.value)
       (cond
         ((null fact)
-         (nlk:when-let (any (first (placed-model-facts plan landed)))
+         (when any
            (destructuring-bind (&key model provider serving &allow-other-keys) any.value
              (add-item plan "providers" "skipped" :fact any :destination "general.default_model"
                        :reason (if provider
@@ -512,9 +502,7 @@ the providers this import lands that serve it. Else NIL."
   ;; voice the chat bots speak in (channels/kit/soul.lisp), which no terminal
   ;; session reads and a bot refuses whole past the harness budget. Each
   ;; file is held to its reader's own limit.
-  (let ((facts (remove-duplicates (plan-facts plan :instructions)
-                                  :key (lambda (fact) (getf fact.value :hash))
-                                  :test #'equal :from-end t)))
+  (let ((facts (plan-facts plan :instructions (lambda (fact) (getf fact.value :hash)))))
     (loop for (name . keys)
             in `(("AGENTS.md" :what "rules every session reads" :reader "a session"
                               :limit ,nle::+instructions-byte-limit+ :measure ,#'nlk:utf-8-size)
@@ -594,14 +582,15 @@ own voice lands only under --overwrite, in its place."
         (dolist (fact facts)
           (let* ((heading (rules-heading fact))
                  (body (string-trim '(#\Newline #\Return) (getf fact.value :text)))
-                 (section (cons heading (format nil "~a~%~%~a" heading body)))
+                 (section (format nil "~a~%~%~a" heading body))
                  (old (cdr (assoc heading pieces :test #'equal)))
                  ;; The operator's own voice, which this one would speak beside.
                  (mine (and persona (not old) (cdr (assoc nil pieces))))
                  (landed (lambda (pieces)
                            (nlk::put-in-place (if mine (remove nil pieces :key #'car) pieces)
-                                              heading (cdr section) #'equal)))
-                 (size (funcall measure (rules-text (funcall landed pieces)))))
+                                              heading section #'equal)))
+                 (next (funcall landed pieces))
+                 (size (funcall measure (rules-text next))))
             (multiple-value-bind (status reason)
                 (cond
                   ((some (lambda (piece) (cl:search (plain body) (plain (cdr piece)))) pieces)
@@ -624,7 +613,7 @@ own voice lands only under --overwrite, in its place."
                                        (shown destination) (nlk:size-text size) (nlk:size-text limit) reader
                                        (read-from fact) (again fact)))))
                   (t
-                   (setf pieces (funcall landed pieces))
+                   (setf pieces next)
                    (values "imported"
                            (format nil "~a; ~a `~a'~@[ (it was ~a)~]; with it ~a is ~a of the ~a ~a reads"
                                    what (cond (old "replaced its own section")
@@ -761,36 +750,29 @@ skip when this organism keeps NAME already and the plan does not overwrite."
         (t (add-item plan kind "imported" :fact fact :destination name :reason reason
                      :keep (cons text (alexandria:remove-from-plist keys :reason))))))
 
-(defun plan-memory (plan &aux (hot (let ((table (make-hash-table :test #'equalp)))
-                                     (dolist (fact (plan-facts plan :hot) table)
-                                       (setf (gethash fact.id table) t))))
-                              (seen (make-hash-table :test #'equal)))
-  "Each remembered entry a home holds, as a define-memory: its name, or a
-digest of it for an entry that names none; its description, type, project
-and sources; the dates and the body as its prose. A second entry of one
-name -- a user's and a project's memory both called so -- is a conflict the
-report names, never a silent drop."
-  ;; Each entry's text is made on eight lanes, its item added in turn: one
-  ;; by one.
+(defun plan-definitions (plan kind rows build)
+  "Build the text of each new definition in parallel; report entries and
+conflicts in home order. ROWS hold (FACT NAME PRIOR-SOURCE)."
+  (flet ((prepare (row) (unless (third row) (funcall build row))))
+    (loop for (fact name prior) in rows for entry in (nlk:parallel-map #'prepare rows)
+          do (cond ((not prior) (apply #'plan-keep plan kind fact name entry))
+                   ((equal kind "memory")
+                    (add-item plan kind "conflict" :fact fact :destination name
+                              :reason (format nil "a memory named ~a came from ~a first; rename one by hand"
+                                              name prior)))
+                   (t (add-item plan kind "conflict" :fact fact
+                                :reason (format nil "a skill named ~a came from ~a first" name prior)))))))
+
+(defun plan-memory (plan &aux (hot (make-hash-table :test #'equalp)) (seen (make-hash-table :test #'equal)))
+  "A second named memory conflicts; unnamed duplicates share a digest and land once."
+  (dolist (fact (plan-facts plan :hot)) (setf (gethash fact.id hot) t))
   (let ((rows (loop for fact in (plan-facts plan :memory)
-                    for name = (string-downcase (or (getf fact.value :name) fact.id))
-                    when (cond ((null (gethash name seen))
-                                (setf (gethash name seen) fact.source)
-                                (list fact name))
-                               ;; an unnamed entry is named by its digest: the same text twice is one entry
-                               ((getf fact.value :name)
-                                (list fact name (gethash name seen))))
-                      collect it)))
-    (loop for (fact name first) in rows
-          for entry in (nlk:parallel-map (lambda (row)
-                                           (and (null (third row))
-                                                (memory-entry (first row) (second row) hot)))
-                                         rows)
-          do (if first
-                 (add-item plan "memory" "conflict" :fact fact :destination name
-                           :reason (format nil "a memory named ~a came from ~a first; rename one by hand"
-                                           name first))
-                 (apply #'plan-keep plan "memory" fact name entry)))))
+                    for explicit = (getf fact.value :name)
+                    for name = (string-downcase (or explicit fact.id))
+                    for prior = (gethash name seen)
+                    unless prior do (setf (gethash name seen) fact.source)
+                    when (or explicit (not prior)) collect (list fact name prior))))
+    (plan-definitions plan "memory" rows (lambda (row) (memory-entry (first row) (second row) hot)))))
 
 (defun memory-entry (fact name hot &aux (value fact.value))
   "FACT, a remembered entry, as the define-memory NAME: (TEXT . KEYS) for
@@ -829,28 +811,18 @@ PLAN-KEEP, HOT the names a home's hot index lists."
        (probe-file (format nil "~a/.git" root))
        root))
 
-(defun plan-skills (plan &aux (seen (make-hash-table :test #'equal))
-                              (used (mapcar (lambda (fact) (getf fact.value :name))
-                                            (plan-facts plan :usage))))
-  "Each skill a home holds: linked, each library of them one link read where
-it is (PLAN-SKILL-LINKS), or where LINKED-SKILL-P says no link can hold it,
-converted -- a prose define-skill, SKILL.md's description its docstring, its other
-frontmatter and its procedure the prose, a small text file beside it
-carried along and anything else named."
-  ;; Each skill's text is made on eight lanes, its item added in turn, as a
-  ;; memory's is (PLAN-MEMORY).
-  (let* ((rows (loop for fact in (plan-facts plan :skill)
-                     collect (list fact (shiftf (gethash fact.id seen) (or (gethash fact.id seen) fact.world)))))
-         (linked (remove-if-not (lambda (row) (linked-skill-p plan (first row))) rows))
-         (rows (remove-if (lambda (row) (member row linked :test #'eq)) rows)))
-    (plan-skill-links plan (mapcar #'first linked))
-    (loop for (fact first) in rows
-          for entry in (nlk:parallel-map (lambda (row) (and (null (second row)) (skill-entry (first row) used)))
-                                         rows)
-          do (if first
-                 (add-item plan "skills" "conflict" :fact fact
-                           :reason (format nil "a skill named ~a came from ~a first" fact.id first))
-                 (apply #'plan-keep plan "skills" fact fact.id entry)))))
+(defun plan-skills (plan &aux (seen (make-hash-table :test #'equal)) linked rows
+                               (used (loop for fact in (plan-facts plan :usage) collect (getf fact.value :name))))
+  "Link whole libraries first. Skills that cannot be linked become prose
+definitions. Even a linked skill reserves its name against later copies."
+  (dolist (fact (plan-facts plan :skill))
+    (let ((prior (gethash fact.id seen)))
+      (unless prior (setf (gethash fact.id seen) fact.world))
+      (if (linked-skill-p plan fact)
+          (push fact linked)
+          (push (list fact fact.id prior) rows))))
+  (plan-skill-links plan (nreverse linked))
+  (plan-definitions plan "skills" (nreverse rows) (lambda (row) (skill-entry (first row) used))))
 
 (defun skill-entry (fact used &aux (name fact.id) (directory (getf fact.value :directory)))
   "FACT, a skill, as the prose define-skill of its name: (TEXT . KEYS) for
@@ -981,8 +953,7 @@ removed -- a repository source taken back (REMOVE-SOURCE). => their names."
             collect (prog1 (nlk:folder-name link)
                       (sb-posix:unlink (string-right-trim "/" (sb-ext:native-namestring link)))))))
 
-(defun plan-skill-links (plan facts &aux (libraries '())
-                                         (cell (nlk::knowledge-directory +linked-skills-cell+)))
+(defun plan-skill-links (plan facts &aux (cell (nlk::knowledge-directory +linked-skills-cell+)))
   "Each library FACTS, skills, sit in, as one item linking it into the
 linked-skills cell: skipped when it is linked already, a conflict when its
 name is taken by a folder or, unless the plan overwrites, by a link reaching
@@ -990,16 +961,13 @@ another. A copy an earlier import made of a skill it links is forgotten, so
 the link is what the index reads; a definition of the name kept here from
 anywhere else stays -- the index reads it in place of the link -- and the
 item says so, until --overwrite forgets it too."
-  (dolist (fact facts)
-    (let* ((library (skill-library plan (getf fact.value :directory)))
-           (entry (assoc library libraries :test #'equal)))
-      (if entry (push fact (cdr entry)) (push (list library fact) libraries))))
-  (loop for (library . facts) in (nreverse libraries)
+  (loop with library-of = (lambda (fact) (skill-library plan (getf fact.value :directory)))
+        for (library . facts) in (nlk::ordered-groups facts library-of)
         for name = (library-link-name library)
         for link = (merge-pathnames name cell)
         for linked = (equal (linked-library link) library)
-        for world = (fact-world (first (last facts)))
-        for held = (nlk:distinct (loop for fact in (reverse facts)
+        for world = (fact-world (first facts))
+        for held = (nlk:distinct (loop for fact in facts
                                        when (defined-here fact.id) collect (string-downcase fact.id)))
         ;; A copy an earlier import made of this very skill is replaced by
         ;; the link; a definition of the name from anywhere else wins until
@@ -1010,7 +978,7 @@ item says so, until --overwrite forgets it too."
         for note = (and own (not plan.overwrite)
                         (format nil "~{~a~^, ~} kept here win~:[s~;~] (--overwrite replaces ~:*~:[it~;them~])"
                                 own (rest own)))
-        for keys = (list :fact (first (last facts))
+        for keys = (list :fact (first facts)
                          :source (nlk:home-abbreviated (uiop:native-namestring library))
                          :destination (format nil "~a/~a" +linked-skills-cell+ name)
                          :detail (list :skills (length facts)))
@@ -1259,24 +1227,18 @@ adapter restarted so it reads the section as written."
   "How the facts of one bot are one: its token and its manners live apart, and
 its allowlist is every list that names it.")
 
-(defun bot-groups (plan &aux (groups '()))
+(defun bot-groups (plan)
   "The plan's :CHANNEL facts as bots, newest first, each a list of one bot's
 facts. One home's are one bot's -- its token in an environment file, its manners
 in a config -- and homes that hold the same token are one bot; a home with
 another token is another, and a home with no token is its own."
-  (dolist (home (plan-homes plan))
-    (dolist (fact (apply #'merged-facts plan :channel
-                         :facts (remove :channel home.facts :key #'fact-kind :test-not #'eq)
-                         +bot-merge+))
-      (nlk:if-let (group (and (getf fact.value :token)
-                              (find-if (lambda (group &aux (other (first group)))
-                                         (and (equal fact.id (fact-id other))
-                                              (equal (getf fact.value :token)
-                                                     (getf (fact-value other) :token))))
-                                       groups)))
-        (nconc group (list fact))
-        (push (list fact) groups))))
-  (nreverse groups))
+  (flet ((bot-key (fact &aux (token (getf fact.value :token)))
+           ;; A tokenless fact is its own key, never a shared NIL identity.
+           (if token (cons fact.id token) fact)))
+    (let ((bots (loop for home in (plan-homes plan)
+                      for channels = (remove :channel home.facts :key #'fact-kind :test-not #'eq)
+                      append (apply #'merged-facts channels +bot-merge+))))
+      (mapcar #'cdr (nlk::ordered-groups bots #'bot-key)))))
 
 (defun plan-channels (plan &aux (mark plan.items) (kept '()))
   ;; One section per bot. Two bots of one platform are two people's and the
@@ -1324,9 +1286,7 @@ another token is another, and a home with no token is its own."
 
 (defun plan-cron (plan)
   (flet ((cron (verb &rest arguments) (apply #'uiop:symbol-call "NODECODE-CRON" verb arguments)))
-    (dolist (fact (remove-duplicates (plan-facts plan :cron)
-                                     :key (lambda (fact) (getf fact.value :name))
-                                     :test #'equal :from-end t))
+    (dolist (fact (plan-facts plan :cron (lambda (fact) (getf fact.value :name))))
       (destructuring-bind (&key name schedule prompt model enabled &allow-other-keys) fact.value
         (cond ((null prompt)
                (add-item plan "cron" "skipped" :fact fact

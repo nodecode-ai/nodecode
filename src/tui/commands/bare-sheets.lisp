@@ -33,83 +33,69 @@
           when (and provider id) collect (list provider id) into pairs
           finally (return (subseq pairs 0 (min +room-frequent-models+ (length pairs)))))))
 
-(defun room-model-rows (key head pairs in-use)
-  "PAIRS, (PROVIDER MODEL) lists, as rows keyed KEY whose Enter runs HEAD with
-the pair after it, IN-USE's pair marked."
-  (loop for (provider id) in (remove-duplicates pairs :test #'equalp :from-end t)
-        for here = (equalp (list provider id) in-use)
-        collect (list* :key key
-                       (run-row id (format nil "~a ~a ~a" head provider id)
-                                :detail (format nil "~:[~;in use · ~]~a" here provider)
-                                :mark (if here "●" "") :mark-tone :accent))))
+(defparameter +model-choice-tabs+
+  '((:label "Main" :value "main") (:label "Auxiliary" :value "aux") (:label "Decider" :value "decider"))
+  "The shared /models tabs. Only the terminal adds a Backup editor.")
 
-(defun room-provider-rows (key head)
-  "One row keyed KEY a provider the catalog lists models for here, its models
-the picks it offers, each running HEAD with the provider and the model after
-it; the row's own Enter says that provider's ids."
-  (let ((providers (ignore-errors (models)))
-        (rows (ignore-errors (models-catalog-picker-rows))))
-    (loop for (provider . count) in providers
-          for ids = (loop for row in rows
-                          for value = (picker-row-value row)
-                          when (and (consp value) (stringp (first value))
-                                    (string-equal (first value) provider))
-                            collect (second value))
-          when (plusp count)
-          collect (list :key key :label provider
-                        :detail (format nil "~d model~:p" count)
-                        :run (list :enter (format nil "/models list ~a" provider))
-                        :options (loop for id in (subseq ids 0 (min +room-model-picks+ (length ids)))
-                                       collect (run-row id (format nil "~a ~a ~a" head provider id)))))))
+(defun models-decider-picks (current &key show-local)
+  "Decider choices as (ACTIVE ACTION LABEL DETAIL), with None last. The
+terminal also distinguishes addresses on the operator's own machine."
+  (loop for row in (append (decider-choices) '(nil))
+        for id = (getf row :id)
+        for active = (equalp id current)
+        for base = (getf row :base)
+        for detail = (if row
+                         (format nil "~a · ~:[~;local · ~]~a" (getf row :model)
+                                 (and show-local (local-endpoint-p base)) (decider-address base))
+                         "nothing decides")
+        collect (list active (list :decider id) (getf row :name "None")
+                      (format nil "~:[~;in use · ~]~a" active detail))))
+
+(defun room-model-rows (key head in-use frequent providers)
+  "A model tab: current and frequent shortcuts, provider menus and free entry.
+Main and Auxiliary share the same catalog but run different commands."
+  (flet ((pick (provider id) (format nil "~a ~a ~a" head provider id)))
+    (append
+     (loop for pair in (remove-duplicates (if in-use (cons in-use frequent) frequent)
+                                          :test #'equalp :from-end t)
+           for (provider id) = pair
+           for here = (equalp pair in-use)
+           collect (run-row id (pick provider id) :key key
+                            :detail (format nil "~:[~;in use · ~]~a" here provider)
+                            :mark (if here "●" "") :mark-tone :accent))
+     (loop for (provider . ids) in providers when ids
+           collect (list :key key :label provider :detail (format nil "~d model~:p" (length ids))
+                         :run (list :enter (format nil "/models list ~a" provider))
+                         :options (loop for id in ids repeat +room-model-picks+
+                                        collect (run-row id (pick provider id)))))
+     (list (ask-row "Another model" "Model" head :key key
+                    :detail "any model a provider here serves"
+                    :placeholder "its id, or its provider and id" :verb "switch")))))
 
 (defun models-room-dialog (session-id)
-  "/models typed alone in a room or the web page: Main, the model SESSION-ID
-runs on and new sessions start on; Auxiliary, the model naming, recaps and
-summaries run on; Decider, the model judgments run on -- the shell's tabs,
-each the frequently used models, every provider's own, and a field for any
-other."
+  "/models in a room or on the web: the session's model, the model for
+naming, recaps and summaries, and the one that makes judgments."
   (bind (((provider id) (gateway-target session-id))
          ((aux-provider aux-id _ aux-configured) (auxiliary-model))
          (decider (decider-model))
          (frequent (room-frequent-models))
-         (main-in (list provider id))
+         (providers (ignore-errors (models-provider-groups)))
          (aux-in (and aux-configured (list aux-provider aux-id))))
     (list-dialog
      :title "Models"
      :summary (format nil "Main ~a/~a · auxiliary ~:[same as main~;~:*~a~] · decider ~:[none~;~:*~a~]"
                       provider id (and aux-in (format nil "~{~a/~a~}" aux-in)) decider)
-     :searchable t :search-placeholder "Search models"
-     :tabs (list (list :label "Main" :value "main")
-                 (list :label "Auxiliary" :value "aux")
-                 (list :label "Decider" :value "decider"))
+     :searchable t :search-placeholder "Search models" :tabs +model-choice-tabs+
      :rows (append
-            (room-model-rows "main" "/models" (cons main-in frequent) main-in)
-            (room-provider-rows "main" "/models")
-            (list (list* :key "main"
-                         (ask-row "Another model" "Model" "/models"
-                                  :detail "any model a provider here serves"
-                                  :placeholder "its id, or its provider and id" :verb "switch")))
-            (list (list* :key "aux"
-                         (run-row "Same as main" "/models aux default"
-                                  :detail (format nil "~:[~;in use · ~]each session's own model" (null aux-in))
-                                  :mark (if aux-in "" "●") :mark-tone :accent)))
-            (room-model-rows "aux" "/models aux" (append (and aux-in (list aux-in)) frequent) aux-in)
-            (room-provider-rows "aux" "/models aux")
-            (list (list* :key "aux"
-                         (ask-row "Another model" "Model" "/models aux"
-                                  :detail "any model a provider here serves"
-                                  :placeholder "its id, or its provider and id" :verb "switch")))
-            (loop for row in (decider-choices)
-                  for here = (equalp (getf row :id) decider)
-                  collect (list* :key "decider"
-                                 (run-row (getf row :name) (format nil "/models decider ~a" (getf row :id))
-                                          :detail (format nil "~:[~;in use · ~]~a · ~a" here (getf row :model)
-                                                          (decider-address (getf row :base)))
-                                          :mark (if here "●" "") :mark-tone :accent)))
-            (list (list* :key "decider"
-                         (run-row "None" "/models decider none"
-                                  :detail (format nil "~:[~;in use · ~]nothing decides" (null decider))
-                                  :mark (if decider "" "●") :mark-tone :accent)))))))
+            (room-model-rows "main" "/models" (list provider id) frequent providers)
+            (list (run-row "Same as main" "/models aux default" :key "aux"
+                           :detail (format nil "~:[~;in use · ~]each session's own model" (null aux-in))
+                           :mark (if aux-in "" "●") :mark-tone :accent))
+            (room-model-rows "aux" "/models aux" aux-in frequent providers)
+            (loop for (active action label detail) in (models-decider-picks decider)
+                  collect (run-row label (format nil "/models decider ~a" (or (second action) "none"))
+                                   :key "decider" :detail detail
+                                   :mark (if active "●" "") :mark-tone :accent))))))
 
 (define-bare-dialog "models" (session-id model)
   (unless model (models-room-dialog session-id)))

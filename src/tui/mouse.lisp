@@ -217,11 +217,13 @@ marks nothing."
       (when (<= top (car anchor) bottom)
         (reading-order (clamp anchor) (clamp cell))))))
 
+(defun cell-before-p (a b)
+  "Whether (ROW . COLUMN) cell A strictly precedes B in reading order."
+  (or (< (car a) (car b)) (and (= (car a) (car b)) (< (cdr a) (cdr b)))))
+
 (defun reading-order (a b)
   "A and B, (ROW . COLUMN) cells or points, as (EARLIER . LATER)."
-  (if (or (< (car a) (car b)) (and (= (car a) (car b)) (<= (cdr a) (cdr b))))
-      (cons a b)
-      (cons b a)))
+  (if (cell-before-p b a) (cons b a) (cons a b)))
 
 (defun mark-runs (mark lo hi left right)
   "=> ((ROW FIRST LAST) ...): MARK, ((R1 . C1) . (R2 . C2)), on rows LO..HI,
@@ -329,52 +331,34 @@ right-trimmed: the TEXT of a (TEXT EDGE JOINT) row SELECTION-ROWS-TEXT takes."
         (end (plain-column-index text (1+ to))))
     (string-right-trim " " (subseq text start (max start end)))))
 
-(defun frame-mark-rows (model selection &aux (plains (frame-plain-rows model))
-                                             (lines (chat-model-line-plain model)))
-  "SELECTION's rows of MODEL's last frame, from its plain lane, as
-SELECTION-ROWS-TEXT takes them: the mark's rows inside TRANSCRIPT-LANE, each
-cut to the lane's columns and at the mark's endpoints, and joined to the row
-above where the transcript line it shows goes on the one that row shows."
-  (when plains
-    (multiple-value-bind (top bottom left right) (transcript-lane model)
-      (bind (((_ _ _ top-pad) (transcript-band-metrics model)))
-        (loop with above = nil
-              for (row from to) in (mark-runs selection top (min bottom (1- (length plains))) left right)
-              for line = (band-window-row-index (chat-model-band model) (- row top top-pad))
-              collect (list (cut-marked-row
-                             (without-message-clock model row (without-gutter-marks (aref plains row)))
-                             from to)
-                            (= from left)
-                            (line-joint lines line above))
-              do (setf above line))))))
+(defun transcript-line-at-frame-row (model row)
+  "Transcript source at the 0-based frame ROW, excluding padding and spacers."
+  (let ((window (chat-model-band model)))
+    (band-window-row-index window (- row 3 (band-window-top-padding window)))))
 
-(defun span-mark-rows (model span &aux (plains (chat-model-line-plain model)))
-  "SPAN's rows (MARK-SPAN) off the transcript's own lines, as
-SELECTION-ROWS-TEXT takes them: every line between its ends, shown or
-scrolled out of the window, cut at the ends' columns."
-  (loop with above = nil
-        for (line from to) in (mark-runs span 0 (1- (length plains)) 0 (select-lane-end model))
-        collect (list (cut-marked-row
-                       (without-line-clock model line (without-gutter-marks (aref plains line)))
-                       from to)
-                      (zerop from)
-                      (line-joint plains line above))
-        do (setf above line)))
+(defun selection-line-words (model row plain &optional frame-p)
+  "Remove the gutter marks and timestamp without moving the text's columns."
+  (let ((text (without-gutter-marks plain)))
+    (if frame-p (without-message-clock model row text) (without-line-clock model row text))))
 
 (defun frame-selection-text (model &aux (selection (chat-model-selection model)))
-  "The marked transcript words of MODEL: the mark's rows cut at its
-endpoints (the release column inclusive), the gutter's marks and a message's
-clock left behind, right-trimmed, the gutter's indent they share taken off,
-and joined with newlines. A mark a drag laid is read off the transcript's
-own lines (MARK-SPAN), so it holds the lines a scroll took out of the
-window; any other off the last frame's plain lane."
-  ;; Only the transcript's words copy: the header, the composer, a panel,
-  ;; the band's inset and its rail are the shell's.
+  "Copy the inclusive mark inside the transcript lane, keeping wrap joins
+and indent. A drag retains the source rows that scrolled out of the frame."
   (when selection
-    (let ((span (mark-span model)))
-      (selection-rows-text (if span
-                               (span-mark-rows model span)
-                               (frame-mark-rows model selection))))))
+    (let* ((span (mark-span model))
+           (frame (unless span (frame-plain-rows model)))
+           (source (chat-model-line-plain model))
+           (plains (if span source frame)))
+      (multiple-value-bind (top bottom left right)
+          (if span (values 0 (1- (length source)) 0 (select-lane-end model)) (transcript-lane model))
+        (selection-rows-text
+         (loop with above = nil
+               for (row from to) in (mark-runs (or span selection) top (min bottom (1- (length plains)))
+                                              left right)
+               for line = (if span row (transcript-line-at-frame-row model row))
+               for text = (selection-line-words model row (aref plains row) (null span))
+               collect (list (cut-marked-row text from to) (= from left) (line-joint source line above))
+               do (setf above line)))))))
 
 ;;; A drag's mark is held on the transcript's lines, not on the screen: each
 ;;; end is a POINT -- (OWNER PLACE COLUMN LINE): the row that owns the line
@@ -420,23 +404,23 @@ below it the last shown line's end, and a band row no line stands on
 (padding, the spacer, an omission marker) the next line below it from its
 start, else the last above it to its end. NIL when no line is shown."
   (multiple-value-bind (top bottom left right) (transcript-lane model)
-    (let* ((window (chat-model-band model))
-           (top-pad (nth-value 3 (transcript-band-metrics model)))
-           (count (length (chat-model-line-plain model)))
+    (let* ((count (length (chat-model-line-plain model)))
            (end (- right left))
            (row (car cell))
            (column (- (max left (min right (cdr cell))) left)))
-      (flet ((line-at (r &aux (index (band-window-row-index window (- r top top-pad))))
+      (flet ((line-at (r &aux (index (transcript-line-at-frame-row model r)))
                (and index (< -1 index count) index)))
         (cond ((< row top) (setf row top column 0))
               ((> row bottom) (setf row bottom column end)))
         (let ((line (line-at row)))
           (unless line
             (loop for r from (1+ row) to bottom
-                  when (line-at r) do (setf line (line-at r) column 0) (return))
+                  for source = (line-at r)
+                  when source do (setf line source column 0) (return))
             (unless line
               (loop for r downfrom (1- row) to top
-                    when (line-at r) do (setf line (line-at r) column end) (return))))
+                    for source = (line-at r)
+                    when source do (setf line source column end) (return))))
           (and line (transcript-point model line column)))))))
 
 (defun mark-span (model &aux (mark (chat-model-selection model))
@@ -567,62 +551,52 @@ cell loop."
                                                                   +selection-overlay-alpha+)
                                                        nil profile)))))))))))
 
+(defun docked-panel-at-p (model y &key unpainted)
+  "Whether Y is on the painted docked panel, excluding the canvas gap.
+UNPAINTED also lets a dialog without a panel capture a press."
+  (when (chat-model-dialog model)
+    (multiple-value-bind (panel above) (docked-dialog-frame-rows model)
+      (if panel (<= (1+ above) y (+ above (1- panel))) unpainted))))
+
+(defun wheel-docked-list (model dialog y delta)
+  "Move the list by DELTA and land the selection under the pointer."
+  (when (dialog-list-selectable-p dialog)
+    (multiple-value-bind (body-row height) (dialog-body-row-at model y)
+      (let* ((rows (picker-visible-rows dialog))
+             (total (length rows))
+             (visible (min total (max 1 (or height (nth-value 1 (dialog-body-band model dialog)) 1))))
+             (offset (alexandria:clamp (+ dialog.view-offset delta) 0 (max 0 (- total visible)))))
+        (when (plusp total)
+          (setf dialog.view-offset offset)
+          (let* ((row (alexandria:clamp (or body-row (- dialog.selection offset)) 0 (1- visible)))
+                 (target (past-headings rows (+ offset row) 1)))
+            (unless (= target dialog.selection)
+              (setf dialog.selection target)
+              (picker-notify-highlight model dialog :instant t))))))))
+
+(defun wheel-composer-dropdown (model y delta)
+  "Scroll the dropdown over the footer; unlike arrows, the wheel stops at its ends."
+  (bind (((rows _ count) (composer-dropdown-geometry model))
+         (height (frame-height model))
+         (first (and rows (1+ (- height (if (shell-footer-p height) 3 2) rows)))))
+    (when (and rows (<= first y (+ first (1- rows))))
+      (setf (chat-model-slash-selection model)
+            (alexandria:clamp (+ (min (chat-model-slash-selection model) (1- count)) delta)
+                              0 (1- count)))
+      t)))
+
 (defun handle-mouse-wheel (model msg)
-  "One wheel notch, routed to what the pointer is on: the overlay under it — an
-open dialog's list, the composer dropdown — else the transcript, three rows per
-notch (the Zig transcript_mouse_wheel_rows) wherever the pointer sits, or the
-/term panel while its takeover owns the band."
+  "Give the wheel to the sheet, docked panel or dropdown before the transcript."
   (let* ((y (or msg.y 0))
          (delta (* (if (eq :up (nlt:mouse-wheel-direction msg)) -1 1)
                    (max 1 (or (nlt:mouse-wheel-count msg) 1))))
          (dialog (chat-model-dialog model)))
     (cond
-      ;; An open sheet takes the wheel whole: a notch on its window scrolls
-      ;; what it shows there, one anywhere else moves nothing behind it.
       ((sheet-dialog-p dialog)
        (multiple-value-bind (column row) (sheet-at model (or msg.x 0) y)
-         (when column
-           (funcall (sheet-dialog-wheel dialog) model dialog delta column row))))
-      ;; A notch on a painted row of the docked panel — the Zig
-      ;; pointInDialog test on the active dialog area. Rows are the whole
-      ;; test: the panel spans the frame's full width. It paints one row
-      ;; fewer than its area spans (its last row is the canvas gap the
-      ;; frame owns), which is exactly what DOCKED-DIALOG-FRAME-ROWS stacks.
-      ((and dialog
-            (multiple-value-bind (panel above) (docked-dialog-frame-rows model)
-              (and panel (<= (1+ above) y (+ above (1- panel))))))
-       (when (dialog-list-selectable-p dialog)
-         (multiple-value-bind (body-row height) (dialog-body-row-at model y)
-           ;; The window moves DELTA rows; the selection lands on the row under the pointer.
-           (let* ((total (length (picker-visible-rows dialog)))
-                  (visible (min total (max 1 (or height (nth-value 1 (dialog-body-band model dialog))
-                                                 1))))
-                  (offset (max 0 (min (+ dialog.view-offset delta) (max 0 (- total visible))))))
-             (when (plusp total)
-               (setf dialog.view-offset offset)
-               (let* ((row (if body-row
-                               (min body-row (1- visible))
-                               (max 0 (min (- dialog.selection offset) (1- visible)))))
-                      (target (past-headings (picker-visible-rows dialog)
-                                             (max 0 (min (+ offset row) (1- total))) 1)))
-                 (unless (= target dialog.selection)
-                   (setf dialog.selection target)
-                   (picker-notify-highlight model dialog :instant t))))))))
-      ;; A notch on the dropdown's panel: the last band above the shell
-      ;; tail (COMPOSE-FRAME stacks the composer, the dropdown, then the
-      ;; footer rows), so it is measured back from the frame's bottom and
-      ;; cannot drift with the transcript band.
-      ((bind (((rows _ count) (composer-dropdown-geometry model))
-              (height (frame-height model))
-              (first (and rows (1+ (- height (if (shell-footer-p height) 3 2) rows)))))
-         (when (and rows (<= first y (+ first (1- rows))))
-           ;; The selection moves DELTA rows, clamped at both ends (the Zig
-           ;; scrollComposerSuggestionBy: a scroll stops where :up/:down wrap).
-           (setf (chat-model-slash-selection model)
-                 (alexandria:clamp (+ (min (chat-model-slash-selection model) (1- count))
-                                      delta)
-                                   0 (1- count)))
-           t)))
+         (when column (funcall (sheet-dialog-wheel dialog) model dialog delta column row))))
+      ((docked-panel-at-p model y) (wheel-docked-list model dialog y delta))
+      ((wheel-composer-dropdown model y delta))
       (t (scroll-transcript model (if (minusp delta) :line-up :line-down) (* 3 (abs delta)))))))
 
 ;;; Model-keyed because one image can serve several shells, each with its own
@@ -661,254 +635,165 @@ the selection anchor and its drag flag."
   (forget-drag-edge model)
   (forget-composer-drag model))
 
-(defun handle-mouse-press (model msg &aux (x msg.x)
-                                          (y msg.y))
-  "The Zig press ladder over the frame: an open dialog's panel owns the
-press on its rows and the rows under it — the cell its scrollbar paints
-takes the grab, anywhere else there the press arms and the release confirms
-— and above it, as with no dialog open, the transcript's scrollbar, ✕
-arming, tool-card arming, link arming, prompt click-to-restore, and the
-selection anchor — a second left click on that cell within 400ms
-instead selects the word under the pointer."
-  ;; The anchor is a screen cell wherever the press lands, so a press on
-  ;; the header, the composer, the footer or a panel that moves is a drag,
-  ;; never a click; only one on the transcript's words marks anything
-  ;; (LANE-MARK), and the transcript's own affordances stay gated on its lane.
-  ;;
-  ;; No leg paints: the message that got here is folded in a batch the loop
-  ;; paints once, and the frame's overlay washes the mark at that paint.
-  ;;
-  ;; A left press is the pointer taking the transcript back from the keys:
-  ;; the keyboard selection closes, its mark with it, and the press goes on
-  ;; to do what it does.
-  (when (and (eq :left (nlt:mouse-event-button msg)) (transcript-select model))
-    (end-transcript-select model))
-  ;; A sheet's window is over everything, the toasts too, and takes the
-  ;; pointer whole: a click on it is its own, run on the release, and a press
-  ;; anywhere else but a toast does nothing, the shell behind it waiting as
-  ;; its keys do.
-  (when (and (sheet-dialog-p (chat-model-dialog model)) (sheet-at model x y))
-    (return-from handle-mouse-press t))
-  ;; A toast is over everything, an open dialog too: a press on one is its
-  ;; own — on the × it takes the toast down, anywhere else it does nothing —
-  ;; and reaches nothing under it.
-  (multiple-value-bind (toast part) (toast-at model x y)
-    (when toast
-      (when (and (eq part :close) (eq :left msg.button)) (close-toast model toast))
-      (return-from handle-mouse-press t)))
-  (when (sheet-dialog-p (chat-model-dialog model))
-    (return-from handle-mouse-press t))
-  ;; The frame above the panel stays the transcript's: a card toggles, a
-  ;; target opens, an exec stops while the keys stay the dialog's. No
-  ;; panel painted, the dialog keeps the whole frame.
-  (when (and (chat-model-dialog model)
-             (multiple-value-bind (panel above) (docked-dialog-frame-rows model)
-               (or (null panel) (<= (1+ above) y (+ above (1- panel))))))
-    ;; A click confirms the row it lands on by replaying Enter, so mouse
-    ;; and keyboard share one confirm path (the Zig handleActiveDialogHover
-    ;; press leg) — on RELEASE, not here: the press arms the selection
-    ;; anchor first, so a drag from a panel row confirms nothing (and marks
-    ;; nothing: the panel is the shell's) and only a click confirms.
-    (return-from handle-mouse-press
-      (when (eq :left (nlt:mouse-event-button msg))
-        (if-let (target (frame-target-at-position model x y))
-          ;; A tab's chip, a key's hint or a link on the panel arms as a
-          ;; target over the transcript does: the release on it with no drag
-          ;; between acts (HANDLE-MOUSE-RELEASE), a drag from it confirms nothing.
-          (setf (chat-model-pressed-link model) target
-                (chat-model-selection-anchor model) (frame-position model x y)
-                (chat-model-selection-dragged model) nil)
-          (multiple-value-bind (first height total visible) (dialog-scrollbar-metrics model)
-            (let ((track-row (and first (- y first))))
-              ;; The gutter is the bar's own cell and every column right of it:
-              ;; DOCKED-PANEL-ROW paints the bar between its two gaps with the right
-              ;; padding outside it, so the bar sits *DOCKED-PANEL-PAD-RIGHT* columns
-              ;; in from the frame's right edge — and those columns are the bar and
-              ;; panel fill, never a cell carrying a row's own text, so a press
-              ;; there takes nothing the pointer could have confirmed.
-              (multiple-value-bind (thumb-top thumb-height)
-                  (when (and track-row (<= 0 track-row (1- height))
-                             (>= x (- (frame-width model) *docked-panel-pad-right*)))
-                    (scrollbar-thumb height visible total
-                                     (picker-dialog-view-offset (chat-model-dialog model))
-                                     :round-fn #'ceiling :fits-nil t))
-                (if thumb-height
-                    ;; The painted bar owns its own cell: the grab is the gesture,
-                    ;; so no anchor arms here and the release confirms nothing.
-                    (grab-scrollbar model :dialog #'apply-dialog-scrollbar-track-row
-                                    track-row thumb-top thumb-height)
-                    ;; The anchor is FRAME-POSITION's (ROW . COLUMN) cell, the
-                    ;; shape the drag leg compares whole.
-                    (setf (chat-model-selection-anchor model) (frame-position model x y)
-                          (chat-model-selection-dragged model) nil)))))))))
-  (when (eq :left (nlt:mouse-event-button msg))
-    ;; A fresh press always discards a drag whose release was lost.
-    (setf (chat-model-scrollbar-drag model) nil)
-    (bind (((vp-height total y-offset) (transcript-band-metrics model)) (band-row (- y 4)))
-      (cond
-        ;; The scroll gutter over the band rows owns the press — still when
-        ;; nothing can scroll, so it never falls through into text selection.
-        ((transcript-rail-at-p model x y)
-         (let ((max-scroll (band-window-max-offset (chat-model-band model))))
-           (when (plusp max-scroll)
-             (multiple-value-call #'grab-scrollbar model :transcript #'apply-scrollbar-track-row
-               band-row (scrollbar-thumb vp-height vp-height (+ vp-height max-scroll) y-offset)))))
-        (t
-         (disarm-pointer model)
-         (setf (chat-model-selection model) nil)
-         ;; One mark at a time: a press anywhere takes the draft's away too.
-         (forget-editor-mark (chat-model-editor model))
-         (bind ((cell (frame-position model x y))
-                ((line column) (frame-transcript-position model x y))
-                (frame-target (frame-target-at-position model x y))
-                (row (and line (transcript-item-at-line model line)))
-                (home (and line (home-command-at-position model line column)))
-                (link (and line (link-at-position model line column)))
-                (stop (and line (band-stop-at model line column)))
-                (exec (and line (band-exec-at model line))))
-           (macrolet ((arm (place value)
-                        `(setf ,place ,value (chat-model-selection-anchor model) cell)))
-             (cond
-               (frame-target (arm (chat-model-pressed-link model) frame-target))
-               ;; The draft's own text: the caret goes where the press lands.
-               ((composer-press model cell))
-               ;; A running exec's ✕ arms its interrupt the way a target
-               ;; arms its open: the release on it with no drag between
-               ;; sends it.
-               (stop (arm (chat-model-pressed-stop model) stop))
-               ;; Anywhere else on an exec's lines arms its open or close,
-               ;; as a press on a card does: open, it shows all it wrote.
-               (exec (arm (chat-model-pressed-exec model) exec))
-               ;; A target under the pointer owns the press, inside a
-               ;; card or outside one: the glyphs it covers are the only
-               ;; ones whose click can mean `open this', and the whole
-               ;; rest of the row still toggles. It arms like a tool
-               ;; card — a release on it with no drag between opens it,
-               ;; a drag from it selects — and only the two schemes an
-               ;; opener answers for arm at all (OPENABLE-TARGET-P): a
-               ;; markdown link's target is the model's to write.
-               (home (arm (chat-model-pressed-link model) home))
-               ((or (openable-target-p link) (and (consp link) (eq :diff (first link))))
-                (arm (chat-model-pressed-link model) link))
-               ((and row (togglable-item-p model row))
-                ;; Don't toggle yet: arm a pending click so a drag from
-                ;; this cell selects text over the block instead. The
-                ;; toggle resolves on release.
-                (arm (chat-model-pressed-tool-row model) row))
-               ((restorable-prompt-p model row)
-                ;; Click-to-restore arms as a card does: the release on
-                ;; the prompt with no drag between opens the checkpoint
-                ;; picker (the Zig openCheckpointRestoreDialogForPrompt
-                ;; affordance), and a drag from it selects the prompt's
-                ;; words -- opening on the press left the operator's own
-                ;; text the one text no drag could copy.
-                (arm (chat-model-pressed-tool-row model) row))
-               (t
-                (if-let (word (and (note-left-press model (car cell) (cdr cell))
-                                   (word-selection-at model (car cell) (cdr cell))))
-                  (setf (chat-model-selection model) word
-                        (chat-model-selection-anchor model)
-                        (car word)
-                        (chat-model-selection-dragged model) t)
-                  (setf (chat-model-selection-anchor model) cell)))))))))))
+(defun clickable-transcript-item-p (model item)
+  "A card, disclosure or operator prompt that previews its click on hover."
+  (or (togglable-item-p model item) (restorable-prompt-p model item)))
 
-(defun handle-mouse-motion (model msg &aux (x msg.x) (y msg.y) (button msg.button))
-  "Drag legs (scrollbar, selection) while the button is held; hover state
-on pure motion. => whether anything a frame shows moved."
-  ;; Terminals report the pointer at every cell it crosses, and most
-  ;; crossings move nothing on screen -- the same mark, the same hovered
-  ;; card, the same picker row. Those folds are quiet (UPDATE's third value),
-  ;; so the loop paints no frame for them.
-  (let ((changed
+(defun grab-docked-scrollbar (model x y)
+  "Take the painted dialog bar and its right gutter, never a row hidden by it."
+  (when (>= x (- (frame-width model) *docked-panel-pad-right*))
+    (bind (((first height total visible) (dialog-scrollbar-metrics model))
+           (track-row (and first (- y first))))
+      (when (and track-row (< -1 track-row height))
+        (multiple-value-bind (top size)
+            (scrollbar-thumb height visible total (picker-dialog-view-offset (chat-model-dialog model))
+                             :round-fn #'ceiling :fits-nil t)
+          (when size
+            (grab-scrollbar model :dialog #'apply-dialog-scrollbar-track-row track-row top size)
+            t))))))
+
+(defun press-docked-panel (model x y)
+  "Arm a panel action for release, or let its scrollbar capture the drag."
+  (let ((target (frame-target-at-position model x y)))
+    (unless (and (null target) (grab-docked-scrollbar model x y))
+      (when target (setf (chat-model-pressed-link model) target))
+      (setf (chat-model-selection-anchor model) (frame-position model x y)
+            (chat-model-selection-dragged model) nil))))
+
+(defun press-transcript-rail (model y)
+  "The gutter owns a press even when the viewport cannot scroll."
+  (bind (((height _ offset) (transcript-band-metrics model))
+         (max-scroll (band-window-max-offset (chat-model-band model))))
+    (when (plusp max-scroll)
+      (multiple-value-call #'grab-scrollbar model :transcript #'apply-scrollbar-track-row
+        (- y 4) (scrollbar-thumb height height (+ height max-scroll) offset)))))
+
+(defun press-frame-content (model x y)
+  "One mark at a time. A drag from chrome still cancels a click, but only
+the transcript's lane or the draft's text can lay a mark."
+  (disarm-pointer model)
+  (setf (chat-model-selection model) nil)
+  (forget-editor-mark (chat-model-editor model))
+  (bind ((cell (frame-position model x y))
+         ((line column) (frame-transcript-position model x y))
+         (target (frame-target-at-position model x y)))
+    (cond
+      (target
+       (setf (chat-model-pressed-link model) target
+             (chat-model-selection-anchor model) cell))
+      ((composer-press model cell))
+      (t
+       (setf (chat-model-selection-anchor model) cell)
+       (bind ((stop (and line (band-stop-at model line column)))
+              (exec (and line (band-exec-at model line)))
+              (home (and line (home-command-at-position model line column)))
+              (link (and line (link-at-position model line column)))
+              (item (and line (transcript-item-at-line model line))))
          (cond
-           ((and (chat-model-scrollbar-drag model) (eq button :left))
-            ;; One slot, two bars: the surface the grab was taken on decides which
-            ;; window the pointer is dragging, and each bar clamps its own track.
-            (let ((drag (chat-model-scrollbar-drag model)))
-              (if (eq :dialog (car drag))
-                  (multiple-value-bind (first height) (dialog-scrollbar-metrics model)
-                    (when height
-                      (apply-dialog-scrollbar-track-row model (- y first) (cdr drag))))
-                  (apply-scrollbar-track-row
-                   model (max 0 (min (- y 4) (1- (transcript-band-metrics model)))) (cdr drag))))
-            t)
-           ((and (eq button :left) (composer-drag model))
-            (composer-drag-to model x y))
-           ((eq button :left)
-            (when-let (anchor (chat-model-selection-anchor model))
-              (let ((cell (frame-position model x y)))
-                ;; A press that has not left its cell is not yet a drag: a
-                ;; jittery click stays a click (the tool card still toggles,
-                ;; the dialog row still confirms), and the mark appears when
-                ;; the pointer actually moves. Clamped, so a drag past the
-                ;; frame's edge marks the nearest cell rather than stopping.
-                ;; The mark keeps its earlier endpoint first.
-                ;; The mark is the transcript's words the drag covers
-                ;; (LANE-MARK); one begun on the shell's chrome is still a
-                ;; drag, so its release confirms nothing, but marks nothing.
-                ;; Held past the band's first or last row, the drag scrolls
-                ;; the transcript under it and the mark follows (DRAG-SCROLL-
-                ;; STEP; the tick goes on scrolling while the pointer holds
-                ;; still), and the mark is held on the transcript's lines, so
-                ;; it keeps the rows that scroll out of the window.
-                (unless (equal anchor cell)
-                  (setf (chat-model-selection-dragged model) t)
-                  (note-drag-edge model x y)
-                  (let ((moved (extend-mark model anchor cell)))
-                    (or (drag-scroll-step model) moved))))))
-           ;; Nothing behind an open sheet hovers: its window is over it,
-           ;; and the pointer in it chooses what the sheet's HOVER says.
-           ((sheet-dialog-p (chat-model-dialog model))
-            (let ((sheet (chat-model-dialog model)))
-              (and (null button) sheet.hover
-                   (multiple-value-bind (column row) (sheet-at model x y)
-                     (and column (funcall sheet.hover model sheet column row))))))
-           ;; A toast under the pointer holds its five seconds and lifts its ground,
-           ;; and nothing under it hovers.
-           ((and (null button) (toast-at model x y))
-            (hover-toast model (toast-at model x y)))
-           ((null button)
-            ;; An open picker follows the pointer (the Zig hover_selectable
-            ;; dialogs): motion over an occupied body row pulls the selection
-            ;; there, and the highlight seam fires — the /themes live preview.
-            (let* ((left (hover-toast model nil))
-                   (dialog (chat-model-dialog model))
-                   (selection (and (picker-dialog-p dialog) dialog.selection)))
-              (if (dialog-apply-hover model y)
-                  (or (not (eql selection dialog.selection)) left)
-                  (multiple-value-bind (line column) (frame-transcript-position model x y)
-                    ;; The pointer highlights tool cards, groups, folded thoughts
-                    ;; and user prompts, and marks the one target it rests on: the
-                    ;; terminal has no cursor to change shape, so the span that would
-                    ;; answer a click underlines instead, and a reader can see the
-                    ;; gesture before spending it.
-                    (let* ((owner-line (or line (frame-transcript-position model x y t)))
-                           (item (and owner-line (transcript-item-at-line model owner-line)))
-                           (row (and item
-                                     (or (togglable-item-p model item)
-                                         (restorable-prompt-p model item))
-                                     item))
-                           (target (or (frame-target-at-position model x y)
-                                       (and line
-                                        (or (home-command-at-position model line column)
-                                            (if-let (stop (band-stop-at model line column))
-                                              (cons :stop stop)
-                                              (let ((uri (link-at-position model line column)))
-                                                (and (openable-target-p uri) uri))))))))
-                      (or (unless (and (eq row (chat-model-hover-row model))
-                                       (equal target (chat-model-hover-target model)))
-                            (setf (chat-model-hover-row model) row
-                                  (chat-model-hover-target model) target)
-                            (render-state model)
-                            t)
-                          left)))))))))
-    (let ((hover-changed (note-message-timestamp-hover model msg))
-          (rail-changed (let ((on (transcript-rail-at-p model x y)))
-                          (unless (eq on (chat-model-rail-hover model))
-                            (setf (chat-model-rail-hover model) on)
-                            ;; Only a painted rail shows the change.
-                            (plusp (band-window-max-offset (chat-model-band model)))))))
-      (or changed hover-changed rail-changed))))
+           (stop (setf (chat-model-pressed-stop model) stop))
+           (exec (setf (chat-model-pressed-exec model) exec))
+           (home (setf (chat-model-pressed-link model) home))
+           ((or (openable-target-p link) (and (consp link) (eq :diff (first link))))
+            (setf (chat-model-pressed-link model) link))
+           ((clickable-transcript-item-p model item)
+            (setf (chat-model-pressed-tool-row model) item))
+           ((note-left-press model (car cell) (cdr cell))
+            (when-let (word (word-selection-at model (car cell) (cdr cell)))
+              (setf (chat-model-selection model) word
+                    (chat-model-selection-anchor model) (car word)
+                    (chat-model-selection-dragged model) t)))))))))
+
+(defun handle-mouse-press (model msg &aux (x msg.x) (y msg.y)
+                                          (left (eq :left (nlt:mouse-event-button msg))))
+  "Ask the topmost surface first. A click arms a release, while a scrollbar
+takes the whole drag. A sheet blocks the frame but not an exposed toast."
+  (when (and left (transcript-select model)) (end-transcript-select model))
+  (cond
+    ((sheet-at model x y) t)
+    ((multiple-value-bind (toast part) (toast-at model x y)
+       (when toast
+         (when (and left (eq part :close)) (close-toast model toast))
+         t)))
+    ((sheet-dialog-p (chat-model-dialog model)) t)
+    ((not left) nil)
+    ((docked-panel-at-p model y :unpainted t) (press-docked-panel model x y))
+    (t
+     ;; A fresh frame press discards a drag whose release was lost.
+     (setf (chat-model-scrollbar-drag model) nil)
+     (if (transcript-rail-at-p model x y)
+         (press-transcript-rail model y)
+         (press-frame-content model x y)))))
+
+(defun drag-pointer (model x y)
+  "A captured thumb or draft takes motion before the frame's selection."
+  (let ((drag (chat-model-scrollbar-drag model)))
+    (cond
+      (drag
+       (if (eq :dialog (car drag))
+           (multiple-value-bind (first height) (dialog-scrollbar-metrics model)
+             (when height (apply-dialog-scrollbar-track-row model (- y first) (cdr drag))))
+           (apply-scrollbar-track-row model (max 0 (min (- y 4) (1- (transcript-band-metrics model))))
+                                      (cdr drag)))
+       t)
+      ((composer-drag model) (composer-drag-to model x y))
+      (t
+       (when-let (anchor (chat-model-selection-anchor model))
+         (let ((cell (frame-position model x y)))
+           ;; A press that has not left its cell is still a click. Once it
+           ;; moves, the mark follows even while an edge scrolls the frame.
+           (unless (equal anchor cell)
+             (setf (chat-model-selection-dragged model) t)
+             (note-drag-edge model x y)
+             (let ((moved (extend-mark model anchor cell)))
+               (or (drag-scroll-step model) moved)))))))))
+
+(defun hover-frame-content (model x y &aux (dialog (chat-model-dialog model)))
+  "Hover a chooser row, transcript disclosure or target under the pointer."
+  (let ((left (hover-toast model nil))
+        (selection (and (picker-dialog-p dialog) dialog.selection)))
+    (if (dialog-apply-hover model y)
+        (or (not (eql selection dialog.selection)) left)
+        (bind (((line column) (frame-transcript-position model x y))
+               (owner (or line (frame-transcript-position model x y t)))
+               (item (and owner (transcript-item-at-line model owner)))
+               (row (and (clickable-transcript-item-p model item) item))
+               (target (or (frame-target-at-position model x y)
+                           (and line
+                                (or (home-command-at-position model line column)
+                                    (if-let (stop (band-stop-at model line column))
+                                      (cons :stop stop)
+                                      (let ((uri (link-at-position model line column)))
+                                        (and (openable-target-p uri) uri))))))))
+          (or (unless (and (eq row (chat-model-hover-row model))
+                           (equal target (chat-model-hover-target model)))
+                (setf (chat-model-hover-row model) row
+                      (chat-model-hover-target model) target)
+                (render-state model)
+                t)
+              left)))))
+
+(defun hover-pointer (model x y &aux (dialog (chat-model-dialog model)))
+  "The sheet freezes hover behind it. Otherwise a toast takes the hover first."
+  (if (sheet-dialog-p dialog)
+      (when (sheet-dialog-hover dialog)
+        (multiple-value-bind (column row) (sheet-at model x y)
+          (when column (funcall (sheet-dialog-hover dialog) model dialog column row))))
+      (if-let (toast (toast-at model x y))
+        (hover-toast model toast)
+        (hover-frame-content model x y))))
+
+(defun handle-mouse-motion (model msg &aux (x msg.x) (y msg.y))
+  "Move a capture or hover; return whether the next frame will look different."
+  (let ((changed (case msg.button
+                   (:left (drag-pointer model x y))
+                   ((nil) (hover-pointer model x y))))
+        (clock-changed (note-message-timestamp-hover model msg))
+        (rail-changed (let ((on (transcript-rail-at-p model x y)))
+                        (unless (eq on (chat-model-rail-hover model))
+                          (setf (chat-model-rail-hover model) on)
+                          (plusp (band-window-max-offset (chat-model-band model)))))))
+    (or changed clock-changed rail-changed)))
+
 (defun copy-frame-selection (model &aux (text (frame-selection-text model)))
   "Hand MODEL's marked text to the program's clipboard writer, which never
 waits behind the worker (a turn occupies it). A copy says something only
@@ -975,14 +860,12 @@ the place under the pointer, both inclusive, the caret at the pointer's end.
   (flet ((past (place)
            ;; The place after PLACE's character, its line's end the last.
            (cons (car place) (min (1+ (cdr place))
-                                  (length (aref (editor-lines editor) (car place))))))
-         (before-p (a b)
-           (or (< (car a) (car b)) (and (= (car a) (car b)) (< (cdr a) (cdr b))))))
+                                  (length (aref (editor-lines editor) (car place)))))))
     (let ((to (composer-place-at model (frame-position model x y) :clamp t))
           (was (list (editor-mark editor) (editor-row editor) (editor-col editor))))
       ;; A press that has not left its character is not yet a drag.
       (when (and to (or (editor-mark editor) (not (equal to from))))
-        (if (before-p to from)
+        (if (cell-before-p to from)
             (editor-select editor (past from) to)
             (editor-select editor from (past to)))
         (not (equal was (list (editor-mark editor) (editor-row editor) (editor-col editor))))))))
@@ -1022,10 +905,8 @@ TRANSCRIPT-LANE -- for a drag's mark the shown rows whose lines it holds
   (multiple-value-bind (top bottom left right) (transcript-lane model)
     (if-let (span (mark-span model))
       (destructuring-bind ((l1 . c1) . (l2 . c2)) span
-        (loop with window = (chat-model-band model)
-              with top-pad = (nth-value 3 (transcript-band-metrics model))
-              for row from top to bottom
-              for line = (band-window-row-index window (- row top top-pad))
+        (loop for row from top to bottom
+              for line = (transcript-line-at-frame-row model row)
               when (and line (<= l1 line l2))
                 collect (list row
                               (if (= line l1) (+ left c1) left)
@@ -1064,18 +945,16 @@ lines), and GOAL the display column a run of row motions keeps."
 transcript's words.")
 
 (defun select-line-text (model line &aux (plains (chat-model-line-plain model)))
-  "Transcript LINE's words as a copy reads them (SPAN-MARK-ROWS): the
+  "Transcript LINE's words as a copy reads them (SELECTION-LINE-WORDS): the
 gutter's marks and a message's clock blanked, so its display columns are the
 lane columns a mark is cut at. Empty past the transcript's lines."
   (if (< -1 line (length plains))
-      (without-line-clock model line (without-gutter-marks (aref plains line)))
+      (selection-line-words model line (aref plains line))
       ""))
 
-(defun select-text-bounds (text)
-  "=> (values FIRST LAST): the indices of TEXT's first and last character
-that is not a blank, or NIL for a blank TEXT."
-  (when-let (first (position #\Space text :test-not #'char=))
-    (values first (position #\Space text :test-not #'char= :from-end t))))
+(defun select-text-edge (text end)
+  "The first or last nonblank character's index, or NIL for a blank line."
+  (position #\Space text :test-not #'char= :from-end end))
 
 (defun select-word-char-p (char)
   "Whether CHAR belongs to a word the w, b and e keys step by: a letter or a
@@ -1111,14 +990,11 @@ its index on the line's last character at most."
   "=> (values LINE INDEX) one character from LINE's INDEX, DELTA -1 or 1: on
 the line while its words go on that way, else the near end of the next line
 that has words; NIL past the last."
-  (multiple-value-bind (first last) (select-text-bounds (select-line-text model line))
-    (if (and first (if (minusp delta) (> index first) (< index last)))
+  (let* ((back (minusp delta))
+         (edge (select-text-edge (select-line-text model line) (not back))))
+    (if (and edge (if back (> index edge) (< index edge)))
         (values line (+ index delta))
-        (loop for at = (+ line delta) then (+ at delta)
-              while (< -1 at (length (chat-model-line-plain model)))
-              do (multiple-value-bind (first last) (select-text-bounds (select-line-text model at))
-                   (when first
-                     (return (values at (if (minusp delta) last first)))))))))
+        (select-boundary model back (+ line delta)))))
 
 (defun select-word-edge-p (text index edge)
   "Whether character INDEX of TEXT opens (EDGE :START) or closes (:END) a word."
@@ -1147,8 +1023,7 @@ start, b back to one, e forward to an end; NIL when no word is left that way."
 END its last character -- a row's ends are the wrapped line's."
   (multiple-value-bind (first last) (select-logical-line model line)
     (let ((at (if end last first)))
-      (multiple-value-bind (from to) (select-text-bounds (select-line-text model at))
-        (values at (or (if end to from) 0))))))
+      (values at (or (select-text-edge (select-line-text model at) end) 0)))))
 
 (defun select-step-rows (model line rows column)
   "=> (values LINE INDEX COLUMN) ROWS lines from LINE, up for a negative ROWS
@@ -1158,25 +1033,27 @@ value, so a run of rows through a block's padding or a blank between
 paragraphs goes straight down the column rather than out to the margin."
   (let* ((at (max 0 (min (1- (length (chat-model-line-plain model))) (+ line rows))))
          (text (select-line-text model at))
-         (last (nth-value 1 (select-text-bounds text))))
+         (last (select-text-edge text t)))
     (if last
         (values at (min last (plain-column-index text column)))
         (values at 0 (min column (select-lane-end model))))))
 
-(defun select-boundary (model end &aux (count (length (chat-model-line-plain model))))
-  "=> (values LINE INDEX): the transcript's first words, or with END its
-last character; NIL while no line has words."
-  (loop for i below count
-        for at = (if end (- count i 1) i)
-        do (multiple-value-bind (first last) (select-text-bounds (select-line-text model at))
-             (when first (return (values at (if end last first)))))))
+(defun select-boundary (model end &optional from
+                        &aux (count (length (chat-model-line-plain model))) (step (if end -1 1)))
+  "=> (values LINE INDEX) of the next nonblank text starting on row FROM:
+its first character going down, or last going up with END. Without FROM
+find the corresponding end of the whole transcript."
+  (loop for at = (or from (if end (1- count) 0)) then (+ at step)
+        while (< -1 at count)
+        do (when-let (index (select-text-edge (select-line-text model at) end))
+             (return (values at index)))))
 
 (defun select-text-column (model line end)
-  "The display column of transcript LINE's first character that is not a
-blank, or with END its last; 0 for a line with no words."
+  "The first or last nonblank character's display column, or 0."
   (let ((text (select-line-text model line)))
-    (multiple-value-bind (first last) (select-text-bounds text)
-      (if first (text-display-width (subseq text 0 (if end last first))) 0))))
+    (if-let (index (select-text-edge text end))
+      (text-display-width (subseq text 0 index))
+      0)))
 
 (defun select-lane-end (model)
   "The last lane column of a transcript line: as far right as a row motion
@@ -1213,13 +1090,16 @@ to the last one's end; with nothing marked, take the selection down."
           (setf (chat-model-selection model) mark
                 (mark-points model) (cons mark (cons from to)))))))
 
-(defun select-line-band-row (model line &aux (window (chat-model-band model))
-                                             (pad (band-window-top-padding window)))
-  "The band row, 0-based under the frame head, transcript LINE is painted
-on, or NIL while the window does not show it."
-  (loop for row from 0 below (- (band-window-height window) pad)
-        when (eql line (band-window-row-index window row))
-          return (+ row pad)))
+(defun select-line-band-row (model line &optional unbounded &aux (window (chat-model-band model)))
+  "The 0-based band row that shows LINE, inverting the visible source runs.
+UNBOUNDED includes a row clipped past the paint, for click-anchor correction."
+  (loop with at = (band-window-top-padding window)
+        for piece in (band-window-pieces window)
+        for (start count) = (and (consp piece) piece)
+        when (and (integerp start) (< -1 (- line start) count))
+          do (let ((row (+ at (- line start))))
+               (return (and (or unbounded (< row (band-window-height window))) row)))
+        do (incf at (if (integerp start) count 1))))
 
 (defun reveal-select-line (model line &aux (window (chat-model-band model)))
   "Scroll the transcript window the least that shows LINE, as a scroll moves
@@ -1314,7 +1194,7 @@ it says so and opens nothing. => whether it opened."
                  (loop with pad = (band-window-top-padding window)
                        for row downfrom (- (band-window-height window) pad 1) to 0
                        for line = (band-window-row-index window row)
-                       when (and line (select-text-bounds (select-line-text model line)))
+                       when (and line (select-text-edge (select-line-text model line) nil))
                          return line))))
     ;; A notice that is news (a turn's `Completed') gives the mode's own line
     ;; its place at once; a held one, a failure, stays to be read.
@@ -1327,7 +1207,7 @@ it says so and opens nothing. => whether it opened."
        (let* ((to (cdr ends))
               (at (point-line model to))
               (text (select-line-text model at))
-              (last (nth-value 1 (select-text-bounds text)))
+              (last (select-text-edge text t))
               (state (make-select-state
                       (select-point model at (min (or last 0) (plain-column-index text (third to))))
                       :anchor (car ends))))
@@ -1337,7 +1217,7 @@ it says so and opens nothing. => whether it opened."
       (line
        (setf (chat-model-selection model) nil
              (transcript-select model)
-             (make-select-state (select-point model line (select-text-bounds (select-line-text model line)))))
+             (make-select-state (select-point model line (select-text-edge (select-line-text model line) nil))))
        (forget-mark-points model)
        t)
       (t (show-status model "Nothing to select yet")
@@ -1536,12 +1416,7 @@ it could not do, and why."
               do (setf (band-window-top window)
                        (if (<= offset 0) (1- offset)
                            (min offset (band-window-max-offset window))))
-                 (let ((actual (loop with at = (band-window-top-padding window)
-                                     for piece in (band-window-pieces window)
-                                     for (start count) = (and (consp piece) piece)
-                                     when (and (integerp start) (< -1 (- target start) count))
-                                       return (+ at (- target start))
-                                     do (incf at (if (integerp start) count 1)))))
+                 (let ((actual (select-line-band-row model target t)))
                    (unless (and actual (/= actual wanted)) (return))
                    (incf offset (- actual wanted))))))))
 
@@ -1561,164 +1436,123 @@ its notice said in the status; a click never hands the program a command."
     (when notice (show-status model notice))
     (when cmd (error "Clicked command ~a unexpectedly returned a program command" name))))
 
-(defun handle-mouse-release (model msg &aux (x msg.x)
-                                            (y msg.y)
-                                            (undragged (not (chat-model-selection-dragged model))))
-  "Resolve the armed gestures: a scrollbar drag ends first, so it can never
-confirm a row; an undragged tool-card press toggles the expand, an
-undragged press on a band
-row's ✕ interrupts that exec and one elsewhere on its lines opens or closes
-it in place as a card's does,
-an undragged press on a target opens it — a page in the browser, a file or a folder in whatever the
-desktop opens it with —, an undragged click on an open dialog's row
-confirms it, on a tab's chip shows that tab and on a key's hint answers that
-key (=> its key press, which UPDATE runs as a typed one), and a dragged
-selection copies to the clipboard through the program's own writer."
+(defun toggle-clicked-item (model item line y)
+  "Open or close the clicked disclosure without moving its title from Y."
+  (if (restorable-prompt-p model item)
+      (when-let (notice (slash-tree-op model)) (show-status model notice))
+      (let* ((group (row-groups item))
+             (current (chat-model-expanded-tool-call model))
+             (group-p (tool-group-p item))
+             (key (cond (group-p (tool-group-key item))
+                        ((eq :tool-call (transcript-row-kind item)) (tool-row-expand-key item))
+                        (t item))))
+        (setf (chat-model-expanded-tool-call model)
+              (cond ((and group-p (eq :process (first key)))
+                     ;; Closing the run closes its members; opening keeps an open member.
+                     (cond ((tool-group-open-p item current) nil)
+                           ((tool-group-open-p item (open-key current)) (open-key current))
+                           (t key)))
+                    ((and group (not group-p) (eq :process (first group.key))
+                          (not (tool-group-open-p group current)))
+                     ;; A member of a closed run opens on its own.
+                     (unless (equal key (open-key current)) (list :fold key)))
+                    ((and group-p (eq :mutation (first key)) (tool-group-open-p item current))
+                     (and group (tool-group-key group)))
+                    ((not (equal key current)) key)
+                    ((and group (not (eq group item))) group.key)))
+        (render-disclosure-at-cursor model item line y))))
+
+(defun release-frame-target (model uri)
+  "Activate a target still under the release on the composed frame."
+  (case (and (consp uri) (car uri))
+    (:dialog-tab (picker-tab-pick model (cdr uri)))
+    (:key (hint-key-press (cdr uri)))
+    (:suggestion
+     (setf (chat-model-slash-selection model) (cdr uri))
+     (nlt:make-key-press-msg :code :enter))
+    (:command
+     (let* ((dialog (chat-model-dialog model))
+            (kind (and (picker-dialog-p dialog) (picker-dialog-kind dialog))))
+       ;; The footer's repeat click cancels its picker, even with a query open.
+       (if (and kind (string-equal (cdr uri) (picker-dialog-command kind)))
+           (dismiss-dialog model (picker-dialog-on-cancel dialog))
+           (run-click-command model (cdr uri)))
+       (render-state model)))
+    (t (open-target-or-say model uri))))
+
+(defun release-pointer-link (model uri x y line column)
+  "Release the pressed link only over the same target; status hints only hover."
+  (when (eq uri :status-hint) (return-from release-pointer-link nil))
+  (flet ((same-link-p () (and line (equal uri (link-at-position model line column)))))
+    (cond
+      ((and (consp uri) (eq :diff (first uri)) (same-link-p))
+       (let* ((row (transcript-item-at-line model line))
+              (group (row-groups row))
+              (current (chat-model-expanded-tool-call model))
+              (run (and group (eq :process (first group.key))))
+              (key (cond ((not (equal uri (open-key current))) uri)
+                         (run (tool-row-expand-key row))
+                         (t (and group (tool-group-key group))))))
+         ;; A file of a call can expand without opening its enclosing run.
+         (setf (chat-model-expanded-tool-call model)
+               (if (and run (not (tool-group-open-p group current))) (list :fold key) key))
+         (render-disclosure-at-cursor model row line y)))
+      ((equal uri (frame-target-at-position model x y)) (release-frame-target model uri))
+      ((and (consp uri) (eq :home (car uri)) (equal uri (home-command-at-position model line column)))
+       (if (eq :mark (cdr uri))
+           (click-mark model)
+           (progn (run-click-command model (cdr uri)) (render-state model))))
+      ((same-link-p) (open-target-or-say model uri)))))
+
+(defun release-armed-click (model x y item stop exec link)
+  "After capture, confirm only the pressed object under the release cell."
+  (disarm-pointer model)
+  (multiple-value-bind (line column) (frame-transcript-position model x y)
+    (cond
+      (item
+       (when (and line (eq item (transcript-item-at-line model line)))
+         (toggle-clicked-item model item line y)))
+      (stop
+       (when (and line (eql stop (band-stop-at model line column)))
+         (interrupt-band-exec model stop)
+         (render-status-frame model)))
+      (exec
+       (when-let (row (and line (band-exec-row-at model line)))
+         (when (eql exec (bg-band-row-shell-session-id row))
+           (let ((key (band-row-expand-key row)))
+             (setf (chat-model-expanded-tool-call model)
+                   (unless (equal key (chat-model-expanded-tool-call model)) key)))
+           (render-disclosure-at-cursor model row line y))))
+      (link (release-pointer-link model link x y line column)))))
+
+(defun handle-mouse-release (model msg &aux (x msg.x) (y msg.y) (dialog (chat-model-dialog model))
+                                            (left (eq :left (nlt:mouse-event-button msg)))
+                                            (dragged (chat-model-selection-dragged model))
+                                            (item (chat-model-pressed-tool-row model))
+                                            (stop (chat-model-pressed-stop model))
+                                            (exec (chat-model-pressed-exec model))
+                                            (link (and left (chat-model-pressed-link model))))
+  "Release captures before clicks. A hint or suggestion returns a key to UPDATE."
   (cond
-    ;; A release that ends a scrollbar drag — the transcript's gutter or the
-    ;; open dialog's own bar — clears the grab and confirms nothing: the
-    ;; drag was the gesture, not the row the pointer came to rest on.
-    ((chat-model-scrollbar-drag model)
-     (setf (chat-model-scrollbar-drag model) nil))
-    ;; A press on the draft let go: what it marked is copied.
+    ((chat-model-scrollbar-drag model) (setf (chat-model-scrollbar-drag model) nil))
     ((composer-drag model)
      (disarm-pointer model)
      (when-let (text (editor-selected-text (chat-model-editor model)))
        (write-model-clipboard model text)))
-    ;; A left click on an open sheet's window is the sheet's.
-    ((sheet-dialog-p (chat-model-dialog model))
+    ((sheet-dialog-p dialog)
      (disarm-pointer model)
      (multiple-value-bind (column row) (sheet-at model x y)
-       (when (and column (eq :left (nlt:mouse-event-button msg)))
-         (funcall (sheet-dialog-click (chat-model-dialog model))
-                  model (chat-model-dialog model) column row))))
-    ;; A click on the operator's own prompt opens the checkpoint tree on
-    ;; it; the press armed it, and a drag from it was a selection instead.
-    ((and (chat-model-pressed-tool-row model) undragged
-          (restorable-prompt-p model (chat-model-pressed-tool-row model)))
-     (let ((pressed (chat-model-pressed-tool-row model)))
-       (disarm-pointer model)
-       (let ((line (frame-transcript-position model x y)))
-         (when (and line (eq pressed (transcript-item-at-line model line)))
-           (when-let (notice (slash-tree-op model))
-             (show-status model notice))))))
-    ((and (chat-model-pressed-tool-row model) undragged)
-     (let ((pressed (chat-model-pressed-tool-row model)))
-       (disarm-pointer model)
-       (multiple-value-bind (line) (frame-transcript-position model x y)
-         (when (and line (eq pressed (transcript-item-at-line model line)))
-           ;; The Zig toggleExpandedToolCall accordion; a group's member closes to it.
-           (let* ((key (cond ((tool-group-p pressed) pressed.key)
-                             ((eq :tool-call (transcript-row-kind pressed))
-                              (tool-row-expand-key pressed))
-                             (t pressed)))
-                  (group (row-groups pressed))
-                  (current (chat-model-expanded-tool-call model)))
-             (setf (chat-model-expanded-tool-call model)
-                   (cond ((and (tool-group-p pressed) (eq :process (first key)))
-                          ;; A run does what its arrow says: ▾ folds it, a
-                          ;; member open in it too; ▸ opens its whole trail,
-                          ;; a call open under its title still open in it.
-                          (cond ((tool-group-open-p pressed current) nil)
-                                ((tool-group-open-p pressed (open-key current)) (open-key current))
-                                (t key)))
-                         ((and group (not (tool-group-p pressed)) (eq :process (first group.key))
-                               (not (tool-group-open-p group current)))
-                          ;; A call under a shut run's title opens alone, the
-                          ;; run still shut.
-                          (unless (equal key (open-key current)) (list :fold key)))
-                         ((and (tool-group-p pressed) (eq :mutation (first key))
-                               (tool-group-open-p pressed current))
-                          ;; Close the file list, not its enclosing work trail.
-                          (and group (tool-group-key group)))
-                         ((not (equal key current)) key)
-                         ((and group (not (eq group pressed))) group.key))))
-           (render-disclosure-at-cursor model pressed line y)))))
-    ((and (chat-model-pressed-stop model) undragged)
-     (let ((id (chat-model-pressed-stop model)))
-       (disarm-pointer model)
-       (multiple-value-bind (line column) (frame-transcript-position model x y)
-         (when (and line (eql id (band-stop-at model line column)))
-           (interrupt-band-exec model id)
-           (render-status-frame model)))))
-    ((and (chat-model-pressed-exec model) undragged)
-     (let ((id (chat-model-pressed-exec model)))
-       (disarm-pointer model)
-       (let* ((line (frame-transcript-position model x y))
-              (row (and line (band-exec-row-at model line))))
-         ;; The view is /execs': a click here unfolds the lines.
-         ;; Without this, a click would open a dialog instead.
-         (when (and row (eql id (bg-band-row-shell-session-id row)))
-           (let ((key (band-row-expand-key row)))
-             (setf (chat-model-expanded-tool-call model)
-                   (unless (equal key (chat-model-expanded-tool-call model)) key)))
-           (render-disclosure-at-cursor model row line y)))))
-    ((and (chat-model-pressed-link model) (eq :left (nlt:mouse-event-button msg)) undragged)
-     (let ((uri (chat-model-pressed-link model)))
-       (disarm-pointer model)
-       (multiple-value-bind (line column) (frame-transcript-position model x y)
-         (cond
-           ((eq uri :status-hint) nil) ; hover-only chrome, not an action
-           ((and line (consp uri) (eq :diff (first uri))
-                 (equal uri (link-at-position model line column)))
-            (let* ((row (transcript-item-at-line model line))
-                   (group (row-groups row))
-                   (current (chat-model-expanded-tool-call model))
-                   (run (and group (eq :process (first group.key))))
-                   (key (cond ((not (equal uri (open-key current))) uri)
-                              ;; A run's call keeps its files listed under its line.
-                              (run (tool-row-expand-key row))
-                              (t (and group (tool-group-key group))))))
-              ;; A file of a call open under a shut run's title keeps the run shut.
-              (setf (chat-model-expanded-tool-call model)
-                    (if (and run (not (tool-group-open-p group current))) (list :fold key) key))
-              (render-disclosure-at-cursor model row line y)))
-           ((equal uri (frame-target-at-position model x y))
-            (case (and (consp uri) (car uri))
-              ;; A tab's chip on the open panel shows its tab; a key's hint is
-              ;; that key, handed back for UPDATE to run as a typed one.
-              (:dialog-tab (picker-tab-pick model (cdr uri)))
-              (:key (hint-key-press (cdr uri)))
-              ;; A composer dropdown row is chosen as Enter chooses the
-              ;; highlighted one: it takes the highlight, then Enter goes.
-              (:suggestion (setf (chat-model-slash-selection model) (cdr uri))
-               (nlt:make-key-press-msg :code :enter))
-              (:command
-               (let* ((dialog (chat-model-dialog model))
-                      (kind (and (picker-dialog-p dialog) (picker-dialog-kind dialog))))
-                 ;; Every footer command toggles its canonical picker kind,
-                 ;; not a whitelist of options. A repeat click cancels even
-                 ;; with a query; it never selects or reruns the opener.
-                 (if (and kind (string-equal (cdr uri) (picker-dialog-command kind)))
-                     (dismiss-dialog model (picker-dialog-on-cancel dialog))
-                     (run-click-command model (cdr uri)))
-                 (render-state model)))
-              (t (open-target-or-say model uri))))
-           ((and (consp uri) (eq :home (car uri))
-                 (equal uri (home-command-at-position model line column)))
-            (cond ((eq :mark (cdr uri)) (click-mark model))
-                  (t (run-click-command model (cdr uri))
-                     (render-state model))))
-           ((and line (equal uri (link-at-position model line column)))
-            (open-target-or-say model uri))))))
-    ;; An open dialog confirms on release: a press on its panel only armed
-    ;; the anchor, so a click with no drag between it and this release
-    ;; replays Enter on the row under the pointer (the Zig
-    ;; handleActiveDialogHover press leg), while a drag confirms nothing.
-    ;; The transcript's gestures above resolve first: a press over the
-    ;; transcript armed them as with no dialog open.
-    ((and (chat-model-dialog model) (eq :left (nlt:mouse-event-button msg)) undragged)
+       (when (and column left)
+         (funcall (sheet-dialog-click dialog) model dialog column row))))
+    ((and (not dragged) (or item stop exec link))
+     (release-armed-click model x y item stop exec link))
+    ((and dialog left (not dragged))
+     ;; An undragged click is the same confirm path as Enter on that row.
      (setf (chat-model-selection-anchor model) nil)
-     (when (dialog-apply-hover model y)
-       (picker-dialog-key model :enter)))
-    ((and (chat-model-selection-anchor model)
-          (chat-model-selection-dragged model)
-          (chat-model-selection model))
-     (disarm-pointer model)
-     (copy-frame-selection model))
+     (when (dialog-apply-hover model y) (picker-dialog-key model :enter)))
     (t
-     (disarm-pointer model)
-     (when (chat-model-selection model)
-       (setf (chat-model-selection model) nil)
-       (render-state model)))))
-
+     (let ((copy (and dragged (chat-model-selection-anchor model))))
+       (disarm-pointer model)
+       (when (chat-model-selection model)
+         (if copy (copy-frame-selection model)
+             (progn (setf (chat-model-selection model) nil) (render-state model))))))))

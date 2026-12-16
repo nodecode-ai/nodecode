@@ -189,17 +189,14 @@ open."
                   (setf cells.failed failure)
                   (cells-land cells answer)))
               "Reading cells…")
-  (off-loop model
-            (lambda () (gateway-model-http-call model :get "/api/gateway/cells/hub" nil))
-            (lambda (model answer)
-              (if (not (eq cells (chat-model-dialog model)))
-                  :quiet
-                  (progn (if-let (failure (or (off-loop-failure answer) (json-value answer :text "error")))
-                           (setf cells.hub-failed failure)
-                           (setf cells.hub (json-array answer "cells")
-                                 cells.hub-stale (json-value answer :text "stale")
-                                 cells.hub-failed nil))
-                         t)))))
+  (sheet-off-loop model cells
+                  (lambda () (gateway-model-http-call model :get "/api/gateway/cells/hub" nil))
+                  (lambda-ignoring (model answer)
+                    (if-let (failure (or (off-loop-failure answer) (json-value answer :text "error")))
+                      (setf cells.hub-failed failure)
+                      (setf cells.hub (json-array answer "cells")
+                            cells.hub-stale (json-value answer :text "stale")
+                            cells.hub-failed nil)))))
 
 (defun cells-switch (model cells name on &optional commit)
   "Turn NAME ON or off through the organism, a hub cell at COMMIT, the pin
@@ -594,17 +591,15 @@ head with it when there is room."
           do (decf offset))
     (setf offset (max 0 (min offset (- (length lines) rows)))
           cells.top offset)
-    (loop for i from 0 below rows
-          for line = (nth (+ offset i) lines)
-          for r = (+ top i)
-          while line
-          do (case (first line)
+    (map-sheet-window lines offset top rows
+      (lambda (line r)
+        (case (first line)
                (:head (destructuring-bind (label tone count) (rest line)
                         (let ((end (canvas-put canvas (+ x 3) r (clip-text-to-width label (max 1 (- width 9)))
                                                (sheet-ink tone :ground ground :bold t))))
                           (canvas-put canvas (+ end 2) r (princ-to-string count) (sheet-ink :muted :ground ground)))))
                (:new (paint-new-cell-row cells canvas r x width (eq name :new) ground))
-               (:cell (paint-cells-row cells canvas r x width (second line) (equal name (second line)) ground))))
+               (:cell (paint-cells-row cells canvas r x width (second line) (equal name (second line)) ground)))))
     (paint-scroll-marks canvas (+ x width -1) top (+ top rows -1) offset rows (length lines) ground)))
 
 (defun cell-switch-chips (cells cell ground)
@@ -687,18 +682,16 @@ is made; with no cell, why the list could not be read."
                (offset (max 0 (min cells.pane-top (- (length lines) rows)))))
           (paint-cell-band cells canvas top px pw name)
           (setf cells.pane-top offset)
-          (loop for i from 0 below rows
-                for line = (nth (+ offset i) lines)
-                for r = (+ top 2 i)
-                while line
-                do (destructuring-bind (kind &rest parts) line
+          (map-sheet-window lines offset (+ top 2) rows
+            (lambda (line r)
+              (destructuring-bind (kind &rest parts) line
                      (ecase kind
                        (:text (destructuring-bind (segs &optional action) parts
                                 (paint-segs canvas r px pw segs pane)
                                 (when action (sheet-hit cells r px (+ px pw) action))))
                        (:slab (destructuring-bind (ground segs) parts
                                 (canvas-fill canvas px r pw 1 (sheet-ink nil :ground ground))
-                                (paint-segs canvas r (+ px 2) (- pw 4) segs ground))))))
+                                (paint-segs canvas r (+ px 2) (- pw 4) segs ground)))))))
           (paint-scroll-marks canvas (+ px pw 1) (+ top 2) bottom offset rows (length lines) pane)))))
 
 (defun paint-cells-wide (cells canvas edges)

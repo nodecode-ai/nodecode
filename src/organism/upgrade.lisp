@@ -108,9 +108,8 @@ unloaded test systems like `<cell>/test` out."
 parent (or directly in ROOT under IN-ROOT, filtered to primary systems and
 their internal dependencies) read as data, as (ASD-DIRECTORY . FORM) in file
 and text order; and the .asd files that did not read."
-  (let ((paths (if in-root
-                   (sort (asd-files base) #'string< :key #'namestring)
-                   (sort (directory (merge-pathnames "**/*.asd" base)) #'string< :key #'namestring))))
+  (let ((paths (sort (if in-root (asd-files base) (directory (merge-pathnames "**/*.asd" base)))
+                     #'string< :key #'namestring)))
     (dolist (path paths)
       (with-handlers ((error () (push (enough-namestring path base) unreadable)))
         (let ((*package* (find-package "ASDF-USER")) (*read-eval* nil) (read '()))
@@ -124,62 +123,49 @@ and text order; and the .asd files that did not read."
                   ordered)
               unreadable))))
 
-(defun tree-lisp-files (root &key in-root &aux files systems (ordered '()) (visited '()))
-  "The .lisp files under ROOT as namestrings relative to it, in load order:
-every one a DEFSYSTEM of TREE-SYSTEMS names, in its component order, each
-system after those it depends on; then the rest, sorted (under IN-ROOT, only
-the primary systems' declared components, or top-level .lisp files when none
-are declared). NIL when ROOT is not a directory."
-  ;; Sorted alone, engine/exec.lisp would be evaluated before the
-  ;; package.lisp export it reads and the image would refuse the release:
-  ;; the .asd is the load order, a directory only
-  ;; a file's address.
-  (when-let (root (ignore-errors (truename root)))
-    (setf files (sort (mapcar (lambda (path) (enough-namestring path root))
-                              (directory (merge-pathnames "**/*.lisp" root)))
-                      #'string<)
-          systems (loop for (directory . form) in (tree-systems root :in-root in-root)
-                        for name = (defsystem-name form)
-                        when name
-                          collect (list* name directory (cddr form))))
-    (labels ((option (plist key) (loop for (k v) on plist by #'cddr when (eq k key) return v))
-             (under (name base &rest keys)
-               (uiop:merge-pathnames* (apply #'uiop:parse-unix-namestring name keys) base))
-             (walk (components base)
-               (dolist (component (and (listp components) components))
-                 (when (and (consp component) (stringp (second component)))
-                   (case (first component)
-                     (:module (walk (option (cddr component) :components)
-                                    (under (second component) base :ensure-directory t)))
-                     (:file (let ((file (enough-namestring (under (second component) base :type "lisp") root)))
-                              (when (member file files :test #'string=)
-                                (pushnew file ordered :test #'string=))))))))
-             (visit (name &aux (system (assoc name systems :test #'string=)))
-               (unless (member name visited :test #'string=)
-                 (push name visited)
-                 (when-let (plist (cddr system))
-                   (dolist (dependency (option plist :depends-on))
-                     (when (stringp dependency) (visit (string-downcase dependency))))
-                   (walk (option plist :components)
-                         (if (stringp (option plist :pathname))
-                             (under (option plist :pathname) (second system) :ensure-directory t)
-                             (second system)))))))
-      (mapc #'visit (mapcar #'first systems))
-      (if in-root
-          (or (reverse ordered)
-              (sort (mapcar (lambda (path) (enough-namestring path root))
-                            (directory (merge-pathnames "*.lisp" root)))
-                    #'string<))
-          (append (reverse ordered) (remove-if (lambda (file) (member file ordered :test #'string=)) files))))))
+(defun tree-lisp-files (root forms in-root &aux ordered visited)
+  "Lisp files relative to ROOT in the load order of FORMS: dependencies first,
+then each system's components. Append undeclared files in sorted order except
+under IN-ROOT, where only declared components count (or just top-level files
+if none are declared)."
+  ;; Sorting alone puts engine/exec.lisp before the package.lisp export it reads.
+  (flet ((paths (glob)
+           (sort (loop for path in (directory (merge-pathnames glob root))
+                       collect (enough-namestring path root)) #'string<)))
+    (let* ((files (paths "**/*.lisp"))
+           (remaining (string-set files))
+           (systems (loop for (directory . form) in forms for name = (defsystem-name form)
+                          when name collect (list* name directory (cddr form)))))
+      (labels ((option (plist key) (loop for (k v) on plist by #'cddr when (eq k key) return v))
+               (under (name base &rest keys)
+                 (uiop:merge-pathnames* (apply #'uiop:parse-unix-namestring name keys) base))
+               (walk (components base)
+                 (dolist (part (and (listp components) components))
+                   (when (and (consp part) (stringp (second part)))
+                     (case (first part)
+                       (:module (walk (option (cddr part) :components)
+                                      (under (second part) base :ensure-directory t)))
+                       (:file (let ((file (enough-namestring (under (second part) base :type "lisp") root)))
+                                (when (remhash file remaining) (push file ordered))))))))
+               (visit (name &aux (system (assoc name systems :test #'string=)))
+                 (unless (member name visited :test #'string=)
+                   (push name visited)
+                   (when-let (plist (cddr system))
+                     (dolist (dep (option plist :depends-on))
+                       (when (stringp dep) (visit (string-downcase dep))))
+                     (let ((path (option plist :pathname)) (base (second system)))
+                       (walk (option plist :components)
+                             (if (stringp path) (under path base :ensure-directory t) base)))))))
+        (dolist (system systems) (visit (first system)))
+        (if in-root
+            (or (nreverse ordered) (paths "*.lisp"))
+            (nconc (nreverse ordered) (loop for file in files when (gethash file remaining) collect file)))))))
 
-(defun tree-dependencies (root &key in-root &aux names)
-  "=> (values NAMES UNREADABLE): every system TREE-SYSTEMS' forms depend on,
-lowercase strings, and the .asd files that did not read."
-  (multiple-value-bind (forms unreadable) (tree-systems root :in-root in-root)
-    (dolist (form forms)
-      (dolist (name (form-depends-on (cdr form)))
-        (pushnew name names :test #'string=)))
-    (values names unreadable)))
+(defun tree-dependencies (forms &aux names)
+  "System names the parsed TREE-SYSTEMS forms depend on, lowercased."
+  (dolist (form forms names)
+    (dolist (name (form-depends-on (cdr form)))
+      (pushnew name names :test #'string=))))
 
 (defun form-lambda-list (body package)
   "The lambda list of the definition BODY read under PACKAGE, or :UNREADABLE."
@@ -255,10 +241,13 @@ image, evaluating nothing."
   ;;   :unloaded   files of a package this image never loaded -- a cell that is
   ;;               not enabled here -- which the upgrade leaves on disk
   ;;   :files      (:changed N :added N :removed N :unloaded N)
-  (let* ((old-root (truename old-root))
+  ;; Load order and the dependency gate must use the same .asd snapshot.
+  (bind ((old-root (truename old-root))
          (new-root (truename new-root))
-         (old-files (tree-lisp-files old-root :in-root in-root))
-         (new-files (tree-lisp-files new-root :in-root in-root))
+         (old-forms (tree-systems old-root :in-root in-root))
+         (old-files (tree-lisp-files old-root old-forms in-root))
+         ((new-forms unreadable) (tree-systems new-root :in-root in-root))
+         (new-files (tree-lisp-files new-root new-forms in-root))
          (texts (make-hash-table :test 'equal))
          (old-texts (make-hash-table :test 'equal))
          (definitions (make-hash-table :test 'equal))
@@ -378,19 +367,16 @@ image, evaluating nothing."
                               (not (ppcre:scan use text :start (second entry) :end (third entry))))
                     (push (take file entry) dependents))))))))
       ;; the .asd gate: a system this image never loaded is a new binary
-      (multiple-value-bind (new-systems unreadable) (tree-dependencies new-root :in-root in-root)
-        (let ((old-systems (tree-dependencies old-root :in-root in-root))
-              ;; read under the load lock, as UNAVAILABLE-SYSTEMS does: a
-              ;; load beside redefines the systems this walks (xa-203)
-              (loaded (mapcar #'string-downcase
-                              (bt2:with-recursive-lock-held (*cell-load-lock*)
-                                (asdf:already-loaded-systems)))))
-          (dolist (file unreadable)
-            (push (cons file "the system definition does not read") held))
-          (dolist (name new-systems)
-            (unless (or (member name old-systems :test #'string=)
-                        (member name loaded :test #'string=))
-              (push (cons name "a system this image never loaded") held)))))
+      (let ((old-systems (tree-dependencies old-forms))
+            ;; Read under the load lock, as UNAVAILABLE-SYSTEMS does (xa-203).
+            (loaded (mapcar #'string-downcase
+                            (bt2:with-recursive-lock-held (*cell-load-lock*) (asdf:already-loaded-systems)))))
+        (dolist (file unreadable)
+          (push (cons file "the system definition does not read") held))
+        (dolist (name (tree-dependencies new-forms))
+          (unless (or (member name old-systems :test #'string=)
+                      (member name loaded :test #'string=))
+            (push (cons name "a system this image never loaded") held))))
       (let ((plan-hot (loop for file in new-files
                             for entries = (gethash file hot)
                             when entries
@@ -478,25 +464,8 @@ or macro, the method set of a generic, the value."
          (unless (or (eq value '%unbound) (consp designator))
            (setf (symbol-value symbol) value)))))))
 
-(defun converge (plans &key version source-root allow-held check &aux (count 0) (files 0))
-  "Make this image agree with the staged trees along PLANS, ((PLAN . ROOT)
-...) from CLASSIFY-UPGRADE: each hot definition evaluated from ROOT's file
-through LOAD-SOURCE :ONLY, in load order, the kernel floor lowered for it
-and raised again after; then the image's self-view moved to SOURCE-ROOT
-(the core plan's root by default) and its effective version to VERSION.
-A plan whose verdict is :RESTART is accepted under ALLOW-HELD, which is
-what an upgrade of a live image means: what the plan holds is boot state
-and stays on disk for the new build's own boot, and every definition it
-does not hold goes live here. CHECK, a function of no arguments, is asked
-once every definition is live: a reason it answers puts the image back."
-  ;; All or nothing: a definition that will not evaluate puts every one before
-  ;; it back from the undo log and signals UPGRADE-REFUSAL naming it, the
-  ;; image as it was; so does a reason CHECK answers -- the image evaluated
-  ;; the release and stopped doing what it did before it, which only the
-  ;; caller can see. => (values COUNT FILES) evaluated.
-  (loop for (plan) in plans
-        unless (member (getf plan :verdict) (if allow-held '(:hot :same :restart) '(:hot :same)))
-          do (upgrade-fail "~a" (upgrade-plan-line plan)))
+(defun apply-hot-plans (plans &key check (held-separator "—") &aux (count 0) (files 0))
+  "Apply the hot definitions in PLANS, restoring the image on failure."
   (let* ((log (snapshot-definitions (loop for (plan . nil) in plans
                                           append (getf plan :symbols))))
          (locked *floor-locked*)
@@ -520,8 +489,8 @@ once every definition is live: a reason it answers puts the image back."
                          do (bind (((_ live held)
                                     (load-source (merge-pathnames file root-truename) :only pairs)))
                               (when held
-                                (upgrade-fail "~a: ~a — ~a" file
-                                              (car (first held)) (cdr (first held))))
+                                (upgrade-fail "~a: ~a ~a ~a" file
+                                              (car (first held)) held-separator (cdr (first held))))
                               (when (< (length live) (length pairs))
                                 (upgrade-fail "~a: ~d of ~d definition~:p did not evaluate"
                                               file (- (length pairs) (length live))
@@ -530,6 +499,28 @@ once every definition is live: a reason it answers puts the image back."
                               (incf files)))))
         (when-let (reason (and check (funcall check)))
           (upgrade-fail "~a, so the release is undone" reason)))))
+  (values count files)))
+
+(defun converge (plans &key version source-root allow-held check)
+  "Make this image agree with the staged trees along PLANS, ((PLAN . ROOT)
+...) from CLASSIFY-UPGRADE: each hot definition evaluated from ROOT's file
+through LOAD-SOURCE :ONLY, in load order, the kernel floor lowered for it
+and raised again after; then the image's self-view moved to SOURCE-ROOT
+(the core plan's root by default) and its effective version to VERSION.
+A plan whose verdict is :RESTART is accepted under ALLOW-HELD, which is
+what an upgrade of a live image means: what the plan holds is boot state
+and stays on disk for the new build's own boot, and every definition it
+does not hold goes live here. CHECK, a function of no arguments, is asked
+once every definition is live: a reason it answers puts the image back."
+  ;; All or nothing: a definition that will not evaluate puts every one before
+  ;; it back from the undo log and signals UPGRADE-REFUSAL naming it, the
+  ;; image as it was; so does a reason CHECK answers -- the image evaluated
+  ;; the release and stopped doing what it did before it, which only the
+  ;; caller can see. => (values COUNT FILES) evaluated.
+  (loop for (plan) in plans
+        unless (member (getf plan :verdict) (if allow-held '(:hot :same :restart) '(:hot :same)))
+          do (upgrade-fail "~a" (upgrade-plan-line plan)))
+  (multiple-value-bind (count files) (apply-hot-plans plans :check check)
     (when-let (root (or source-root (cdr (first plans))))
       (setf *source-root* (truename root))
       (forget-shipped-definitions))
@@ -554,40 +545,14 @@ system components only (never test systems), holding vendored bundle changes."
             (getf plan :verdict) :restart))
     plan))
 
-(defun converge-cell (plan root &aux (count 0) (files 0))
+(defun converge-cell (plan root)
   "Make this image agree with one cell folder at ROOT along PLAN from
 CLASSIFY-CELL-UPGRADE: all or nothing, never touching *SOURCE-ROOT* or
 *EFFECTIVE-VERSION*. Refuses :RESTART plans via UPGRADE-REFUSAL.
 => (values COUNT FILES) evaluated."
   (unless (member (getf plan :verdict) '(:hot :same))
     (upgrade-fail "~a" (upgrade-plan-line plan)))
-  (let* ((root-truename (truename root))
-         (log (snapshot-definitions (getf plan :symbols)))
-         (locked *floor-locked*)
-         (*source-loaded-names* '()))
-    (when locked (unlock-floor))
-    (with-cleanup ((when locked (lock-floor)))
-      (with-handlers ((error (condition)
-                        (restore-definitions log)
-                        (if (typep condition 'upgrade-refusal)
-                            (error condition)
-                            (upgrade-fail "~a" condition))))
-        (let ((*error-output* (make-broadcast-stream))
-              (*standard-output* (make-broadcast-stream))
-              (*staged-source-root* root-truename))
-          (loop for (file . pairs) in (getf plan :hot)
-                do (bind (((_ live held)
-                           (load-source (merge-pathnames file root-truename) :only pairs)))
-                     (when held
-                       (upgrade-fail "~a: ~a - ~a" file
-                                     (car (first held)) (cdr (first held))))
-                     (when (< (length live) (length pairs))
-                       (upgrade-fail "~a: ~d of ~d definition~:p did not evaluate"
-                                     file (- (length pairs) (length live))
-                                     (length pairs)))
-                     (incf count (length live))
-                     (incf files))))))
-    (values count files)))
+  (apply-hot-plans (list (cons plan (truename root))) :held-separator "-"))
 
 (defun record-upgrade (session-id &key from to mode line held)
   "Append the organism fact for an upgrade: FROM and TO release labels,

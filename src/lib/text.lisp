@@ -131,6 +131,15 @@ NIL text has none."
   "STRINGS without duplicates, first occurrence kept, order held."
   (remove-duplicates strings :test #'equal :from-end t))
 
+(defun ordered-groups (items key &optional (value #'identity) &aux (index (make-hash-table :test #'equal)) keys)
+  "An alist mapping KEY to the VALUEs in ITEMS. Both the keys and the values
+within each group keep first-to-last encounter order. Keys compare EQUAL."
+  (dolist (item items)
+    (let ((k (funcall key item)))
+      (unless (gethash k index) (push k keys))
+      (push (funcall value item) (gethash k index))))
+  (loop for k in (nreverse keys) collect (cons k (nreverse (gethash k index)))))
+
 (defun string-set (strings &aux (table (make-hash-table :test #'equal)))
   "STRINGS as a hash set: each a key EQUAL finds, mapped to T."
   (dolist (string strings table)

@@ -2123,3 +2123,15 @@ what the walk sends off the loop, newest first, and only a first job runs."
   (let ((entry (nle::find-builtin-slash-command "import")))
     (is (eq 'nle::headless-import (nle::slash-command-headless entry)))
     (is (= 1 (count "import" (nle::slash-catalog) :key (lambda (row) (getf row :name)) :test #'equal)) "one /import in the catalog")))
+
+(deftest setup-import-kind-counts-keep-plan-order ()
+  (flet ((item (kind status) (nlk:json-object "kind" kind "status" status)))
+    (let ((plan (nlk:json-object "items"
+                                 (vector (item "memory" "skipped")
+                                         (item "skills" "imported")
+                                         (item "memory" "imported")
+                                         (item "models" "conflict")
+                                         (item "skills" "imported")))))
+      (is (equal '(("memory" . 1) ("skills" . 2))
+                 (nle::import-plan-kind-counts plan)))
+      (is (equal '("memory" "skills") (nle::import-plan-kinds plan))))))

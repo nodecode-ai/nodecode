@@ -119,23 +119,18 @@ thinking chunk is reasoning, a text chunk is content."
   ;; chunk and the first text chunk, then plain strings. A thinking chunk's
   ;; trace is itself a list of text chunks. Any other chunk type (a
   ;; reference, an image) carries no text for the transcript.
-  (loop for chunk across chunks
-        when (hash-table-p chunk)
-          do (with-json ((kind :string "type")
-                         (text :string "text")
-                         (thinking :any "thinking"))
-                 chunk
-               (cond ((equal kind "thinking")
-                      (if (stringp thinking)
-                          (assembly-reasoning-delta asm "reasoning-0" thinking)
-                          (when (vectorp thinking)
-                            (loop for inner across thinking
-                                  for trace = (and (hash-table-p inner)
-                                                   (json-value inner :string "text"))
-                                  when trace
-                                    do (assembly-reasoning-delta asm "reasoning-0" trace)))))
-                     ((and (equal kind "text") text)
-                      (assembly-text-delta asm "txt-0" text :close-reasoning t))))))
+  (loop for chunk across chunks do
+    (nlk:dispatch (json-value chunk :string "type") equal
+      ("thinking"
+       (let ((thinking (json-value chunk :any "thinking")))
+         (typecase thinking
+           (string (assembly-reasoning-delta asm "reasoning-0" thinking))
+           (vector (loop for inner across thinking
+                         for trace = (json-value inner :string "text")
+                         when trace do (assembly-reasoning-delta asm "reasoning-0" trace))))))
+      ("text"
+       (when-let (text (json-value chunk :string "text"))
+         (assembly-text-delta asm "txt-0" text :close-reasoning t))))))
 
 (define-provider-lane call-provider-streaming
     ;; OpenRouter's own package names the same chat-completions wire.
@@ -177,7 +172,7 @@ chat-shaped assistant message."
          ;; message in the chat wire shape.
          :close-order (:tools :reasoning :text)
          :after-finish ((note-phase "stream-done finish=~a tool-calls=~d" finish-reason
-                                    (length (lane-assembly-tool-buffers asm)))))
+                                    (length asm.tool-buffers))))
   (:finish-on-sentinel t
    ;; An error frame's numeric code is the status retry reads; a code-less one is transient.
    :signal-error-fn (lambda (frame)
@@ -192,7 +187,7 @@ chat-shaped assistant message."
   ;; bracket's degraded-error rule).
   (when-let (frame-error (json-value chunk :object "error"))
     (record-stream-error frame-error frame-error))
-  (apply-chat-usage (lane-assembly-usage asm) (gethash "usage" chunk))
+  (apply-chat-usage asm.usage (gethash "usage" chunk))
   (let ((choices (gethash "choices" chunk)))
     (when (and (vectorp choices) (plusp (length choices)))
       (with-json ((fr :string "finish_reason")
@@ -240,9 +235,8 @@ chat-shaped assistant message."
                         (fragment :string "function" "arguments")
                         ;; created empty (bracket shut) on the first delta naming its
                         ;; index, under that delta's id or one minted for a call sent without
-                        (buf (or (cdr (assoc idx (lane-assembly-tool-buffers asm)))
-                                 (open-tool-buffer asm idx :id (wire-call-id id)
-                                                           :name "" :arguments ""))))
+                        (buf (or (cdr (assoc idx asm.tool-buffers))
+                                 (open-tool-buffer asm idx :id id :arguments ""))))
                 tc
               ;; a real id arriving after the first delta still names the
               ;; call, until its bracket opened under the minted one
@@ -250,6 +244,4 @@ chat-shaped assistant message."
                 (setf (getf buf :id) id))
               (when name
                 (setf (getf buf :name) (concatenate 'string (getf buf :name) name)))
-              (if fragment
-                  (assembly-tool-fragment asm idx fragment)
-                  (lifecycle-tool-progress asm idx buf nil)))))))))
+              (advance-tool-buffer asm idx :buf buf :fragment fragment))))))))

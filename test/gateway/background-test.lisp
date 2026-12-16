@@ -324,6 +324,22 @@ the unit folder: what another naming of the same home left there."
     (is (member "daemon-reload" verbs :test #'equal))
     (is (member "restart" verbs :test #'equal))))
 
+(deftest systemd-watches-only-an-orphan-and-keeps-unit-command-order (with-scripted-systemd (fake))
+  (nlk:gateway-on :program +test-binary+)
+  (let ((orphan nil) (seen nil))
+    (with-stubbed-fdefinitions
+        ((nlk::stopped-organism (state) (values 12345 orphan))
+         (nlk::call-ending-a-stuck-organism (pid home thunk &key signal-first)
+           (push (list pid (and signal-first t)) seen) (funcall thunk)))
+      (setf (fake-systemd-calls fake) nil)
+      (nlk:gateway-restart :program "/opt/nodecode/next/nodecode")
+      (is (equal '("daemon-reload" "restart") (remove "show" (unit-verbs fake) :test #'equal)))
+      (setf orphan t (fake-systemd-calls fake) nil)
+      (nlk:gateway-off)
+      (is (equal '("disable" "stop" "daemon-reload" "reset-failed")
+                 (remove "show" (unit-verbs fake) :test #'equal)))
+      (is (equal '((nil t) (12345 t)) (reverse seen))))))
+
 (deftest gateway-off-does-everything-before-its-stop ()
   ;; A stop asked from inside the gateway (its own page's off, a forced off
   ;; from its tool shell) ends the asking process with it: whatever came after
@@ -814,6 +830,27 @@ FAKE-LAUNCHD made from OPTIONS."
                 (uiop:read-file-string state.file))))
   (nlk:gateway-off)
   (is (signals-error nlk:gateway-error (nlk:gateway-restart :program +test-binary+))))
+
+(deftest launchd-reloads-and-watches-the-organism-without-replacing-its-launcher (with-scripted-launchd (fake))
+  (nlk:gateway-on :program +test-binary+)
+  (let ((orphan nil) (seen nil) (deadlines nil))
+    (with-stubbed-fdefinitions
+        ((nlk::stopped-organism (state) (values 12345 orphan))
+         (nlk::call-ending-a-stuck-organism (pid home thunk &key signal-first)
+           (push (list pid (and signal-first t)) seen) (funcall thunk))
+         (nlk::boot-out-agent (label &key (seconds 10))
+           (push seconds deadlines) (funcall original label :seconds seconds)))
+      (setf (fake-launchd-calls fake) nil)
+      (nlk:gateway-on :program "/opt/nodecode/next/nodecode")
+      (is (equal '("bootout" "enable" "bootstrap" "kickstart")
+                 (remove "print" (agent-verbs fake) :test #'equal)))
+      (setf orphan t (fake-launchd-calls fake) nil)
+      (nlk:gateway-restart :program nil)
+      (is (equal '("kickstart") (remove "print" (agent-verbs fake) :test #'equal)))
+      (is (equal (list "launchctl" "kickstart" "-k" (nlk::launchd-target (nlk:gateway-unit-name)))
+                 (find "kickstart" (fake-launchd-calls fake) :key #'second :test #'equal)))
+      (is (equal '((12345 nil) (12345 t)) (reverse seen)))
+      (is (equal (list (max 10 (+ nlk::*gateway-stop-seconds* 5))) deadlines)))))
 
 (deftest launchd-gateway-logs-read-the-agents-log-file (with-scripted-launchd (fake))
   (nlk:gateway-on :program +test-binary+)

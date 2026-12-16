@@ -996,65 +996,71 @@ listings @ path tokens asked for land with them (LAND-PATH-LISTINGS)."
 ;;; whichever folder the token named last, so typing through a long path
 ;;; never queues a listing per keystroke.
 
-(defvar *path-listing-asks* (make-hash-table :test #'eq)
-  "MODEL -> (HEAD . FOLDER): the folder an @ path token asked for last, not
-yet taken by MODEL's lister.")
+(defstruct (completion-queue (:constructor make-completion-queue (name &key key-test)))
+  "One completion source. Per model, retain the newest ask, one running
+worker, and answered rows for the next tick. KEY-TEST replaces pending
+answers with the same key; NIL collects every answer."
+  name key-test
+  (lock (bt2:make-lock :name "composer-completion"))
+  (asks (make-hash-table :test #'eq))
+  (workers (make-hash-table :test #'eq))
+  (results (make-hash-table :test #'eq)))
 
-(defvar *path-listers* (make-hash-table :test #'eq)
-  "The models whose path lister is running.")
+(defun queue-completion (queue model ask fetch &aux (program (chat-model-program model))
+                                                    (lock (completion-queue-lock queue))
+                                                    (asks (completion-queue-asks queue))
+                                                    (workers (completion-queue-workers queue)))
+  "Queue ASK for FETCH (MODEL ASK PROGRAM), returning a thread only when one
+starts. A running worker takes the latest ask, never one per keystroke."
+  (when (and program
+             (bt2:with-lock-held (lock)
+               (setf (gethash model asks) ask)
+               (unless (gethash model workers) (setf (gethash model workers) t))))
+    (spawn (completion-queue-name queue)
+      (let ((stopped nil))
+        (with-cleanup ((unless stopped (bt2:with-lock-held (lock) (remhash model workers))))
+          ;; Finding no ask and releasing ownership are atomic. Cleanup must
+          ;; not clear the marker of a worker the next ask already started.
+          (loop for next = (bt2:with-lock-held (lock)
+                            (or (prog1 (gethash model asks) (remhash model asks))
+                                (progn (remhash model workers) (setf stopped t) nil)))
+                while next do (funcall fetch model next program)))))))
 
-(defvar *path-listing-results* (make-hash-table :test #'eq)
-  "MODEL -> the listings its lister finished and the loop has not landed yet,
-newest first, each (HEAD . ENTRIES).")
+(defun publish-completion (queue model key rows)
+  "Hand an answer to the loop thread; always retain an empty answer."
+  (bt2:with-lock-held ((completion-queue-lock queue))
+    (let* ((results (completion-queue-results queue))
+           (older (gethash model results))
+           (test (completion-queue-key-test queue)))
+      (setf (gethash model results)
+            (acons key rows (if test (remove key older :key #'car :test test) older))))))
 
-(defvar *path-listings-lock* (bt2:make-lock :name "composer-path-listings")
-  "One lock for the three tables: an ask, a lister's start and its stop are
-read and written together.")
+(defun drain-completions (queue model)
+  "Take MODEL's answers, newest first."
+  (bt2:with-lock-held ((completion-queue-lock queue))
+    (let ((results (completion-queue-results queue)))
+      (prog1 (gethash model results) (remhash model results)))))
+
+(defvar *path-completions* (make-completion-queue "nodecode-composer-paths")
+  "Folders answered by the local @ path lane.")
 
 (defparameter *path-listings-kept* 8
   "How many folders' listings a model keeps, so stepping back up a path
 paints at once.")
 
-(defun ask-path-listing (model head &aux (program (chat-model-program model)))
-  "List the folder HEAD, an @ path token's head, names on MODEL's lister
-thread, starting it when none runs, and tick the loop as each listing lands.
-NIL without a program: no loop means no frame to paint."
-  (when program
-    (let ((ask (cons head (ignore-errors (path-token-folder head)))) (start nil))
-      (bt2:with-lock-held (*path-listings-lock*)
-        (setf (gethash model *path-listing-asks*) ask)
-        (unless (gethash model *path-listers*)
-          (setf (gethash model *path-listers*) t start t)))
-      (when start
-        (spawn "nodecode-composer-paths"
-          ;; Taking the last ask and, finding none, marking the lister stopped
-          ;; is one step under the lock, so an ask made as it stops starts a
-          ;; lister of its own instead of waiting on this one.
-          (let ((stopped nil))
-            (with-cleanup ((unless stopped
-                             (bt2:with-lock-held (*path-listings-lock*)
-                               (remhash model *path-listers*))))
-              (loop for ask = (bt2:with-lock-held (*path-listings-lock*)
-                                (let ((ask (gethash model *path-listing-asks*)))
-                                  (if ask
-                                      (remhash model *path-listing-asks*)
-                                      (setf stopped (remhash model *path-listers*)))
-                                  ask))
-                    while ask
-                    do (let ((entries (and (cdr ask) (path-listing (cdr ask)))))
-                         (bt2:with-lock-held (*path-listings-lock*)
-                           (push (cons (car ask) entries)
-                                 (gethash model *path-listing-results*)))
-                         (nlt:send program (nlt:make-tick-msg))))))))
-      t)))
+(defun ask-path-listing (model head &aux (queue *path-completions*))
+  "List HEAD's folder off-loop, then tick even if its answer is empty."
+  (when (chat-model-program model)
+    (queue-completion queue model (cons head (ignore-errors (path-token-folder head)))
+                      (lambda (model ask program)
+                        (publish-completion queue model (car ask)
+                                            (and (cdr ask) (path-listing (cdr ask))))
+                        (nlt:send program (nlt:make-tick-msg))))
+    t))
 
 (defun land-path-listings (model)
-  "Install the folder listings MODEL's lister finished since the last frame,
-on the loop thread, newest first and bounded by *PATH-LISTINGS-KEPT*.
-=> whether any landed."
-  (when-let (landed (bt2:with-lock-held (*path-listings-lock*)
-                      (prog1 (gethash model *path-listing-results*)
-                        (remhash model *path-listing-results*))))
+  "Install answered folder listings newest first, bounded by *PATH-LISTINGS-KEPT*."
+  (when-let (landed (drain-completions *path-completions* model))
     (dolist (listing (reverse landed) t)
       (let ((kept (cons listing (remove (car listing) (chat-model-path-listings model)
                                         :key #'car :test #'string=))))

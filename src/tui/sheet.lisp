@@ -208,6 +208,12 @@ Ctrl+U or Ctrl+W while one is going. SEARCH is called with the query it edits to
       (funcall search edited))
     t))
 
+(defun map-sheet-window (lines offset top rows paint)
+  "Call PAINT with each visible row and its canvas coordinate."
+  (loop for line in (nthcdr offset lines)
+        for row from top repeat rows
+        while line do (funcall paint line row)))
+
 (defun paint-scroll-marks (canvas x top bottom offset rows count ground)
   "In column X, a ▴ on TOP when lines stand above the OFFSET shown, a ▾ on BOTTOM when
 more than ROWS of the COUNT stand from it."
@@ -295,6 +301,14 @@ while it STAYS, until a call replaces it."
       (setf sheet.flash nil sheet.on-tick nil)
       t)))
 
+(defun sheet-off-loop (model sheet thunk then)
+  "Run THUNK off the loop; deliver its answer only while SHEET is current."
+  (off-loop model thunk
+            (lambda (model answer)
+              (if (eq sheet (chat-model-dialog model))
+                  (progn (funcall then model answer) t)
+                  :quiet))))
+
 (defun sheet-call (model sheet thunk then saying)
   "Run THUNK off the loop, SHEET busy and SAYING so on its key row; THEN
 takes (MODEL ANSWER) once it lands, while SHEET is still the dialog
@@ -302,11 +316,8 @@ open. A sheet closed or replaced meanwhile takes nothing: a write sent
 stays written."
   (setf sheet.busy t)
   (sheet-flash sheet saying :muted :stays t)
-  (off-loop model thunk
-            (lambda (model answer)
-              (if (not (eq sheet (chat-model-dialog model)))
-                  :quiet
-                  (progn (setf sheet.busy nil sheet.flash nil)
-                         (funcall then model answer)
-                         t))))
+  (sheet-off-loop model sheet thunk
+                  (lambda (model answer)
+                    (setf sheet.busy nil sheet.flash nil)
+                    (funcall then model answer)))
   nil)

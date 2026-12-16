@@ -82,6 +82,16 @@ whose completion named its recorder `reflection'."
 (nlk:define-side-table mutation-groups (:weakness :key)
   "Live-only first file receipt -> its stable mutation disclosure.")
 
+(defun projected-group (anchor key members &optional (groups *tool-groups*))
+  "Reuse an anchored disclosure across projections. Keep ownership current
+for clicks, and discard its cached title and block when the key changes."
+  (let ((group (alexandria:ensure-gethash anchor groups (make-tool-group nil))))
+    (unless (equal key group.key)
+      (setf group.key key group.line nil group.titled-from nil group.block nil))
+    (setf group.members members)
+    (dolist (member members) (setf (row-groups member) group))
+    group))
+
 (defun group-mutation-rows (rows &aux (items '()) (run '()) (turn nil))
   "Adjacent successful file receipts of one turn as one Mutate disclosure."
   (labels ((flush ()
@@ -94,12 +104,8 @@ whose completion named its recorder `reflection'."
                                                  :test #'equal :from-end t)))
                  (if (rest members)
                      (let* ((anchor (first members))
-                            (group (or (mutation-groups anchor)
-                                       (setf (mutation-groups anchor)
-                                             (make-tool-group (list :mutation anchor))))))
-                       (setf (tool-group-members group) members)
+                            (group (projected-group anchor (list :mutation anchor) members *mutation-groups*)))
                        (forget-row-groups group)
-                       (dolist (row members) (setf (row-groups row) group))
                        (push group items))
                      (dolist (row members)
                        (forget-row-groups row)
@@ -210,10 +216,10 @@ of routine calls. Reflection recaps appear only in the Developer viewport."
         (newest (make-hash-table :test #'equal))
         ;; The newest call made: an ended turn's round that holds it keeps
         ;; standing while a picture stands in it (PICTURE-ROUND).
-        (newest-call (and (eq *tool-detail* :standard)
-                          (find :tool-call context :key #'transcript-row-kind :from-end t))))
+        (newest-call nil))
     (when standard
       (dolist (row context)
+        (when (eq :tool-call row.kind) (setf newest-call row))
         (when-let (turn row.turn-id)
           (cond (row.outcome (setf (gethash turn ended) t))
                 ((and (assistant-text-p row) (position-if-not #'blank-char-p row.text))
@@ -224,18 +230,11 @@ of routine calls. Reflection recaps appear only in the Developer viewport."
                  (let* ((members (reverse run))
                         (first-call (find :tool-call members :key #'transcript-row-kind))
                         (anchor (if standard (first members) first-call))
-                        (group (or (tool-groups anchor)
-                                   (setf (tool-groups anchor) (make-tool-group nil))))
                         (key (if standard
                                  (list :process (or (and first-call (transcript-row-tool-call-id first-call))
                                                     (transcript-row-turn-id anchor)))
                                  (list :group (tool-row-expand-key anchor)))))
-                   (unless (equal key group.key)
-                     (setf group.line nil group.titled-from nil group.block nil))
-                   (setf group.key key group.members members)
-                   (dolist (member members)
-                     (setf (row-groups member) group))
-                   (push group items)))
+                   (push (projected-group anchor key members) items)))
                (dolist (row (append (reverse aside) (reverse held)))
                  (forget-row-groups row)
                  (push row items))
@@ -252,10 +251,7 @@ of routine calls. Reflection recaps appear only in the Developer viewport."
                  (row-groups row) recap))
           ((reflection-recap-p row)
            (close-run)
-           (setf recap (or (tool-groups row) (setf (tool-groups row) (make-tool-group nil)))
-                 recap.key (list :recap row.turn-id)
-                 recap.members (list row)
-                 (row-groups row) recap)
+           (setf recap (projected-group row (list :recap row.turn-id) (list row)))
            (unless standard (push recap items)))
           ((and standard row.turn-id
                 (not row.outcome) (not (transcript-user-prompt-row-p row)))
@@ -539,9 +535,7 @@ Too wide for its row, the line gives way inside, never its end (FITTED-TAIL-LLIN
            (when kept
              (append-lline-run line (format nil " · ~a" kept) :tone :muted))
            (append-row-diff-stats line row)
-           (append-status-text line (if (row-load-errors row) "error" row.tool-status)
-                               (tool-failure-text row) (row-exit-document row))
-           line))
+           (append-tool-status line row)))
        (nlk:one-line (or (tool-call-words row) "…"))
        (kept-files-text receipts) width))))
 
@@ -696,24 +690,6 @@ an answer's picture stands (IMAGE-BAND-LLINES). NIL for a call that saw none."
   (when-let (image (row-image-plist row))
     (mapcar #'stepped-in (image-band-llines image row width))))
 
-(defun noted-image-bands (row body width)
-  "BODY, the lines a run lists for its call ROW, once the bands of the
-pictures among them are noted on ROW for their placement (ROW-IMAGE-BANDS),
-counted from ROW's listed line."
-  ;; ROW's card notes its own bands as it lays out (ROW-BODY-LLINES), and its
-  ;; display block is memoized: noting others forgets that block, so the card
-  ;; notes its own again when it next shows.
-  (when (find-if (lambda (line) (and (lline-p line) (lline-image line))) body)
-    (let ((bands (loop with at = 0
-                       for line in body
-                       while (lline-p line)
-                       when (lline-image line) collect (cons at (lline-image line))
-                       do (incf at (length (lline-render line width))))))
-      (unless (equal bands (row-image-bands row))
-        (setf (row-image-bands row) bands)
-        (forget-row-display-cache row))))
-  body)
-
 (defun tool-group-display-block (group width &optional backgrounds)
   "GROUP rendered: its title, then a run's listing (LISTING) or another
 group's open members, or while closed its TAIL and any call clicked open under
@@ -763,9 +739,8 @@ the state's live execs, shows what it has written under it."
          (words (cond
                   (mutation
                    ;; GROUP-MUTATION-ROWS keeps one receipt per file, so the members count them.
-                   (let ((fresh (title-phrases-lline (list (list "Mutate" "" nil nil)) :verb-tone :success)))
+                   (let ((fresh (verb-detail-lline "Mutate" (format nil "~d files" (length group.members)) :success)))
                      (setf fresh.role role fresh.gutter-tone :muted)
-                     (append-title-detail fresh (format nil "~d files" (length group.members)))
                      fresh))
                   (process
                    ;; A live run counts up as its calls land, `…' while one runs.
@@ -873,7 +848,7 @@ the state's live execs, shows what it has written under it."
                                                  ((member member group.tail :test #'eq)
                                                   (round-picture-llines member width)))
                                            (listed-output member width backgrounds)))
-                                    width))
+                                    width :listed t))
                                   ((tool-group-p member) (list (tool-group-display-block member width backgrounds)))
                                   (mutation
                                    (cons (make-lline :text (format nil "  ~a" (kept-path-text (row-mutation-path member)))

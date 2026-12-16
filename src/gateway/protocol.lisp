@@ -102,11 +102,11 @@ FRAME-TOO-LARGE naming both sizes."
     (protocol-object metadata "event.metadata"))
   object)
 
-(defun projection-events (payload &aux (frames (gethash "accumulated_frames" payload)))
-  "Validate canonical accumulated replay frames and return their inner events."
-  (unless (vectorp frames)
-    (protocol-refuse :invalid-envelope "replay accumulated_frames must be an array"))
-  (map 'vector (lambda (frame) (decode-stream-frame frame "accumulated replay frame")) frames))
+(defun projection-events (payload &key (result-type 'vector) &aux (frames (gethash "accumulated_frames" payload)))
+  "Validate replay frames and collect their inner events, or validate without
+allocating the vector when RESULT-TYPE is NIL."
+  (required-array nil "replay accumulated_frames" frames)
+  (map result-type (lambda (frame) (decode-stream-frame frame "accumulated replay frame")) frames))
 
 (defun decode-stream-frame (frame what)
   "Validate FRAME, one sequenced frame WHAT names, and answer its inner event."
@@ -116,16 +116,15 @@ FRAME-TOO-LARGE naming both sizes."
 
 (defun validate-command-result (result)
   "Validate and return one canonical Gateway command result object."
-  (let ((result (protocol-object result "result")))
-    (dolist (field '("command_id" "correlation_id" "session_id" "command"
-                     "status" "message"))
-      (required-string result field))
-    (optional-string result "code")
-    (when-let (response (gethash "response" result))
-      (protocol-object response "result.response")
-      (optional-string response "turn_id")
-      (optional-integer response "queue_depth"))
-    result))
+  (protocol-object result "result")
+  (dolist (field '("command_id" "correlation_id" "session_id" "command" "status" "message"))
+    (required-string result field))
+  (optional-string result "code")
+  (when-let (response (gethash "response" result))
+    (protocol-object response "result.response")
+    (optional-string response "turn_id")
+    (optional-integer response "queue_depth"))
+  result)
 
 (defun encode-command-result (sequence result &key session-id)
   "Encode one validated command outcome in its canonical RESULT wrapper."
@@ -140,15 +139,15 @@ FRAME-TOO-LARGE naming both sizes."
   (encode-unsequenced-frame
    "sync_protocol_error" (json-object "code" code "message" message "permanent" (and permanent t))))
 
+(defun projection-payload (kind payload)
+  "PAYLOAD's own members beside KIND, without mutating the caller's object."
+  (copy-json-object (and payload (protocol-object payload "payload")) "type" kind))
+
 (defun encode-unsequenced-frame (type payload)
   "Encode one control frame of TYPE outside session sequencing: sequence 0,
 so the client classifies it by kind before any watermark check and the
 per-peer dense stream never sees a hole."
-  ;; PAYLOAD's members ride beside the type.
-  (encode-json-object
-   (make-json-object "sequence" 0
-                     "payload" (copy-json-object (and payload (protocol-object payload "payload"))
-                                                 "type" type))))
+  (encode-json-object (make-json-object "sequence" 0 "payload" (projection-payload type payload))))
 
 (defun encode-session-stream-resumed (session-id sequence frames &key cursor admission-state
                                                 replay-chunk-index replay-chunk-final-p
@@ -477,10 +476,14 @@ so the payload need not carry the token again."
                   media-type data)
           collect (cons media-type data)))
 
+(defun content-command-p (kind)
+  "Whether KIND carries a nested request with prompt and image content."
+  (member kind '(:start-turn :steer-turn)))
+
 (defun normalize-gateway-request (kind request)
   "Normalize Zig-compatible request content into Lisp gateway fields."
   (let* ((normalized (copy-json-object request))
-         (content (and (member kind '(:start-turn :steer-turn))
+         (content (and (content-command-p kind)
                        (gethash "content" normalized)))
          (part (and (vectorp content) (> (length content) 0) (aref content 0)))
          (images (content-image-attachments content)))
@@ -498,29 +501,24 @@ so the payload need not carry the token again."
                 :opt "command_id" (gateway-command-command-id command)
                 :opt "correlation_id" (gateway-command-correlation-id command)))
         (request (copy-json-object (gateway-command-request command))))
-    (case (gateway-command-kind command)
-      ((:start-turn :steer-turn)
-       (let ((prompt (gethash "prompt" request))
-             (images (gethash "images" request)))
-         (when (stringp prompt)
-           ;; The text item first — always present, so the receiver can
-           ;; recover the prompt even with no text — then one image item per
-           ;; attachment, in order (Zig appendPromptContentItems).
-           (setf (gethash "content" request)
-                 (coerce (cons (make-json-object "type" "text" "text" prompt)
-                               (image-content-items images))
-                         'vector))
-           (remhash "prompt" request))
-         ;; Images live in `content` on the wire; the field is the internal
-         ;; carrier on both sides of the codec, never a second wire shape.
-         (remhash "images" request))
-       (setf (gethash "request" table) request))
+    (if (content-command-p (gateway-command-kind command))
+        (let ((prompt (gethash "prompt" request)))
+          (when (stringp prompt)
+            ;; The text item is first even when empty; attachments follow in
+            ;; their original order (Zig appendPromptContentItems).
+            (setf (gethash "content" request)
+                  (coerce (cons (make-json-object "type" "text" "text" prompt)
+                                (image-content-items (gethash "images" request)))
+                          'vector))
+            (remhash "prompt" request))
+          ;; Images are an internal carrier, never a second wire field.
+          (remhash "images" request)
+          (setf (gethash "request" table) request))
       ;; Every other kind rides as its request has it, a subscription too: its
       ;; "pid" names the shell's process (client/client.lisp SEND-SUBSCRIBE),
       ;; its "answers" says it draws questions, and the gateway reads each
       ;; typed (gateway.lisp, the :set-session-subscriptions command).
-      (otherwise
-       (maphash (lambda (key value) (setf (gethash key table) value)) request)))
+        (maphash (lambda (key value) (setf (gethash key table) value)) request))
     (encode-json-object (make-json-object "type" "client_command" "command" table))))
 
 (defun encode-projection-event (session-id sequence kind payload &key cursor durable-p)
@@ -529,8 +527,7 @@ so the payload need not carry the token again."
   (encode-json-object
    (json-object "sequence" sequence
                 "session_id" session-id
-                "payload" (copy-json-object (and payload (protocol-object payload "payload"))
-                                            "type" kind)
+                "payload" (projection-payload kind payload)
                 :opt "cursor" cursor
                 :when durable-p "durable" t)))
 
@@ -540,22 +537,20 @@ so the payload need not carry the token again."
          (kind (or (cdr (assoc type +gateway-command-kinds+ :test #'string=))
                    (protocol-refuse :unsupported-command "unsupported command type ~s" type)))
          (ids (unless (eq kind :set-session-subscriptions)
-                (mapcar (lambda (field) (required-string command field)) '("command_id" "correlation_id"))))
-         (request (make-hash-table :test #'equal)))
+                (mapcar (lambda (field) (required-string command field)) '("command_id" "correlation_id")))))
     (when (and (eq kind :set-session-subscriptions) (not (vectorp (gethash "subscriptions" command))))
       (protocol-refuse :invalid-command "subscriptions must be an array"))
-    (case kind
-      ((:start-turn :steer-turn)
-       (setf request
-             (normalize-gateway-request
-              kind (protocol-object (gethash "request" command) "request"))))
-      (otherwise
-       (maphash (lambda (key value)
-                  (unless (member key '("type" "command_id" "correlation_id") :test #'string=)
-                    (setf (gethash key request) value))) command)))
-    (unless (json-value request :integer "pid") (remhash "pid" request))
-    (make-gateway-command :kind kind :command-id (first ids) :correlation-id (second ids)
-                          :request request)))
+    (let ((request (if (content-command-p kind)
+                       (normalize-gateway-request kind (protocol-object (gethash "request" command) "request"))
+                       (let ((flat (make-hash-table :test #'equal)))
+                         (maphash (lambda (key value)
+                                    (unless (member key '("type" "command_id" "correlation_id") :test #'string=)
+                                      (setf (gethash key flat) value)))
+                                  command)
+                         flat))))
+      (unless (json-value request :integer "pid") (remhash "pid" request))
+      (make-gateway-command :kind kind :command-id (first ids) :correlation-id (second ids)
+                            :request request))))
 
 (defun decode-sync-message (json-text)
   "Decode and validate one Gateway WebSocket message."
@@ -590,31 +585,28 @@ so the payload need not carry the token again."
               (cursor (optional-integer root "cursor"))
               (payload (protocol-object (gethash "payload" root) "payload"))
               (kind (projection-kind (required-string payload "type"))))
-         (dispatch kind string=
-           ("gateway_turn_command_result" (validate-command-result (gethash "result" payload)))
-           ("session_stream_resumed"
-            (projection-events payload)
-            (optional-text payload "title")
-            (unless (member (gethash "admission_state" payload)
-                            '("ready" "active") :test #'string=)
-              (protocol-refuse :invalid-envelope
-                               "admission_state must be ready or active")))
-           ("session_stream_event"
-            (decode-stream-frame (or (gethash "frame" payload) payload) "session stream frame"))
-           ("organism.notice" (required-string payload "text"))
-           ("organism.notices"
-            (required-array nil "organism.notices notices" (gethash "notices" payload))
-            ;; A gateway from before the status rows sends none.
-            (multiple-value-bind (rows present) (gethash "rows" payload)
-              (when present (required-array nil "organism.notices rows" rows))))
-           ("organism.note" (required-string payload "text"))
-           ("organism.cells" (required-array nil "organism.cells names" (gethash "names" payload)))
-           ("organism.activity"
-            (required-array nil "organism.activity sessions" (gethash "sessions" payload)))
-           ("organism.loaded"
-            (required-string payload "path")
-            (dolist (field '("session_id" "turn_id" "call_id" "comment")) (optional-text payload field))
-            (required-array nil "organism.loaded definitions" (gethash "definitions" payload))))
+         (flet ((array-field (field &key optional)
+                  (multiple-value-bind (value present) (gethash field payload)
+                    (unless (or (and optional (not present)) (vectorp value))
+                      (protocol-refuse :invalid-envelope "~a ~a must be an array" kind field)))))
+           (dispatch kind string=
+             ("gateway_turn_command_result" (validate-command-result (gethash "result" payload)))
+             ("session_stream_resumed"
+              (projection-events payload :result-type nil)
+              (optional-text payload "title")
+              (unless (member (gethash "admission_state" payload) '("ready" "active") :test #'string=)
+                (protocol-refuse :invalid-envelope "admission_state must be ready or active")))
+             ("session_stream_event"
+              (decode-stream-frame (or (gethash "frame" payload) payload) "session stream frame"))
+             ("organism.notices" (array-field "notices") (array-field "rows" :optional t))
+             ("organism.cells" (array-field "names"))
+             ("organism.activity" (array-field "sessions"))
+             ("organism.loaded"
+              (required-string payload "path")
+              (dolist (field '("session_id" "turn_id" "call_id" "comment")) (optional-text payload field))
+              (array-field "definitions"))
+             (t (when (member kind '("organism.notice" "organism.note") :test #'string=)
+                  (required-string payload "text")))))
          ;; The session-less half is +UNSEQUENCED-FRAME-KINDS+ and is read from
          ;; it, never listed again here: a kind published outside sequencing
          ;; and missing from a second copy of the list arrives session-less and

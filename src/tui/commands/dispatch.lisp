@@ -638,39 +638,40 @@ catalog too (PROVIDER-ID-REFUSAL)."
     (when model.band
       (render-state model))))
 
-(defun models (&optional provider)
-  "The catalog the shell's /models picker shows, as an answer instead of a
-dialog."
-  ;; Bare => an alist of (PROVIDER . MODEL-COUNT) over every provider the
-  ;; picker would list. With PROVIDER => (values IDS LISTING-ERROR): that
-  ;; provider's model ids and, when its fetched listing failed, why — the
-  ;; configured models still count. Stale or absent fetched listings are
-  ;; refreshed first (workers joined), so the answer is the picker's, not a
-  ;; cold cache's. An unconfigured PROVIDER refuses, naming the configured
-  ;; set.
+(defun models-by-provider (rows)
+  "Index selectable model ids by provider, preserving the picker's order."
+  (let ((index (make-hash-table :test #'equalp)))
+    (dolist (row rows)
+      (when-let (value (picker-row-value row))
+        (push (second value) (gethash (first value) index))))
+    (loop for id being the hash-keys of index do
+      (setf (gethash id index) (nreverse (gethash id index))))
+    index))
+
+(defun models-provider-groups (&optional provider)
+  "One refreshed picker snapshot as (PROVIDER . IDS) pairs, including empty
+providers. With PROVIDER, refresh and return only that configured provider."
   (check-type provider (or null provider-id))
-  (let ((known (sort (copy-list (union (connected-provider-ids)
-                                       (listable-provider-ids)
-                                       :test #'string-equal))
-                     #'string-lessp)))
+  (let* ((known (sort (copy-list (union (connected-provider-ids) (listable-provider-ids)
+                                        :test #'string-equal))
+                      #'string-lessp))
+         (wanted (if provider (list provider) known)))
     (when (and provider (not (member provider known :test #'string-equal)))
       (error "no provider ~s is configured~@[ (configured: ~{~a~^, ~})~]"
              provider known))
-    (when-let (stale (intersection (if provider (list provider) known)
-                                   (stale-listable-provider-ids)
-                                   :test #'string-equal))
+    (when-let (stale (intersection wanted (stale-listable-provider-ids) :test #'string-equal))
       (refresh-provider-models stale))
-    (let ((rows (models-catalog-picker-rows)))
-      (flet ((ids-for (id)
-               (loop for row in rows
-                     for value = (picker-row-value row)
-                     when (and value (string-equal (first value) id))
-                       collect (second value))))
-        (if provider
-            (values (ids-for provider)
-                    (getf (provider-models-cache-entry provider) :error))
-            (loop for id in known
-                  collect (cons id (length (ids-for id)))))))))
+    (let ((index (models-by-provider (models-catalog-picker-rows))))
+      (loop for id in wanted collect (cons id (gethash id index))))))
+
+(defun models (&optional provider)
+  "The picker's (PROVIDER . MODEL-COUNT) pairs, or for one PROVIDER its
+ids and any listing error as a second value. Configured models still count
+when a fetched listing failed."
+  (let ((groups (models-provider-groups provider)))
+    (if provider
+        (values (cdar groups) (getf (provider-models-cache-entry provider) :error))
+        (loop for (id . ids) in groups collect (cons id (length ids))))))
 
 (defvar *models-frequent-by-dialog* (make-hash-table :test #'eq :weakness :key)
   "Live-only ranking for the dialog that read it; retained usage owns history.")
@@ -678,27 +679,25 @@ dialog."
 (defparameter +frequently-used+ "Frequently used"
   "The heading over a models list's shortcuts from retained history.")
 
-(defun models-frequent-picker-rows (rows history &key providers &aux (frequent '()))
-  "Promote at most five available model pairs from retained HISTORY.
-With PROVIDERS, the rest of the root is providers, never more model rows."
+(defun frequent-model-rows (rows history &aux (frequent '()))
+  "At most five distinct, available model rows in retained HISTORY order."
   (loop for entry across history
         for value = (list (gethash "provider" entry) (gethash "model" entry))
         for row = (find value rows :key #'picker-row-value :test #'equal)
         when (and row (not (member row frequent :test #'eq))) do (push row frequent)
         when (= (length frequent) 5) do (loop-finish))
-  (if (null frequent)
-      (or providers rows)
-      (let ((others (or providers
-                        (remove-if (lambda (row) (member row frequent :test #'eq)) rows))))
-        (append
-         (list (make-picker-row :label +frequently-used+ :heading t))
-         (mapcar (lambda (row) (if providers (models-root-row row) row))
-                 (reverse frequent))
-         (when others
-           (append (list (make-picker-row :heading t)
-                         (make-picker-row :label (if providers "Providers" "Other models")
-                                          :heading t))
-                   others))))))
+  (nreverse frequent))
+
+(defun models-frequent-picker-rows (rows history)
+  "Promote frequently used rows in a provider's model list."
+  (if-let (frequent (frequent-model-rows rows history))
+    (append (list (make-picker-row :label +frequently-used+ :heading t))
+            frequent
+            (when-let (others (remove-if (lambda (row) (member row frequent)) rows))
+              (list* (make-picker-row :heading t)
+                     (make-picker-row :label "Other models" :heading t)
+                     others)))
+    rows))
 
 (defun models-dialog-catalog-rows (dialog)
   "The canonical model rows, narrowed by the dialog's existing tab strategy."

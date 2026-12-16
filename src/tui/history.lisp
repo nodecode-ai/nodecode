@@ -96,49 +96,40 @@ gate on entering history navigation."
   (editor-reset ta)
   (editor-insert ta text))
 
+(defun step-composer-history (model older &aux (index (chat-model-history-index model)))
+  "Walk matching prompts in either direction, preserving the draft prefix.
+Skip an exact match only when entering; going newer beyond the last match
+restores the draft and leaves the walk."
+  (when (or older index)
+    (let* ((prefix (if index (chat-model-history-stash model)
+                      (editor-value (chat-model-editor model))))
+           (entries (chat-model-prompt-history model))
+           (count (length entries))
+           (at (position-if (lambda (entry)
+                              (and (uiop:string-prefix-p prefix entry)
+                                   (or index (zerop (length prefix)) (not (string= entry prefix)))))
+                            entries :from-end (not older)
+                            :start (if (and older index) (min count (1+ index)) 0)
+                            :end (unless older (min count index)))))
+      (cond (at
+             (unless index (setf (chat-model-history-stash model) prefix))
+             (replace-composer-text model (nth at entries))
+             (setf (chat-model-history-index model) at)
+             t)
+            ((not older)
+             (replace-composer-text model prefix)
+             (reset-history-navigation model)
+             t)))))
+
 (defun composer-history-previous (model)
-  "Walk one entry older; T when the key was consumed."
-  ;; Declines — so the cursor moves instead — when the caret is mid-text,
-  ;; nothing matches, or history is empty (Zig
-  ;; navigateComposerHistoryPrevious).
+  "Walk older at the end of the composer; otherwise the cursor moves normally."
   (ensure-composer-history model)
-  (let ((ta (chat-model-editor model)))
-    (when (and (chat-model-prompt-history model)
-               (composer-cursor-at-end-p ta))
-      (let* ((index (chat-model-history-index model))
-             (prefix (if index
-                         (chat-model-history-stash model)
-                         (editor-value ta)))
-             (entries (chat-model-prompt-history model)))
-        (loop for candidate from (if index (1+ index) 0)
-                below (length entries)
-              for entry = (nth candidate entries)
-              when (and (uiop:string-prefix-p prefix entry)
-                        ;; A fresh walk skips the entry equal to the draft.
-                        (not (and (null index)
-                                  (plusp (length prefix))
-                                  (string= entry prefix))))
-                do (when (null index)
-                     (setf (chat-model-history-stash model) prefix))
-                   (replace-composer-text model entry)
-                   (setf (chat-model-history-index model) candidate)
-                   (return t))))))
+  (when (and (chat-model-prompt-history model) (composer-cursor-at-end-p (chat-model-editor model)))
+    (step-composer-history model t)))
 
 (defun composer-history-next (model)
-  "Walk one entry newer, restoring the stashed draft past the newest match;
-T when the key was consumed. Declines while not navigating."
-  (when-let (index (chat-model-history-index model))
-    (let ((prefix (chat-model-history-stash model))
-          (entries (chat-model-prompt-history model)))
-      (loop for candidate from (1- index) downto 0
-            for entry = (nth candidate entries)
-            when (uiop:string-prefix-p prefix entry)
-              do (replace-composer-text model entry)
-                 (setf (chat-model-history-index model) candidate)
-                 (return-from composer-history-next t))
-      (replace-composer-text model prefix)
-      (reset-history-navigation model)
-      t)))
+  "Walk newer, or restore the draft past the newest match."
+  (step-composer-history model nil))
 
 (defparameter *max-prompt-history-rows* 5000
   "Bound on the prompts the history dialog reads out of the store in one

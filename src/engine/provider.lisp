@@ -1805,55 +1805,52 @@ else NIL."
   (or (find-if (lambda (value) (and (integerp value) (plusp value))) values)
       (find-if #'integerp values)))
 
+(defun merge-usage-counts (accum &key input output cached total reasoning write five one inclusive-p)
+  "Fold a partial report into ACCUM. Zero is a count; NIL leaves the prior field alone."
+  (when input (setf accum.input-tokens input))
+  (when output (setf accum.output-tokens output))
+  (when cached (setf accum.cached-input-tokens cached))
+  (when (and inclusive-p accum.input-tokens)
+    (setf accum.input-tokens (max 0 (- accum.input-tokens (or accum.cached-input-tokens 0)))))
+  (when total (setf accum.total-tokens total))
+  (when reasoning (setf accum.reasoning-tokens reasoning))
+  (when write (setf accum.cache-write-tokens write))
+  (when five (setf accum.cache-write-5m-tokens five))
+  (when one (setf accum.cache-write-1h-tokens one)))
+
 (defun apply-chat-usage (accum table)
-  "Fold one chat-completions usage object into ACCUM (chat.zig applyUsage)."
-  ;; The disjoint rule has two wire shapes: a provider reporting
-  ;; cache_read_tokens already excludes the cached share from its prompt count
-  ;; (Anthropic-style), so no adjustment; one reporting
-  ;; prompt_tokens_details.cached_tokens (chat) or
-  ;; input_tokens_details.cached_tokens (responses) includes it
-  ;; (OpenAI-style), so the cached share is subtracted out of INPUT.
-  ;;
-  ;; Both dialects' spellings are read through REPORTED-COUNT, because a relay
-  ;; converting between them emits both and zeroes the unused one.
+  "Fold one chat-completions or Responses usage object into ACCUM."
   (when (hash-table-p table)
-    (flet ((int (&rest path) (apply #'json-value table :integer path)))
-      (let* ((input (reported-count (int "input_tokens") (int "prompt_tokens")))
-             (output (reported-count (int "output_tokens")
-                                     (int "completion_tokens")))
-             (total (int "total_tokens"))
-             (cache-read (int "cache_read_tokens"))
-             (prompt-details (or (json-value table :object "prompt_tokens_details")
-                                 (json-value table :object "input_tokens_details")))
-             (cached (json-value prompt-details :integer "cached_tokens"))
-             ;; The responses dialect nests its cache-write count inside the same
-             ;; details object that carries cached_tokens; the chat dialect keeps
-             ;; it at the top level under either spelling.
-             (write (reported-count (int "cache_write_tokens")
-                                    (int "cache_creation_input_tokens")
-                                    (json-value prompt-details :integer "cache_write_tokens")))
-             (five (or (int "cache_write_5m_tokens") (int "cache_write_5_minute_tokens")))
-             (one (or (int "cache_write_1h_tokens") (int "cache_write_1_hour_tokens")))
-             (reasoning (or (int "completion_tokens_details" "reasoning_tokens")
-                            (int "output_tokens_details" "reasoning_tokens"))))
-        (loop for (slot count) in `((input-tokens ,input) (output-tokens ,output)
-                                    (cache-write-tokens ,write) (cache-write-5m-tokens ,five)
-                                    (cache-write-1h-tokens ,one) (reasoning-tokens ,reasoning))
-              when count do (setf (slot-value accum slot) count))
-        (cond
-          (cache-read (setf accum.cached-input-tokens cache-read))
-          (cached
-           (setf accum.cached-input-tokens cached)
-           (when accum.input-tokens
-             (setf accum.input-tokens (max 0 (- accum.input-tokens cached))))))
-        (cond (total (setf accum.total-tokens total))
-              ((and accum.input-tokens accum.output-tokens)
-               (setf accum.total-tokens (+ accum.input-tokens accum.output-tokens))))
-        (when (json-value table :object "cache_creation")
-          (loop for (slot key) in '((cache-write-5m-tokens "ephemeral_5m_input_tokens")
-                                    (cache-write-1h-tokens "ephemeral_1h_input_tokens"))
-                do (setf (slot-value accum slot)
-                         (+ (or (slot-value accum slot) 0) (or (int "cache_creation" key) 0)))))))))
+    (with-json ((details :object "prompt_tokens_details"
+                         :default (json-value table :object "input_tokens_details"))
+                (read :integer "cache_read_tokens")
+                (cached (json-value details :integer "cached_tokens"))
+                (creation :object "cache_creation"))
+        table
+      ;; A translating relay can zero the spelling it did not serve. Prefer
+      ;; the positive count for these aliases; the other fields take zero.
+      (flet ((int (&rest path) (apply #'json-value table :integer path)))
+        (merge-usage-counts accum
+                            :input (reported-count (int "input_tokens") (int "prompt_tokens"))
+                            :output (reported-count (int "output_tokens") (int "completion_tokens"))
+                            ;; Only a details count is part of the prompt.
+                            :cached (or read cached) :inclusive-p (and cached (not read))
+                            :reasoning (or (int "completion_tokens_details" "reasoning_tokens")
+                                           (int "output_tokens_details" "reasoning_tokens"))
+                            :write (reported-count (int "cache_write_tokens") (int "cache_creation_input_tokens")
+                                                   (json-value details :integer "cache_write_tokens"))
+                            :five (or (int "cache_write_5m_tokens") (int "cache_write_5_minute_tokens"))
+                            :one (or (int "cache_write_1h_tokens") (int "cache_write_1_hour_tokens")))
+        (when-let (total (or (int "total_tokens")
+                             (and accum.input-tokens accum.output-tokens
+                                  (+ accum.input-tokens accum.output-tokens))))
+          (setf accum.total-tokens total))
+        ;; A chat cache_creation breakdown adds to any top-level splits.
+        (when creation
+          (setf accum.cache-write-5m-tokens (+ (or accum.cache-write-5m-tokens 0)
+                                              (or (int "cache_creation" "ephemeral_5m_input_tokens") 0))
+                accum.cache-write-1h-tokens (+ (or accum.cache-write-1h-tokens 0)
+                                              (or (int "cache_creation" "ephemeral_1h_input_tokens") 0))))))))
 
 ;;; --- lane assembly: the bracket discipline and the one accumulator ---------
 ;;; The lisp mirror of core.zig StreamNormalizationState: spans open lazily on
@@ -1894,7 +1891,7 @@ else NIL."
   (tag-state :undecided)
   (tag-pending "")
   ;; tool-buffers: alist of (index . plist).
-  ;; Each plist: :id :type :name :arguments :started-p :drained-p.
+  ;; Each plist: :id :name :arguments :started-p :drained-p.
   (tool-buffers '())
   (usage (make-provider-usage) :read-only t))
 
@@ -1949,22 +1946,6 @@ closed value."
         fragment
         (concatenate 'string accumulated fragment))))
 
-(defun lifecycle-tool-progress (asm index buf fragment)
-  "Bracket one accumulated tool-call buffer after FRAGMENT was appended to it."
-  ;; :tool-input-start fires once both the call id and the tool name are known
-  ;; (the core.zig updateIndexedToolCall rule); input accumulated before that
-  ;; flushes as one delta right after the start, so no fragment is lost to the
-  ;; bracket.
-  (destructuring-bind (&key id name started-p arguments &allow-other-keys) buf
-    ;; after the start, the delta is the fragment; at it, all that accumulated
-    (let ((text (if started-p fragment arguments)))
-      (when (and (not started-p) (stringp id) (stringp name) (plusp (length name)))
-        (setf (getf buf :started-p) t)
-        (emit-stream-part asm.on-part :tool-input-start :id id :index index :tool-name name))
-      (when (and (getf buf :started-p) (stringp text) (plusp (length text)))
-        (emit-stream-part asm.on-part :tool-input-delta :id id :index index :tool-name name
-                          :text text :arguments arguments)))))
-
 (defparameter +thinking-open+ "<thinking>")
 (defparameter +thinking-close+ "</thinking>")
 
@@ -2004,7 +1985,7 @@ the tag or its close, reasoning while inside it, content otherwise."
        (let ((body (string-left-trim '(#\Space #\Newline #\Tab #\Return) pending)))
          (cond
            ;; The wire streams reasoning of its own: content is content.
-           ((plusp (lane-assembly-reasoning-length asm))
+           ((plusp asm.reasoning-length)
             (setf asm.tag-state :text)
             (assembly-plain-text asm id pending close-reasoning))
            ((uiop:string-prefix-p +thinking-open+ body)
@@ -2072,25 +2053,54 @@ them itself, one per block (the Anthropic lane's reasoning_blocks)."
       id
       (nlk:make-durable-id "call")))
 
-(defun open-tool-buffer (asm index &key id name arguments)
-  "Buffer a whole tool call announced at INDEX and bracket it immediately."
-  ;; A fresh buffer is never :started-p, so LIFECYCLE-TOOL-PROGRESS can only
-  ;; take its start arm — which flushes any ARGUMENTS already known as one
-  ;; delta right after the start, so nothing is lost to the bracket.
-  (let ((buf (list :id id :type "function" :name name :arguments arguments
-                   :started-p nil :drained-p nil)))
-    (push (cons index buf) asm.tool-buffers)
-    (lifecycle-tool-progress asm index buf nil)
-    buf))
+(defun advance-tool-buffer (asm index &key fragment drain (append-p t)
+                                         (buf (and (stringp fragment) (cdr (assoc index asm.tool-buffers)))))
+  "Fold a wire fragment into the call at INDEX, or pass BUF to open, rename or drain a call."
+  ;; Only chat can announce a call before its name arrives. Flush everything
+  ;; buffered on its first named delta; an unnamed call brackets at drain time
+  ;; with no synthetic delta. A fragment alone never creates a missing call.
+  (when buf
+    (when (and append-p (stringp fragment))
+      (setf (getf buf :arguments) (accumulate-tool-arguments (getf buf :arguments) fragment)))
+    (destructuring-bind (&key id name arguments started-p drained-p &allow-other-keys) buf
+      (unless (and drain drained-p)
+        (let ((id (or id ""))
+              (name (or name "")))
+          (when drain (setf (getf buf :drained-p) t))
+          (when (and (not started-p) (or drain (and (stringp (getf buf :id)) (plusp (length name)))))
+            (setf (getf buf :started-p) t)
+            (emit-stream-part asm.on-part :tool-input-start :id id :index index :tool-name name))
+          (cond
+            (drain
+             (emit-stream-part asm.on-part :tool-input-end :id id :index index)
+             (emit-stream-part asm.on-part :tool-call :id id :index index :tool-name name :arguments arguments))
+            ((getf buf :started-p)
+             (let ((text (if started-p fragment arguments)))
+               (when (and (stringp text) (plusp (length text)))
+                 (emit-stream-part asm.on-part :tool-input-delta :id id :index index :tool-name name
+                                   :text text :arguments arguments))))))))))
 
-(defun assembly-tool-fragment (asm index fragment &aux (buf (cdr (assoc index asm.tool-buffers))))
+(defun lifecycle-tool-progress (asm index buf fragment)
+  "Bracket one accumulated tool-call buffer after FRAGMENT was appended to it."
+  (advance-tool-buffer asm index :buf buf :fragment fragment :append-p nil))
+
+(defun assembly-tool-fragment (asm index fragment)
   "Append FRAGMENT to the accumulated arguments of the call ASM buffers at
 INDEX and re-bracket the call; nothing unless FRAGMENT is a string and a call
 is buffered there."
-  (when (and (stringp fragment) buf)
-    (setf (getf buf :arguments)
-          (accumulate-tool-arguments (getf buf :arguments) fragment))
-    (lifecycle-tool-progress asm index buf fragment)))
+  (advance-tool-buffer asm index :fragment fragment))
+
+(defun open-tool-buffer (asm index &key id name arguments)
+  "Buffer one call at INDEX. Mint its ID once; open the bracket when its name arrives."
+  (let ((buf (list :id (wire-call-id id) :name (or name "") :arguments arguments
+                   :started-p nil :drained-p nil)))
+    (push (cons index buf) asm.tool-buffers)
+    (advance-tool-buffer asm index :buf buf)
+    buf))
+
+(defun ordered-tool-buffers (asm)
+  "The same index order for live events and replay. Do not disturb lookup by index in ASM."
+  (sort (copy-list asm.tool-buffers) #'< :key #'car))
 
 (defun assembly-close-spans (asm &key (order '(:tools :reasoning :text)))
   "Close every span ASM holds open, in ORDER."
@@ -2101,19 +2111,8 @@ is buffered there."
     (ecase step
       ;; every buffered call brackets once, in index order, with whatever id and name arrived
       (:tools
-       (loop for (index . buf) in (sort (copy-list (lane-assembly-tool-buffers asm)) #'< :key #'car)
-             for id = (or (getf buf :id) "")
-             for name = (or (getf buf :name) "")
-             unless (getf buf :drained-p)
-               do (setf (getf buf :drained-p) t)
-                  (unless (getf buf :started-p)
-                    (setf (getf buf :started-p) t)
-                    (emit-stream-part asm.on-part :tool-input-start
-                                      :id id :index index :tool-name name))
-                  (emit-stream-part asm.on-part :tool-input-end :id id :index index)
-                  (emit-stream-part asm.on-part :tool-call
-                                    :id id :index index :tool-name name
-                                    :arguments (getf buf :arguments))))
+       (loop for (index . buf) in (ordered-tool-buffers asm)
+             do (advance-tool-buffer asm index :buf buf :drain t)))
       (:reasoning (lifecycle-close-reasoning asm))
       (:text (lifecycle-close-text asm)))))
 
@@ -6036,17 +6035,16 @@ describe."
            (let* ((message
                     (json-object
                      "role" "assistant"
-                     "content" (let ((full (get-output-stream-string (lane-assembly-content asm))))
+                     "content" (let ((full (get-output-stream-string asm.content)))
                                  (if (string= full "") :null full))
-                     :when (lane-assembly-reasoning-seen-p asm) "reasoning_content"
-                     (get-output-stream-string (lane-assembly-reasoning asm))
+                     :when asm.reasoning-seen-p "reasoning_content"
+                     (get-output-stream-string asm.reasoning)
                      ,@message
-                     :when (lane-assembly-tool-buffers asm) "tool_calls"
+                     :when asm.tool-buffers "tool_calls"
                      (map 'vector
                           (lambda (pair &aux (buf (cdr pair)))
-                            (chat-tool-call-object (or (getf buf :id) "")
-                                                   (getf buf :name) (getf buf :arguments)))
-                          (sort (copy-list (lane-assembly-tool-buffers asm)) #'< :key #'car))))
+                            (chat-tool-call-object (getf buf :id) (getf buf :name) (getf buf :arguments)))
+                          (ordered-tool-buffers asm))))
                   ;; NIL, never a usage of nothing, when no field was ever reported
                   (usage (and (not (equalp asm.usage (make-provider-usage))) asm.usage))
                   (finish-reason ,finish-reason))

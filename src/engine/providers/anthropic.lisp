@@ -27,39 +27,25 @@
 budget tiers), for the models that spend thinking as a token budget.")
 
 (defun apply-anthropic-usage (accum table)
-  "Fold one Messages usage object into ACCUM (messages.zig applyUsage)."
-  ;; Anthropic's input_tokens are already cache-exclusive, so no subtraction;
-  ;; the cache-write split prefers the cache_creation breakdown over the
-  ;; scalar, and a trailing cumulative frame reporting zero never clobbers an
-  ;; earlier positive.
+  "Fold one Messages usage object into ACCUM. Input already excludes cache reads."
   (when (hash-table-p table)
-    (with-json ((total    :integer "total_tokens")
-                (creation :object  "cache_creation")
-                (scalar   :integer "cache_creation_input_tokens"))
+    (with-json ((creation :object "cache_creation")
+                (five :integer "cache_creation" "ephemeral_5m_input_tokens" :default 0)
+                (one :integer "cache_creation" "ephemeral_1h_input_tokens" :default 0)
+                ;; Prefer the split, even an empty one. A trailing zero
+                ;; never clobbers a positive cumulative write count.
+                (write (if creation (+ five one) (json-value table :integer "cache_creation_input_tokens"))))
         table
-      ;; the counts that land as reported, the google lane's way
-      (loop for (slot key) in '((input-tokens "input_tokens") (output-tokens "output_tokens")
-                                (cached-input-tokens "cache_read_input_tokens"))
-            for reported = (json-value table :integer key)
-            when reported do (setf (slot-value accum slot) reported))
-      (cond (total (setf accum.total-tokens total))
-            ((or accum.input-tokens accum.output-tokens)
-             (setf accum.total-tokens
-                   (+ (or accum.input-tokens 0)
-                      (or accum.output-tokens 0)))))
-      (cond
-        (creation
-         (with-json ((five :integer "ephemeral_5m_input_tokens" :default 0)
-                     (one :integer "ephemeral_1h_input_tokens" :default 0)
-                     (write (+ five one)))
-             creation
-           (when (or (plusp write) (null accum.cache-write-tokens))
-             (setf accum.cache-write-tokens write))
-           (when (plusp five) (setf accum.cache-write-5m-tokens five))
-           (when (plusp one) (setf accum.cache-write-1h-tokens one))))
-        (scalar
-         (when (or (plusp scalar) (null accum.cache-write-tokens))
-           (setf accum.cache-write-tokens scalar)))))))
+      (merge-usage-counts accum
+                          :input (json-value table :integer "input_tokens")
+                          :output (json-value table :integer "output_tokens")
+                          :cached (json-value table :integer "cache_read_input_tokens")
+                          :write (and write (or (plusp write) (null accum.cache-write-tokens)) write)
+                          :five (and (plusp five) five) :one (and (plusp one) one))
+      (when-let (total (or (json-value table :integer "total_tokens")
+                           (and (or accum.input-tokens accum.output-tokens)
+                                (+ (or accum.input-tokens 0) (or accum.output-tokens 0)))))
+        (setf accum.total-tokens total)))))
 
 (defun anthropic-content-blocks (content)
   "Wire CONTENT as Anthropic content blocks: text parts become text blocks,
@@ -714,65 +700,47 @@ the chat wire shape (content string, tool_calls vector, reasoning_content)."
                                                    :test #'equal))
                                :detail (format nil "in-stream provider error: ~@[~a: ~]~a"
                                                type message)))))
-  (let ((type (json-value frame :string "type")))
-    (nlk:dispatch type equal
-       ;; Recorded, never signalled here: fatality is decided at
-       ;; stream end by the bracket's degraded-error rule.
-      ("error" (record-stream-error (or (gethash "error" frame) frame) frame))
-      ("message_start" (assembly-response-metadata asm (json-value frame :object "message"))
-                       (apply-anthropic-usage asm.usage (json-value frame :any "message" "usage")))
-      ("content_block_start" (with-json ((index :integer "index" :default 0)
-                                         (block :object "content_block")
-                                         (block-type :string "content_block" "type")
-                                         (data :string "content_block" "data"))
-                                 frame
-                               (cond
-                                 ((equal block-type "tool_use")
-                                  ;; id and name are both known at block start, so
-                                  ;; the bracket opens immediately.
-                                  (open-tool-buffer asm index
-                                                    :id (wire-call-id (gethash "id" block))
-                                                    :name (or (gethash "name" block) "")))
-                                 ;; Redacted thinking: the API sends ciphertext at
-                                 ;; block start and no deltas. The span still opens
-                                 ;; (the messages.zig openReasoningWithIndex rule)
-                                 ;; and the data is captured for verbatim replay.
-                                 ((member block-type '("thinking" "redacted_thinking") :test #'equal)
-                                  (when (and data (equal block-type "redacted_thinking"))
-                                    (push data redacted-data))
-                                  (when (equal block-type "thinking")
-                                    (push (list index (make-string-output-stream) (make-string-output-stream))
-                                          thinking-blocks))
-                                  (lifecycle-open-reasoning asm (format nil "anthropic_reasoning_~d" index))))))
-      ("content_block_delta" (with-json ((index :integer "index" :default 0)
-                                         (delta-type :string "delta" "type")
-                                         (text :string "delta" "text")
-                                         (thinking :string "delta" "thinking")
-                                         (signature :string "delta" "signature"))
-                                 frame
-                               (cond
-                                 ;; No :CLOSE-REASONING here on purpose: an anthropic
-                                 ;; thinking span closes in CLOSE-SPANS, not on
-                                 ;; the first text delta after it.
-                                 ((and (equal delta-type "text_delta") text)
-                                  (assembly-text-delta asm (format nil "anthropic_text_~d" index) text))
-                                 ((and (equal delta-type "thinking_delta") thinking)
-                                  (when-let (entry (assoc index thinking-blocks))
-                                    (write-string thinking (second entry)))
-                                  (assembly-reasoning-delta asm (format nil "anthropic_reasoning_~d" index) thinking))
-                                 ;; The signature licenses replaying the thinking
-                                 ;; block on the next round. It surfaces as its own
-                                 ;; part — replay material consumers may persist —
-                                 ;; and never as display text.
-                                 ((and (equal delta-type "signature_delta") signature)
-                                  (when-let (entry (assoc index thinking-blocks))
-                                    (write-string signature (third entry)))
-                                  (assembly-signature-delta asm signature))
-                                 ((equal delta-type "input_json_delta")
-                                  (assembly-tool-fragment
-                                   asm index (json-value frame :string "delta" "partial_json"))))))
-      ("message_delta" (when-let (sr (json-value frame :string "delta" "stop_reason"))
-                         (setf stop-reason sr)
-                         (close-spans))
-                       (apply-anthropic-usage (lane-assembly-usage asm) (gethash "usage" frame)))
-      ("message_stop" (finish-stream)))))
+  (nlk:dispatch (json-value frame :string "type") equal
+    ;; Record the error now; the bracket decides at stream end whether it is fatal.
+    ("error" (record-stream-error (or (gethash "error" frame) frame) frame))
+    ("message_start"
+     (let ((message (json-value frame :object "message")))
+       (assembly-response-metadata asm message)
+       (apply-anthropic-usage asm.usage (json-value message :object "usage"))))
+    ("content_block_start"
+     (with-json ((index :integer "index" :default 0)
+                 (block :object "content_block")
+                 (kind (json-value block :string "type")))
+         frame
+       (cond
+         ((equal kind "tool_use")
+          (open-tool-buffer asm index :id (gethash "id" block) :name (gethash "name" block)))
+         ((member kind '("thinking" "redacted_thinking") :test #'equal)
+          ;; Both open a span, but redacted blocks arrive whole and never stream deltas.
+          (if (equal kind "thinking")
+              (push (list index (make-string-output-stream) (make-string-output-stream)) thinking-blocks)
+              (when-let (data (json-value block :string "data")) (push data redacted-data)))
+          (lifecycle-open-reasoning asm (format nil "anthropic_reasoning_~d" index))))))
+    ("content_block_delta"
+     (with-json ((index :integer "index" :default 0) (delta :object "delta")) frame
+       (nlk:dispatch (json-value delta :string "type") equal
+         ;; Unlike chat, only CLOSE-SPANS closes thinking, never the first text delta.
+         ("text_delta"
+          (when-let (text (json-value delta :string "text"))
+            (assembly-text-delta asm (format nil "anthropic_text_~d" index) text)))
+         ("thinking_delta"
+          (when-let (text (json-value delta :string "thinking"))
+            (when-let (entry (assoc index thinking-blocks)) (write-string text (second entry)))
+            (assembly-reasoning-delta asm (format nil "anthropic_reasoning_~d" index) text)))
+         ;; Signatures license replay but are never display text.
+         ("signature_delta"
+          (when-let (signature (json-value delta :string "signature"))
+            (when-let (entry (assoc index thinking-blocks)) (write-string signature (third entry)))
+            (assembly-signature-delta asm signature)))
+         ("input_json_delta" (advance-tool-buffer asm index :fragment (json-value delta :string "partial_json"))))))
+    ("message_delta"
+     (when-let (sr (json-value frame :string "delta" "stop_reason"))
+       (setf stop-reason sr)
+       (close-spans))
+     (apply-anthropic-usage asm.usage (gethash "usage" frame)))
+    ("message_stop" (finish-stream))))

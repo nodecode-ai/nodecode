@@ -237,24 +237,21 @@ own."
   ;; past the bound: the fact was admitted under the same bound and outgrew it
   ;; only by its envelope, the socket itself reads to 64 MiB, and refusing it
   ;; would leave the session unreadable to every shell that ever attaches.
-  (let ((runs (replay-frame-runs frames)))
-    (if (rest runs)
-        (loop for (run . more) on runs
-              do (setf index (send-replay-chunk state job run index
-                                                (and final-p (null more)) tail-p))
-              finally (return index))
-        (let ((json (replay-job-frame job (coerce frames 'vector) index final-p tail-p)))
-          (cond
-            ((or (<= (length json) nlk:+max-sync-frame-bytes+)
-                 (<= (length frames) 1))
-             (gw-peer-send-text state json)
-             (when final-p (bt2:signal-semaphore *replay-sent-semaphore*))
-             (1+ index))
-            (t
-             (let* ((half (floor (length frames) 2))
-                    (next (send-replay-chunk state job (subseq frames 0 half)
-                                             index nil tail-p)))
-               (send-replay-chunk state job (subseq frames half) next final-p tail-p))))))))
+  (labels ((send-run (run final)
+             (let ((json (replay-job-frame job run index final tail-p)))
+               (if (and (> (length json) nlk:+max-sync-frame-bytes+) (> (length run) 1))
+                   (let ((half (floor (length run) 2)))
+                     (send-run (subseq run 0 half) nil)
+                     (send-run (subseq run half) final))
+                   (progn
+                     (gw-peer-send-text state json)
+                     (when final (bt2:signal-semaphore *replay-sent-semaphore*))
+                     (incf index))))))
+    ;; Size once, even when a run needs halving. An empty replay still
+    ;; carries its terminal cursor and admission state.
+    (loop for (run . more) on (or (replay-frame-runs frames) '(nil))
+          do (send-run (coerce run 'vector) (and final-p (null more))))
+    index))
 
 ;;; --- the first pass -----------------------------------------------------------
 ;;; A replay is the whole log, folded by the shell in order and painted at its
@@ -356,10 +353,8 @@ the session's own facts past it alone."
         (return-from walk-replay))
       ;; A replay snapshot pages; its cursor runs on unfiltered rows.
       (loop
-        for facts = (remove-if (lambda (stored) (> stored.log-position cursor))
-                               (nlk:page-events :session-id session-id
-                                                :after after :limit 128
-                                                :as :facts))
+        for facts = (nlk:events :session-id session-id :after after :before (1+ cursor)
+                                :limit 128 :as :facts)
         do (unless facts
              (error "replay snapshot cursor ~d disappeared" cursor))
            (setf after (nlk::stored-fact-log-position (car (last facts))))
@@ -1135,6 +1130,11 @@ bytes, or a long tool result's with its workspace diff bounded
            (ignore-errors (bounded-result-payload stored.payload)))
       (nlk:json-verbatim stored.payload)))
 
+(defun session-fact-visible-p (kind turn-id visible-set)
+  "One display policy for stored replay, paged history and live publication."
+  (and (not (nlk:event-kind-replay-suppressed-p kind))
+       (nlk::turn-visible-p turn-id visible-set)))
+
 (defun visible-event-frames (session-id facts visible-set)
   "FACTS, STORED-FACTs, as the frames a client folds, less the
 replay-suppressed evidence kinds and the turn-bearing facts off VISIBLE-SET's
@@ -1144,8 +1144,7 @@ chain."
   ;; Without this, a payload would be decoded into an instance only to be
   ;; encoded back.
   (loop for stored in facts
-        unless (or (nlk:event-kind-replay-suppressed-p stored.kind)
-                   (not (nlk::turn-visible-p stored.turn-id visible-set)))
+        when (session-fact-visible-p stored.kind stored.turn-id visible-set)
           collect (accumulated-frame session-id stored.log-position stored.turn-id
                                      stored.kind (replay-payload stored)
                                      stored.event-id stored.command-id
@@ -1171,6 +1170,9 @@ would; else NIL."
                           :after after :as :count))
        after))
 
+(defun stream-delta-payload (turn-id delta)
+  (make-json-object "turn_id" turn-id "delta" delta))
+
 (defun send-replay-under-lock (gws peer &optional after &aux (session-id gws.id))
   "Queue one bounded replay job before subsequent live publications, and
 behind it what the round in flight streamed that the log does not hold yet.
@@ -1189,8 +1191,8 @@ AFTER, the log position the peer holds, makes it a resume when one can be
     ;; A resumed peer keeps what it folded of the round in flight, and the
     ;; partial carries each row whole: it voids its own first, as at a retry.
     (when (and resume partial)
-      (push (make-json-object "turn_id" (gethash "turn_id" (first partial))
-                              "delta" (make-json-object "type" "stream_reset"))
+      (push (stream-delta-payload (gethash "turn_id" (first partial))
+                                  (make-json-object "type" "stream_reset"))
             partial))
     (prog1 (enqueue-peer-frame peer job :session-id session-id
                                :cursor cursor :cursor-present-p (plusp cursor))
@@ -1210,7 +1212,7 @@ when that memory does not reach back to CURSOR."
   "Publish committed durable facts after PREVIOUS-CURSOR in bounded pages."
   ;; The live stream carries exactly what a replay of the same log would:
   ;; replay-suppressed evidence kinds are dropped, and turn-bearing facts pass
-  ;; the SAME visibility predicate replay uses (EVENT-VISIBLE-P against the
+  ;; the SAME visibility predicate replay uses (SESSION-FACT-VISIBLE-P against the
   ;; current head chain) — one predicate, so a continuously-connected peer and
   ;; a reconnecting peer fold the same transcript by construction. A fresh
   ;; TURN.STARTED is the head the instant it commits (newest-started-wins head
@@ -1235,10 +1237,7 @@ when that memory does not reach back to CURSOR."
     while events
     do (dolist (event events)
          (setf cursor event.log-position)
-         (unless (or (nlk:event-kind-replay-suppressed-p
-                      event.kind)
-                     (and visible-set
-                          (not (nlk:event-visible-p event visible-set))))
+         (when (session-fact-visible-p event.kind event.turn-id visible-set)
            (publish-event session-id "session_stream_event"
                           (make-json-object
                            "frame" (accumulated-event-frame session-id event))
@@ -1253,6 +1252,12 @@ snake_case wire name."
                              collect (substitute #\_ #\- (string-downcase key))
                              collect (getf plist key)))))
 
+(defun stream-row-delta (kind value &optional name arguments)
+  "A streamed row, live or replayed. VALUE is text or the tool's stream index."
+  (ecase kind
+    (:tool-call (make-json-object "type" "tool_call" "index" value "name" name "arguments" arguments))
+    ((:text :reasoning) (make-json-object "type" (if (eq kind :text) "text" "reasoning") "text" value))))
+
 (defun turn-part-projector (session-id turn-id)
   "The gateway's one stream-part reducer: project each STREAM-PART into the
 item_delta wire shape."
@@ -1263,18 +1268,13 @@ item_delta wire shape."
   (lambda (part &aux (kind part.kind)
                      (info part.payload))
     (flet ((delta (object)
-             (publish-event session-id "item_delta"
-                            (make-json-object
-                             "turn_id" turn-id "delta" object))))
+             (publish-event session-id "item_delta" (stream-delta-payload turn-id object))))
       (case kind
-        ((:text-delta :reasoning-delta)
-         (delta (make-json-object "type" (if (eq kind :text-delta) "text" "reasoning")
-                                  "text" part.text)))
+        (:text-delta (delta (stream-row-delta :text part.text)))
+        (:reasoning-delta (delta (stream-row-delta :reasoning part.text)))
         ((:tool-input-start :tool-input-delta)
-         (delta (make-json-object "type" "tool_call"
-                                  "index" part.index
-                                  "name" part.tool-name
-                                  "arguments" (if (eq kind :tool-input-start) "" part.arguments))))
+         (delta (stream-row-delta :tool-call part.index part.tool-name
+                                  (if (eq kind :tool-input-start) "" part.arguments))))
         (:stream-retry
          (delta (json-object "type" "stream_reset"
                              :when info "retry"
@@ -1432,17 +1432,13 @@ retry's countdown, or each streamed row whole so far."
                    (when (> event.log-position cursor) (return))
                    (stream-partial-seat partial event.kind event.log-position event.payload))
                  (setf after (min cursor (nlk:event-log-position (car (last events)))))))
-      (flet ((payload (delta) (make-json-object "turn_id" partial.turn-id "delta" delta)))
-        (if partial.reset
-            (list (payload (stream-partial-replayed-reset partial)))
-            ;; A row is (:TEXT BUFFER), (:REASONING BUFFER) or (:TOOL-CALL INDEX NAME ARGUMENTS).
-            (loop for (kind buffer-or-index name arguments) in partial.rows
-                  collect (payload
-                           (if (eq kind :tool-call)
-                               (make-json-object "type" "tool_call" "index" buffer-or-index
-                                                 "name" name "arguments" arguments)
-                               (make-json-object "type" (if (eq kind :text) "text" "reasoning")
-                                                 "text" (copy-seq buffer-or-index))))))))))
+      (if partial.reset
+          (list (stream-delta-payload partial.turn-id (stream-partial-replayed-reset partial)))
+          (loop for (kind value name arguments) in partial.rows
+                ;; Never enqueue the buffer the next fragment will mutate.
+                for snapshot = (if (eq kind :tool-call) value (copy-seq value))
+                collect (stream-delta-payload partial.turn-id
+                                              (stream-row-delta kind snapshot name arguments)))))))
 
 ;;; The latch is only ever held transiently — a finishing worker holds it
 ;;; between its terminal fact and its cleanup — so expiry means the invariant
@@ -3454,12 +3450,11 @@ AIM-PROVIDER or AIM-MODEL and no session, that target over the gateway's."
 (GATEWAY-TARGET-JSON): ?session_id= scopes it to that session; without one,
 ?provider= and ?model= aim it at a session not yet opened."
   (:route :get "/api/gateway/target" "turn target")
-  (let ((query (lambda (name)
-                 (json-value (cdr (assoc name (gateway-query-parameters env) :test #'string=))
-                             :text))))
-    (gateway-target-json :session-id (funcall query "session_id")
-                         :aim-provider (funcall query "provider")
-                         :aim-model (funcall query "model"))))
+  (let ((query (gateway-query-parameters env)))
+    (flet ((text (name) (json-value (cdr (assoc name query :test #'string=)) :text)))
+      (gateway-target-json :session-id (text "session_id")
+                           :aim-provider (text "provider")
+                           :aim-model (text "model")))))
 
 (define-gateway-route handle-gateway-prompts-http (env)
   "GET /api/gateway/prompts — every prompt this store committed to a turn,
@@ -3550,19 +3545,40 @@ a surface that draws one wears (a room's card its edge), NIL for none."
         :hint hint :summary summary :summary-tone summary-tone :tone tone
         :tabs tabs :picture picture :rows rows))
 
+(defun dialog-tone-name (tone)
+  (and tone (string-downcase (string tone))))
+
+(defun dialog-entry-json (entry &optional row-p)
+  "The shared answer shape of a row and its options. Only the primary row
+also carries its selection value, composer gesture, and nested options."
+  (let ((run (when-let (run (getf entry :run))
+               (json-object (:getf run :opt "enter" "space")))))
+    (json-object
+     :when row-p "key" (or (getf entry :key) "")
+     "label" (or (getf entry :label) "")
+     "detail" (or (getf entry :detail) "")
+     (:getf (and row-p entry) :opt "suffix" "value" "verb")
+     :opt "run" (and row-p run)
+     :opt "ask" (when-let (ask (and row-p (getf entry :ask)))
+                  (json-object (:getf ask "label" "line")
+                               (:getf ask :opt "placeholder" "verb")))
+     "mark" (or (getf entry :mark) "")
+     :opt "run" (unless row-p run)
+     :opt "mark_tone" (and row-p (dialog-tone-name (getf entry :mark-tone)))
+     :opt "heading" (and row-p (getf entry :heading) t)
+     :opt "options" (when-let (options (and row-p (getf entry :options)))
+                      (map 'vector #'dialog-entry-json options)))))
+
 (defun dialog-json (dialog)
   "DIALOG (LIST-DIALOG) as the JSON object an answer carries."
-  ;; A member the spec leaves NIL is absent rather than JSON false: an absent
-  ;; hint and a false one read the same, and the reader's defaults live on its
-  ;; side.
-  (flet ((tone (name) (and name (string-downcase (string name)))))
-    (json-object
+  ;; Optional members left NIL use the readers' own defaults.
+  (json-object
      (:getf dialog "title" "context")
      "searchable" (and (getf dialog :searchable) t)
      (:getf dialog "search_placeholder" "empty_label")
      (:getf dialog :opt "no_match_label" "hint" "summary")
-     :opt "summary_tone" (tone (getf dialog :summary-tone))
-     :opt "tone" (tone (getf dialog :tone))
+     :opt "summary_tone" (dialog-tone-name (getf dialog :summary-tone))
+     :opt "tone" (dialog-tone-name (getf dialog :tone))
      :opt "tabs" (when-let (tabs (getf dialog :tabs))
                    (map 'vector
                         (lambda (tab)
@@ -3577,32 +3593,7 @@ a surface that draws one wears (a room's card its edge), NIL for none."
                                                        (coerce (getf picture :palette) 'vector))
                                    :opt "beside" (and (getf picture :beside) t)
                                    :opt "strip" (getf picture :strip)))
-     "rows" (map 'vector
-                 (lambda (row)
-                   (json-object
-                    "key" (or (getf row :key) "")
-                    "label" (or (getf row :label) "")
-                    "detail" (or (getf row :detail) "")
-                    (:getf row :opt "suffix" "value" "verb")
-                    :opt "run" (when-let (run (getf row :run))
-                                 (json-object (:getf run :opt "enter" "space")))
-                    :opt "ask" (when-let (ask (getf row :ask))
-                                 (json-object (:getf ask "label" "line")
-                                              (:getf ask :opt "placeholder" "verb")))
-                    "mark" (or (getf row :mark) "")
-                    :opt "mark_tone" (tone (getf row :mark-tone))
-                    :opt "heading" (and (getf row :heading) t)
-                    :opt "options" (when-let (options (getf row :options))
-                                     (map 'vector
-                                          (lambda (option)
-                                            (json-object
-                                             "label" (or (getf option :label) "")
-                                             "detail" (or (getf option :detail) "")
-                                             "mark" (or (getf option :mark) "")
-                                             :opt "run" (when-let (run (getf option :run))
-                                                          (json-object (:getf run :opt "enter" "space")))))
-                                          options))))
-                 (getf dialog :rows)))))
+     "rows" (map 'vector (lambda (row) (dialog-entry-json row t)) (getf dialog :rows))))
 
 (defvar *slash-effects* nil
   "The effects the caller of the slash line being run performs, as keywords:

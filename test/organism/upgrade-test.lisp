@@ -61,6 +61,17 @@ of LINES on a line of its own after it; an OLD of \"\" replaces nothing."
   (dolist (file files root)
     (write-temp-file (merge-pathnames (car file) root) (cdr file))))
 
+(deftest upgrade-uses-one-system-snapshot-per-side ()
+  (with-temp-trees ((old "upgrade-old") (new "upgrade-new"))
+    (write-upgrade-tree old *upgrade-old-tree*)
+    (write-upgrade-tree new *upgrade-old-tree*)
+    (let ((reads 0))
+      (with-stubbed-fdefinition (nlk::tree-systems (root &key in-root)
+                                  (incf reads)
+                                  (funcall original root :in-root in-root))
+        (nlk::classify-upgrade (merge-pathnames "src/src/" old) (merge-pathnames "src/src/" new)))
+      (is (= 2 reads) "file ordering and the dependency gate share one read of each tree"))))
+
 (deftests upgrade (old-tree new-tree expected)
   ;; A row is a change between two trees and what the plan carries for it:
   ;; EXPECTED is plan keys and the values they must hold, :LINE the plan's

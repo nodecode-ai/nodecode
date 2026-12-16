@@ -226,8 +226,17 @@ the catalog's row when BASE is that provider's api, else the host's words
               (format nil "~a-~a" id (provider-id-text world))
               id)))))
 
-(defun provider-fact (index trail source world)
+(defun provider-fact (index trail source world &aux (key (apply #'text-of index +key-names+))
+                                                    (key-env (apply #'text-of index +key-env-names+)))
   "The :PROVIDER fact a credential entry yields, or NIL when no id resolves."
+  ;; A key only where credentials belong: its file, a container, or an endpoint.
+  (unless (and (or (secret-looking-p key) key-env)
+               (or (some (lambda (k) (member (normalize-key k) +credential-containers+ :test #'string=)) trail)
+                   (member (normalize-key (pathname-name (pathname (or source ""))))
+                           '("auth" "credentials" "authprofiles" "keys" "secrets" "apikeys" "env")
+                           :test #'equal)
+                   (text-of-base index)))
+    (return-from provider-fact nil))
   ;; An endpoint under a built-in's name that is not the built-in's own is
   ;; another provider that a home files under a wire's name -- Qwen Code lists
   ;; every OpenAI-compatible endpoint under `modelProviders.openai'. It lands
@@ -243,8 +252,6 @@ the catalog's row when BASE is that provider's api, else the host's words
                            (not (equal (endpoint-host base) (endpoint-host own)))))
                     (endpoint-id base world))
                    (t claimed)))
-         (key (apply #'text-of index +key-names+))
-         (key-env (apply #'text-of index +key-env-names+))
          (wire (string-downcase
                 (or (text-of index "sdk" "wireApi" "apiMode" "npm" "protocol" "format" "type")
                     "")))
@@ -323,32 +330,29 @@ beside `args'."
   (cond ((trim-text value) (list (trim-text value)))
         ((vectorp value) (string-members value))))
 
-(defun mcp-map-p (object trail)
-  "Whether OBJECT is a map of MCP servers: every member a server, and
-either more than one of them or a key that names the map."
-  (and (hash-table-p object)
-       (plusp (hash-table-count object))
-       (loop for entry being the hash-values of object
-             ;; A server by structure: only server members, and a command or an http(s) url.
-             always (and (hash-table-p entry)
-                         (plusp (hash-table-count entry))
-                         ;; Every member an MCP server entry may carry, normalized.
-                         (loop for name being the hash-keys of entry
-                               always (member (normalize-key name)
-                                              '("command" "args" "env" "url" "headers" "type" "transport"
-                                                "enabled" "disabled" "timeout" "timeoutms" "startuptimeoutsec"
-                                                "tooltimeoutsec" "cwd" "description" "name" "alwaysallow"
-                                                "autoapprove" "trust" "icon" "note" "tools" "envfile"
-                                                "startuptimeoutms" "roots" "oauth" "headersenv" "workingdirectory"
-                                                "environment" "scope" "disabledtools" "instructions")
-                                              :test #'string=))
-                         (let ((index (object-index entry)))
-                           (or (command-words (member-of index "command"))
-                               (url-p (text-of index "url"))))))
-       (or (> (hash-table-count object) 1)
-           (member (normalize-key (car (last trail)))
-                   '("mcpservers" "mcp" "servers" "mcpserver" "contextservers" "mcpservermap")
-                   :test #'equal))))
+(defparameter +mcp-member-names+
+  '("command" "args" "env" "url" "headers" "type" "transport" "enabled" "disabled"
+    "timeout" "timeoutms" "startuptimeoutsec" "tooltimeoutsec" "cwd" "description" "name"
+    "alwaysallow" "autoapprove" "trust" "icon" "note" "tools" "envfile" "startuptimeoutms"
+    "roots" "oauth" "headersenv" "workingdirectory" "environment" "scope" "disabledtools" "instructions")
+  "Every normalized member an MCP server entry may carry.")
+
+(defun mcp-entries (object trail)
+  "Recognize the whole server map before emitting any facts. Keep each index
+and command for MCP-FACTS. A single entry needs a map name as well."
+  (when (or (> (hash-table-count object) 1)
+            (member (normalize-key (car (last trail)))
+                    '("mcpservers" "mcp" "servers" "mcpserver" "contextservers" "mcpservermap")
+                    :test #'equal))
+    (loop for name being the hash-keys of object using (hash-value entry)
+          for index = (and (hash-table-p entry)
+                           (loop for key being the hash-keys of entry
+                                 always (member (normalize-key key) +mcp-member-names+ :test #'string=))
+                           (object-index entry))
+          for command = (and index (command-words (member-of index "command")))
+          for url = (and index (text-of index "url"))
+          unless (or command (url-p url)) return nil
+          collect (list name index command url))))
 
 (defun string-keyed-members (table &aux (kept (nlk:json-object)))
   "TABLE's members under string keys, as an object; NIL when there are none."
@@ -358,12 +362,9 @@ either more than one of them or a key that names the map."
             do (setf (gethash key kept) (if (stringp value) value (princ-to-string value)))))
   (and (plusp (hash-table-count kept)) kept))
 
-(defun mcp-facts (object trail source world)
-  (loop for name being the hash-keys of object using (hash-value entry)
-        for index = (object-index entry)
-        for command = (command-words (member-of index "command"))
+(defun mcp-facts (entries trail source world)
+  (loop for (name index command url) in entries
         for args = (append (rest command) (string-members (member-of index "args")))
-        for url = (text-of index "url")
         for timeout-ms = (let ((ms (member-of index "timeoutMs")) (s (member-of index "timeout")))
                           (if (realp ms) ms (and (realp s) (* 1000 s))))
         for server = (nlk:json-object
@@ -403,15 +404,14 @@ either more than one of them or a key that names the map."
       (let* ((provider (or (and sub (apply #'text-of sub +model-provider-names+))
                            (apply #'text-of index +model-provider-names+)))
              (at (position-if (lambda (ch) (member ch '(#\/ #\:))) model))
-             (rest (and at (subseq model (1+ at))))
-             (id (or (and provider (provider-id-text provider))
-                     (and at (provider-id-text (subseq model 0 at)))))
+             (prefix (and at (provider-id-text (subseq model 0 at))))
+             (id (or (and provider (provider-id-text provider)) prefix))
              ;; A provider named beside the model owns the whole text unless
              ;; the text leads with that provider: openrouter's model is
              ;; `anthropic/claude-sonnet-4.5', ollama's `llama3:8b'.
-             (name (cond ((and at (zerop (length rest))) model)
-                         ((and provider at (not (equal (provider-id-text (subseq model 0 at)) id))) model)
-                         (t (or rest model)))))
+             (name (if (and at (< (1+ at) (length model)) (or (not provider) (equal prefix id)))
+                       (subseq model (1+ at))
+                       model)))
         (make-fact :kind :model :id name :world world
                    :source (format nil "~a~@[ ~{~a~^.~}~]" source trail)
                    :value (list :model name :provider id
@@ -509,14 +509,15 @@ as `~/', second."
                           (or (text-of section "token" "botToken") (text-of index token-env)))
           ;; `dmPolicy: disabled' refuses direct messages, so allowFrom lets people in only in groups.
           for dms-off = (equalp (text-of section "dmPolicy") "disabled")
+          for allowed = (allowlist-ids (member-of section "allowFrom"))
           for users = (nlk:distinct
                        (append (allowlist-ids (member-of section "allowedUsers"))
-                               (and (not dms-off) (allowlist-ids (member-of section "allowFrom")))
+                               (and (not dms-off) allowed)
                                (split-ids (text-of index (format nil "~a_ALLOWED_USERS" upper)))))
           ;; Who may talk only in a group is not let in: a listed user talks here anywhere.
           for left = (append (and (allowlist-ids (member-of section "groupAllowFrom"))
                                   (list "groupAllowFrom left out: it names who may talk in groups, and no group is imported"))
-                             (and dms-off (allowlist-ids (member-of section "allowFrom"))
+                             (and dms-off allowed
                                   (list "allowFrom left out: direct messages are off there (dmPolicy disabled), and no group is imported")))
           for homes = (list (chat-id-of (text-of section "homeChannel"))
                             (chat-id-of (text-of index (format nil "~a_HOME_CHANNEL" upper))))
@@ -549,10 +550,10 @@ as `~/', second."
   (let ((facts '())
         ;; A bounded probe: a home is read on a first frame; one pathological file must not own it.
         (budget 4000))
-    (labels ((visit (object index trail)
+    (labels ((visit (object index trail &aux (servers (mcp-entries object trail)))
                (cond
-                 ((mcp-map-p object trail)
-                  (setf facts (revappend (mcp-facts object trail source world) facts))
+                 (servers
+                  (setf facts (revappend (mcp-facts servers trail source world) facts))
                   t)
                  ;; An OAuth grant, named, never carried; a grant-named member must look like a token.
                  ((or (some (lambda (name) (secret-looking-p (text-of index name)))
@@ -570,20 +571,8 @@ as `~/', second."
                           facts))
                   t)
                  (t
-                  ;; A key where a credential belongs: its file, a key saying so, or an endpoint.
-                  (when (and (or (secret-looking-p (apply #'text-of index +key-names+))
-                                 (apply #'text-of index +key-env-names+))
-                             (or (some (lambda (key)
-                                         (member (normalize-key key) +credential-containers+
-                                                 :test #'string=))
-                                       trail)
-                                 (member (normalize-key (pathname-name (pathname (or source ""))))
-                                         '("auth" "credentials" "authprofiles" "keys" "secrets"
-                                           "apikeys" "env")
-                                         :test #'equal)
-                                 (text-of-base index)))
-                    (nlk:when-let (fact (provider-fact index trail source world))
-                      (push fact facts)))
+                  (nlk:when-let (fact (provider-fact index trail source world))
+                    (push fact facts))
                   (setf facts (revappend (env-map-facts index source world) facts))
                   (dolist (fact (list (model-fact index trail source world)
                                       (cron-job-fact index source world)))

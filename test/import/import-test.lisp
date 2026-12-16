@@ -901,6 +901,16 @@
       (is (every (lambda (item) (search "section already here" (nik:item-reason item)))
                  (items plan "telegram"))))))
 
+(deftest import-groups-keep-first-mention-and-separate-tokenless-bots ()
+  (flet ((bot (world token)
+           (nik::make-home :name world :facts
+                           (list (nik::make-fact :kind :channel :id "telegram" :source "test" :world world
+                                                 :value (list :token token :users (list world)))))))
+    (let ((plan (nik::%make-plan :homes (list (bot "a" +fixture-token+) (bot "b" nil)
+                                             (bot "c" +fixture-token+) (bot "d" nil)))))
+      (is (equal '(("a" "c") ("b") ("d"))
+                 (loop for group in (nik::bot-groups plan) collect (mapcar #'nik::fact-world group)))))))
+
 (deftest import-merges-a-bot-two-homes-share (with-import-runtime (home box :hermes :openclaw))
   ;; The same token is the same bot, whichever harness holds it: one section,
   ;; and its allowlist and owners are the union of both homes' -- each

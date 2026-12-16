@@ -179,39 +179,32 @@ makes, else COMMAND."
 first left out when CUT -- a tail kept by bytes begins partway into a line."
   (format nil "~{~a~^~%~}" (if cut (rest lines) lines)))
 
-(defun exec-json (band)
-  "One running exec of the band (BG-BAND-ROW) as a client is sent it: its id
-for interrupt_exec, the call that ran it -- an id no later image reuses, as
-exec ids restart with each -- what it runs (EXEC-TITLE), and every line of
-its output the band keeps, CUT when it wrote more before them."
-  (let* ((lines (remove "" (nlk:lines (octets-to-text band.output-tail)) :test #'equal))
-         (cut (> (bg-row-written-lines band) (length lines))))
-    (json-object :opt "exec_id" band.shell-session-id :opt "call_id" band.tool-call-id
-                 "command" (exec-title band.command) "status" (string-downcase band.status)
+(defun exec-output-json (id call command status output &key written shell)
+  "The common running and exited exec shape. SHELL supplies the exit's
+status and the truncation flag recorded by the watcher."
+  (let* ((lines (remove "" (nlk:lines output) :test #'equal))
+         (cut (if shell (json-value shell :boolean "tail_cut") (> written (length lines))))
+         (shell-exit (json-value shell :integer "shell_exit")))
+    (json-object :opt "exec_id" id :opt "call_id" call
+                 "command" (exec-title command) "status" status
+                 :when shell "end" (exec-end (json-value shell :integer "exit_code") shell-exit)
+                 :opt "shell_exit" shell-exit
                  "tail" (exec-tail-text lines cut)
-                 :when cut "cut" t)))
+                 :when cut "cut" t
+                 :opt "error" (json-value shell :string "error")
+                 :opt "stopped" (json-value shell :object "stopped"))))
+
+(defun exec-json (band)
+  "One running exec, with its retained output and id for interrupt_exec."
+  (exec-output-json band.shell-session-id band.tool-call-id band.command (string-downcase band.status)
+                    (octets-to-text band.output-tail) :written (bg-row-written-lines band)))
 
 (defun row-exec-json (row)
-  "ROW's exec as a closed card, when ROW is a call that ran on in the
-background and exited: EXEC-JSON's shape, read from the exit's document on
-the row (APPLY-BACKGROUND-SHELL-EXIT), with how it ended (EXEC-END), its
-last (sh ...)'s status and the report of the condition it failed on. NIL for
-every other row."
+  "The same exec shape when a background call exited, from its exit fact."
   (when-let (shell (row-exit-document row))
-    (let ((shell-exit (json-value shell :integer "shell_exit"))
-          (cut (json-value shell :boolean "tail_cut")))
-      (json-object :opt "exec_id" (json-value shell :integer "shell_session_id")
-                   :opt "call_id" row.tool-call-id
-                   "command" (exec-title (or (json-value shell :string "command") ""))
-                   "status" "exited"
-                   "end" (exec-end (json-value shell :integer "exit_code") shell-exit)
-                   :opt "shell_exit" shell-exit
-                   "tail" (exec-tail-text (remove "" (nlk:lines (or (json-value shell :string "tail") ""))
-                                                  :test #'equal)
-                                          cut)
-                   :when cut "cut" t
-                   :opt "error" (json-value shell :string "error")
-                   :opt "stopped" (json-value shell :object "stopped")))))
+    (exec-output-json (json-value shell :integer "shell_session_id") row.tool-call-id
+                      (or (json-value shell :string "command") "") "exited"
+                      (or (json-value shell :string "tail") "") :shell shell)))
 
 (defun context-json (state session-id &aux (usage (gethash "context_usage" state))
                                            (model (getf usage :model))
@@ -230,8 +223,8 @@ one, or NIL when nothing did: its rows, the turn, the execs running in it,
 and what its context holds."
   ;; The caller holds VIEW's lock.
   (let ((reset view.reset-p) (rows '()) (order '()) (gone '()) (live (make-hash-table)))
-    (loop for row in (append (gethash "history_rows" view.state) (gethash "tail_rows" view.state))
-          for id = (or (gethash row view.ids) (setf (gethash row view.ids) (incf view.next-id)))
+    (loop for row in (transcript-rows view.state)
+          for id = (alexandria:ensure-gethash row view.ids (incf view.next-id))
           for signature = (and (not reset) (gethash id view.sent))
           do (push id order)
              (setf (gethash id live) t)
@@ -275,7 +268,7 @@ and what its context holds."
                      :opt "gone" (and gone (coerce gone 'vector))
                      :opt "order" (and (or reset moved) (coerce order 'vector))
                      :opt "reset" reset
-                     :opt "execs" (and execs (coerce (mapcar #'exec-json bands) 'vector))
+                     :opt "execs" (and execs (map 'vector #'exec-json bands))
                      :opt "context" (and context (context-json view.state view.session-id))
                      "turn" (destructuring-bind (active turn-id verb) turn
                               (json-object "active" (and active t)

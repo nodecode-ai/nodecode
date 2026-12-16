@@ -76,9 +76,18 @@ row-major in DATA."
   (%make-pixels width height channels
                 (make-array (* width height channels) :element-type '(unsigned-byte 8))))
 
-(defun big-endian (octets index count)
-  "The COUNT bytes of OCTETS at INDEX as one unsigned integer, high byte first."
-  (loop for i below count sum (ash (aref octets (+ index i)) (* 8 (- count i 1)))))
+(declaim (inline image-uint))
+(defun image-uint (octets index count &optional little)
+  "Read COUNT bytes from INDEX, in network order unless LITTLE."
+  (loop for i below count
+        sum (ash (aref octets (+ index i)) (* 8 (if little i (- count i 1))))))
+
+(defun decode-pixel-image (decoder octets format)
+  "Adapt DECODER's decoded samples to PIXELS; its errors cost the picture, not the turn."
+  (handler-case (multiple-value-bind (data width height channels) (funcall decoder octets)
+                  (%make-pixels width height channels data))
+    (error (e)
+      (error 'image-unfit :reason (format nil "the ~a does not decode here: ~a" format e)))))
 
 ;;; --- PNG, read ---------------------------------------------------------------
 ;;; Every PNG the format allows: gray, RGB, palette, gray with alpha and RGBA,
@@ -126,12 +135,12 @@ channel, a palette or RGB without it three, anything with alpha or a tRNS
 four. Signals IMAGE-UNFIT on bytes it cannot read."
   (let ((pos 8) (end (length octets)) width height depth color interlace palette transparency (idat '()))
     (loop while (<= (+ pos 12) end)
-          do (let* ((length (big-endian octets pos 4))
+          do (let* ((length (image-uint octets pos 4))
                     (type (map 'string #'code-char (subseq octets (+ pos 4) (+ pos 8))))
                     (start (+ pos 8))
                     (stop (min end (+ start length))))
                (cond ((string= type "IHDR")
-                      (setf width (big-endian octets start 4) height (big-endian octets (+ start 4) 4)
+                      (setf width (image-uint octets start 4) height (image-uint octets (+ start 4) 4)
                             depth (aref octets (+ start 8)) color (aref octets (+ start 9))
                             interlace (aref octets (+ start 12))))
                      ((string= type "PLTE") (setf palette (subseq octets start stop)))
@@ -149,13 +158,13 @@ four. Signals IMAGE-UNFIT on bytes it cannot read."
       (when (and (= color 3) (null palette)) (refuse "the PNG names a palette it does not carry"))
       (let* ((samples (ecase color (0 1) (2 3) (3 1) (4 2) (6 4)))
              (bpp (max 1 (floor (* samples depth) 8)))
-             (passes (if (eql interlace 1) +adam7+ '((0 0 1 1))))
+             (passes (loop for (x0 y0 dx dy) in (if (eql interlace 1) +adam7+ '((0 0 1 1)))
+                           for pw = (ceiling (max 0 (- width x0)) dx)
+                           for ph = (ceiling (max 0 (- height y0)) dy)
+                           when (and (plusp pw) (plusp ph))
+                             collect (list x0 y0 dx dy pw ph (ceiling (* pw samples depth) 8))))
              (channels (cond ((or (member color '(4 6)) transparency) 4) ((= color 0) 1) (t 3)))
-             (expected (loop for (x0 y0 dx dy) in passes
-                             for pw = (ceiling (max 0 (- width x0)) dx)
-                             for ph = (ceiling (max 0 (- height y0)) dy)
-                             when (and (plusp pw) (plusp ph))
-                               sum (* ph (1+ (ceiling (* pw samples depth) 8)))))
+             (expected (loop for (nil nil nil nil nil ph stride) in passes sum (* ph (1+ stride))))
              (raw (progn
                     (when (> expected (* 4 *image-max-pixels*))
                       (refuse (format nil "it would open at ~:d bytes" expected)))
@@ -166,17 +175,13 @@ four. Signals IMAGE-UNFIT on bytes it cannot read."
              (data (pixels-data out))
              (offset 0))
         (when (< (length raw) expected) (refuse "its image data stops short"))
-        (loop for (x0 y0 dx dy) in passes
-              for pw = (ceiling (max 0 (- width x0)) dx)
-              for ph = (ceiling (max 0 (- height y0)) dy)
-              for stride = (ceiling (* pw samples depth) 8)
-              when (and (plusp pw) (plusp ph))
-                do (loop for row below ph
-                         for start = (+ offset 1 (* row (1+ stride)))
-                         do (png-unfilter raw start stride bpp (and (plusp row) (- start stride 1)))
-                            (png-put-row raw start pw depth color palette transparency
-                                         data channels width x0 dx (+ y0 (* row dy))))
-                   (incf offset (* ph (1+ stride))))
+        (loop for (x0 y0 dx dy pw ph stride) in passes
+              do (dotimes (row ph)
+                   (let ((start (+ offset 1 (* row (1+ stride)))))
+                     (png-unfilter raw start stride bpp (and (plusp row) (- start stride 1)))
+                     (png-put-row raw start pw depth color palette transparency
+                                  data channels width x0 dx (+ y0 (* row dy)))))
+                 (incf offset (* ph (1+ stride))))
         out))))
 
 (defun png-put-row (raw start pw depth color palette transparency data channels width x0 dx y)
@@ -196,7 +201,7 @@ CHANNELS-sample image WIDTH wide, at row Y from column X0 every DX columns."
            (top (1- (ash 1 depth)))
            (key (and transparency (member color '(0 2))
                      (loop for i from 0 below (length transparency) by 2
-                           collect (big-endian transparency i 2)))))
+                           collect (image-uint transparency i 2)))))
       (declare (type fixnum samples top))
       (flet ((sample (i k)
                (declare (type fixnum i k))
@@ -375,7 +380,7 @@ white, RGB copied."
   (let ((pos 2) (end (length octets)))
     (loop while (< (+ pos 4) end)
           do (unless (= (aref octets pos) #xFF) (return 1))
-             (let ((marker (aref octets (1+ pos))) (length (big-endian octets (+ pos 2) 2)))
+             (let ((marker (aref octets (1+ pos))) (length (image-uint octets (+ pos 2) 2)))
                (when (member marker '(#xDA #xD9)) (return 1))
                (when (and (= marker #xE1) (< (+ pos 10) end)
                           (equalp (subseq octets (+ pos 4) (+ pos 10)) #(69 120 105 102 0 0)))
@@ -385,9 +390,7 @@ white, RGB copied."
                      (flet ((u (at count)
                               (if (> (+ at count) end)
                                   0
-                                  (if little
-                                      (loop for i below count sum (ash (aref octets (+ at i)) (* 8 i)))
-                                      (big-endian octets at count)))))
+                                  (image-uint octets at count little))))
                        (let* ((ifd (+ tiff (u (+ tiff 4) 4))) (entries (u ifd 2)))
                          (or (loop for e below entries
                                    for at = (+ ifd 2 (* 12 e))
