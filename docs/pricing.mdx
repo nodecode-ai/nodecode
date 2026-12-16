@@ -1,6 +1,6 @@
 ---
 title: Pricing
-summary: "The hosted models are paid per token from a balance you top up: how much a top-up can be, auto top-up, what each model costs on a weekday and at the weekend, how many calls run at once, and what a call answers when the balance is empty."
+summary: "The hosted models are paid per token from a balance you top up: how much a top-up can be, auto top-up, what each model costs, how many calls run at once, and what a call answers when the balance is empty."
 ---
 
 {/* Plans are off: no plan is sold, the API per token is. To sell plans again, bring back this page's plan sections: commit fb85833 ("docs: pricing reads open when sales open") has them with their prices. */}
@@ -37,9 +37,9 @@ A call costs its tokens at the model's price: input the model had cached, the re
 | Decide v1 | 0.04 | 0.04 | Free |
 | Image v1 | 0.04 an image | | |
 
-These are the weekday prices, the same at every hour. Every weekend, from Saturday 00:00 to Monday 00:00 Amsterdam time, every token and image costs 50% less: Cyber v1 0.0045, 0.165 and 0.66, Decide v1's input 0.02, Image v1 0.02 an image. A call is priced by when it starts.
+These prices hold at every hour, every day.
 
-Cyber v1's context window is 1,048,576 tokens (1M); a longer prompt is refused by the model and costs nothing. A request with more than 262,144 tokens of input pays four times the cached input price for its cached input. A typical call of our own agent, 89K cached and 2.5K new input tokens and 1.3K output, costs about 0.0033 on Cyber v1 on a weekday, so a top-up of 2 pays for about 600 of them, and about 1,200 at the weekend.
+Cyber v1's context window is 1,048,576 tokens (1M); a longer prompt is refused by the model and costs nothing. A request with more than 262,144 tokens of input pays four times the cached input price for its cached input. A typical call of our own agent, 89K cached and 2.5K new input tokens and 1.3K output, costs about 0.0033 on Cyber v1, so a top-up of 2 pays for about 600 of them.
 
 The cost is taken once the model has answered and shows beside the call under [Usage](https://nodecode.ai/account/usage). The tokens are the model's own count; when the model reports none, they are estimated from the size of the call and its answer, about four bytes a token. A balance held in both currencies is spent in euros first.
 

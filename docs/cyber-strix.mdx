@@ -42,9 +42,9 @@ export STRIX_LLM_CACHED_INPUT_COST_PER_MTOK="0.009"
 export STRIX_LLM_OUTPUT_COST_PER_MTOK="1.32"
 ```
 
-They are the weekday prices. From Friday 00:00 to Monday 00:00 Amsterdam time every token costs half, so a weekend scan costs half of what Strix reports, and they leave out the 4x cached price a request pays above 262,144 input tokens.
+They are the standard list prices, and leave out the 4x cached price a request pays above 262,144 input tokens.
 
-With them set, Strix reports what a scan costs as it runs, and an agentic loop is a very cacheable one: on a 37-line Flask app in quick mode, Strix 1.7.1 made 258 requests in 9 minutes, 20.7M input tokens of which 19.96M were cache hits, and 122.7k output tokens, and reported $0.59 on 2026-11-26, a weekday. Nearly all of the input is the same prefix on every call, so the cached-input price does the work and the full input price pays for the 0.7M that differed.
+With them set, Strix reports what a scan costs as it runs, and an agentic loop is a very cacheable one: on a 37-line Flask app in quick mode, Strix 1.7.1 made 258 requests in 9 minutes, 20.7M input tokens of which 19.96M were cache hits, and 122.7k output tokens, and reported $0.59 on 2026-11-26. Nearly all of the input is the same prefix on every call, so the cached-input price does the work and the full input price pays for the 0.7M that differed.
 
 ## Where its sandbox cannot read
 
