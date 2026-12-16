@@ -2,7 +2,7 @@
 ;;;;
 ;;;; SPDX-License-Identifier: MIT
 ;;;;
-;;;; The session_state.zig contract, proven against a real on-disk store:
+;;;; Session state KV contract, proven against a real on-disk store:
 ;;;; event-sourced writes with the fold row's VER as CAS token, tombstone
 ;;;; deletes, key quota on new keys only, the nc: namespace hidden from
 ;;;; plain lists, watermark rewind, and the 64KiB harness budget enforced at

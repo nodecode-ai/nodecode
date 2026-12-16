@@ -18,7 +18,7 @@ one place that rule above is implemented — and T as a second value then, so a
 caller that must tell a refusal from an answer need not read the words."
   ;; CONTROL is the FORMAT control the refusal is built with and LABEL its
   ;; first argument, the condition its second, so a lane whose copy is not the
-  ;; default "<verb> failed: <why>" shape keeps its own Zig-parity wording at
+  ;; default "<verb> failed: <why>" shape keeps its own wording at
   ;; the call site rather than losing it to the macro.
   (let ((reason (gensym "CONDITION")))
     `(handler-case (progn ,@body)
@@ -33,7 +33,7 @@ choice persists across restarts."
       (if (zerop (length args))
           (let* ((catalog (theme-catalog))
                  (current (saved-theme-selection))
-                 ;; The Zig ThemePreviewSession original_theme capture: Esc
+                 ;; Capture the original theme: Esc
                  ;; restores exactly the palette the dialog opened over,
                  ;; however many rows were previewed in between.
                  (original-palette *palette*))
@@ -42,18 +42,17 @@ choice persists across restarts."
              (mapcar (lambda (name)
                        (make-picker-row
                         :label name
-                        ;; The Zig renderThemesDockedRow marker: the
+                        ;; Active-theme row marker: the
                         ;; engaged theme names itself in the row, not
                         ;; only in the header.
                         :detail (if (equal name current) "current" "")
                         :value name))
                      catalog)
              #'slash-themes-op
-             ;; Opening lands on the engaged theme (the Zig
-             ;; themeDialogSelectionForCurrentTheme), so the open-time
+             ;; Opening lands on the engaged theme, so the open-time
              ;; highlight previews a no-op instead of the first row.
              :selection (or (position (or current (configured-theme-name)) catalog :test #'equal) 0)
-             ;; Live hotload (the Zig previewSelectedThemesDialogItem):
+             ;; Live hotload:
              ;; every highlight move — keys, search edits, hover — engages
              ;; the row's theme without persisting. An unresolvable name
              ;; keeps the current palette; preview is cosmetic.
@@ -352,9 +351,8 @@ So /models offers Cyber v1 twice: free (badged FREE), and paid from the plan or 
   "The models a turn can run on: the models.dev cache, the configured
 provider models, and each configured provider's fetched listing
 (PROVIDER-MODELS-CACHE-ENTRY), merged and — when any provider is connected (CONNECTED-PROVIDER-IDS) —
-retained to the connected set (the Zig gateway_models_catalog pipeline:
-mergeConfiguredProviderModels appends unknown models; retainConfiguredProviders
-drops unconfigured lanes), each row sized as a turn on it is (a configured
+retained to the connected set (unknown configured models are appended;
+unconfigured lanes are dropped), each row sized as a turn on it is (a configured
 window, then the listing's, then the catalog's),
 nodecode.ai's own (+OWN-PROVIDER+) first, then newest first (NEWER-MODEL-P)."
   ;; => plists (:provider :model :name :ctx), newest first, then one
@@ -533,8 +531,8 @@ selection summary."
           choices))
 
 (defun models-picker-title (count refreshing-p &key auxiliary)
-  "The Zig models header counts the catalog inside the tab label itself
-(appendModelsDockedTab); a live fetch says so after it."
+  "The models header counts the catalog inside the tab label itself; a live
+fetch says so after it."
   ;; The Auxiliary tab's list names itself in the title, so the operator knows
   ;; which model Enter moves.
   (format nil "~:[Models~;Auxiliary model~] (~d)~:[~; · fetching~]"
@@ -856,7 +854,7 @@ current caches, then refresh the fetched listings behind it."
      (open-picker-dialog
       model (models-picker-title (length rows) nil :auxiliary auxiliary) rows
       ;; The row's value is the (PROVIDER MODEL) token pair, so Enter
-      ;; routes the lane too — the Zig "select for session" semantics.
+      ;; routes the lane too ("select for session" semantics).
       (lambda (model tokens)
         (multiple-value-bind (notice failed)
             (if (functionp lands)
@@ -881,8 +879,7 @@ current caches, then refresh the fetched listings behind it."
       :searchable t
       :search-placeholder "Search models"
       :empty-label (if rows "No models found" "Loading the model list…")
-      ;; The Zig models footer, minus the ctrl+g default and tab
-      ;; pagination chords this shell does not bind.
+      ;; Models picker footer hint.
       :hint (case lands
               (:auxiliary "enter use as auxiliary  esc close  ↑↓ navigate")
               (:session "enter select for session  esc close  ↑↓ navigate")
@@ -1424,7 +1421,7 @@ MODEL's transport."
     (:plain (values (funcall op model) nil))
     (:args (values (funcall op model args) nil))
     (:name (values (funcall op model name) nil))
-    ;; The Zig usage_help argument gate answers before the op runs.
+    ;; No-args guard answers before the op runs.
     (:guarded (values (or (slash-no-args-guard name args) (funcall op model)) nil))
     ;; Local-process introspection on either shell (/gc): the facts
     ;; describe THIS image — its collections — not a session's state.
@@ -1512,8 +1509,8 @@ MODEL's transport."
                   nil)))))))
 
 (defun evict-args (args)
-  "The parse of /evict's ARGS => (values PERCENT THROUGH VALID-P), the Zig
-executeEvictSlashCommand's and the turn form: bare /evict sends neither;
+  "The parse of /evict's ARGS => (values PERCENT THROUGH VALID-P), handling
+both percentage and turn forms: bare /evict sends neither;
 `40` and `40%` both read a percent (the trailing sign is what a user types),
 0 and >100 are not valid; `through TURN' names the turn id eviction runs
 through. These are the lines /evict's dialog runs (bare.lisp) and /context's
@@ -1847,15 +1844,14 @@ skipped', linked to /status, whose Needs attention names each -- or NIL."
 
 (defun chat-begun-p (model)
   "Whether MODEL's chat has begun: a transcript row, a live turn, or a submit
-in flight (the Zig turn_command-projection-empty gate). Until it has, the
+in flight. Until it has, the
 shell is on its home screen, a dialog over it or not."
   (or (find-transcript-row (constantly t) model.state)
       model.turn-in-flight
       model.pending-command-id))
 
 (defun home-screen-p (model)
-  "Whether the landing/home screen is active (Zig screens.zig isHomeScreen
-distilled to the state this shell carries): no chat begun, no notice, and no
+  "Whether the landing/home screen is active: no chat begun, no notice, and no
 dialog but the setup walk's."
   ;; Without this, a fresh box's first frame would be the walk's dialog under a
   ;; blank band and a raw session id, not the landing screen. A draft is typed

@@ -152,9 +152,8 @@ one thing to type.")
 
 (defun home-band-lines (model width &aux (height (chat-model-term-height model)))
   "The home band as (values LINES PLAINS): painted rows sized to fill the
-transcript band exactly, so the band's bottom-anchoring becomes the Zig
-absolute-row placement."
-  ;; NIL on cramped windows — home.zig draws nothing below 12 rows or 48
+transcript band exactly, so bottom-anchoring gives absolute-row placement."
+  ;; NIL on cramped windows - draws nothing below 12 rows or 48
   ;; columns; row 1 belongs to the shared header.
   (when (and (>= height 12) (>= (chat-model-term-width model) 48))
     (let* ((full (max 1 (- height (shell-overhead height (composer-visible-rows model)))))
@@ -255,9 +254,8 @@ absolute-row placement."
                                       (seg value tone))
                                 command)))))
       ;; Fill the band exactly: bottom-anchored full content is
-      ;; top-anchored content, and rows land on their Zig absolute rows.
-      ;; A band shorter than the content truncates from the tail, the
-      ;; home.zig row >= content_bottom_row break.
+      ;; top-anchored content, landing rows on their absolute positions.
+      ;; A band shorter than the content truncates from the tail.
       (flet ((fit (pushed &aux (rows (nreverse pushed)))
                (loop repeat band-height collect (or (pop rows) ""))))
         (values (fit lines) (fit plains))))))
@@ -624,8 +622,8 @@ result to the viewport."
                             model width
                             (let ((last (car (last lines))))
                               (and last (blank-band-line-p last width (canvas-fill-bg))))))))
- ;; An empty band is the home screen when the predicate holds (Zig
- ;; activeScreen): logo and tip. Otherwise it stays blank — the
+ ;; An empty band is the home screen when the predicate holds:
+ ;; logo and tip. Otherwise it stays blank - the
  ;; connection narrative lives in the composer placeholder now. A home that
  ;; comes back -- a dialog closed over it, /clear -- is the launch's again,
  ;; glint and all; the launch plays its own (NLT:INIT).

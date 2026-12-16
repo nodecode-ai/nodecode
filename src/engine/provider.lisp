@@ -2,8 +2,8 @@
 ;;;;
 ;;;; SPDX-License-Identifier: MIT
 ;;;;
-;;;; One waist between the turn loop and every provider dialect, mirroring the
-;;;; Zig SDK split (src/ai/core.zig StreamPart + per-dialect lanes). The turn
+;;;; One waist between the turn loop and every provider dialect (STREAM-PART
+;;;; plus per-dialect lanes). The turn
 ;;;; loop and the gateway consume STREAM-PARTs and the assembled chat-shaped
 ;;;; assistant message; only this file and the dialect files under engine/providers/, one
 ;;;; file per dialect, read provider wire bytes.
@@ -11,7 +11,7 @@
 ;;;; Contracts owned here:
 ;;;;   - the STREAM-PART event alphabet and the *TURN-PART-FN* observer seam
 ;;;;   - PROVIDER-USAGE with the disjoint invariant: INPUT-TOKENS is non-cached
-;;;;     input only, and NIL means unknown — never zero (core.zig:34-48)
+;;;;     input only, and NIL means unknown - never zero
 ;;;;   - provider identity and request-control globals, frozen per turn into
 ;;;;     EFFECTIVE-PROVIDER-CONFIG by turn.lisp
 ;;;;   - stream integrity: usage is requested and captured, in-stream error
@@ -116,20 +116,17 @@ scales it; never under one idle timeout. Past it the attempt is cut like a
 stall and the stream budget retries it. NIL leaves that wait to the idle
 clock and the failover watch.")
 
-;;; The Zig retry_policy.default_stream_max_retries.
 (defparameter *max-stream-retries* 5
   "Maximum stream-scope retries: attempts whose failure arrived after a 200
 head (truncation, in-stream errors, empty responses, idle-deadline expiry).")
 
-;;; Refilled by every stream retry
-;;; (the attempt.zig reset rule), so the two budgets multiply, never add. The Zig
-;;; retry_policy.default_request_max_retries.
+;;; Refilled by every stream retry, so the two budgets multiply, never add.
 (defparameter *max-request-retries* 4
   "Maximum request-scope retries PER STREAM ATTEMPT: failures before any
 stream bytes (connect, DNS, non-200 head).")
 
 (defparameter *retry-base-delay* 0.2
-  "Base exponential back-off in seconds (the Zig base_delay_ms 200).")
+  "Base exponential back-off in seconds (200 ms).")
 
 ;;; A stream retry is a fresh request: no lane can resume a generation, so a
 ;;; re-run repeats the whole thing from zero. Under this ceiling that is a
@@ -146,7 +143,7 @@ prefix merged with what the continuation streams.")
 
 ;;; Request controls. NIL means "not configured": the key is omitted from the
 ;;; wire entirely, because unknown is not zero and this layer never substitutes
-;;; a default the operator did not set (the Zig model_controls rule).
+;;; a default the operator did not set.
 
 (define-startup-parameter *temperature* (provider-env-number "NODECODE_TEMPERATURE")
   "Sampling temperature, or NIL to omit.")
@@ -250,8 +247,8 @@ size, write-date) identity moved since the parse MEMO holds."
 
 (defstruct (effective-provider-config (:copier copy-effective-provider-config))
   "Immutable provider and loop policy captured once for an admitted turn."
-  ;; CONTEXT-TOKENS and OUTPUT-LIMIT are the model capability resolved at
-  ;; admission (the Zig admitted_model_context_limit/output_limit freeze):
+  ;; CONTEXT-TOKENS and OUTPUT-LIMIT are the model capability frozen at
+  ;; admission:
   ;; request shaping and eviction budgets read the frozen numbers, never the
   ;; live catalog.
   (provider "openai-completions" :type provider-id :read-only t)
@@ -303,9 +300,9 @@ size, write-date) identity moved since the parse MEMO holds."
   ;; teaches a ceiling.
   (context-tokens-operator-p nil :type boolean :read-only t)
   (output-limit nil :type (or null integer) :read-only t)
-  ;; Credential provenance is the key alone (the providers/root.zig
-  ;; LocalTurnConfig collapse: key and token ride one string; the auth *style*
-  ;; is the lane's business). What a credential CARRIES rides in a table keyed
+  ;; Credential provenance is the key alone (key and token ride one string;
+  ;; the auth *style* is the lane's business). What a credential CARRIES rides
+  ;; in a table keyed
   ;; by the config, never in a slot here, so a config this image already handed
   ;; out keeps its shape across the change (CREDENTIAL-ATTRIBUTE).
   ;;
@@ -384,14 +381,13 @@ size, write-date) identity moved since the parse MEMO holds."
 (nlk:access (context compiled-turn-context))
 
 ;;; --- the reasoning-effort vocabulary ---------------------------------------
-;;; One ladder every surface and every lane speaks (the lisp mirror of
-;;; protocol/thinking.zig): a user's "think harder" means the same thing
+;;; One ladder every surface and every lane speaks: a user's "think harder"
+;;; means the same thing
 ;;; everywhere and can be ranked against whatever subset a model declares.
 ;;; Pure vocabulary — no capability ingestion (that is the catalog seam below)
 ;;; and no wire spelling (that is each lane's request builder).
 
-;;; List order IS rank order
-;;; (protocol/thinking.zig all_levels). models.dev spells the disabled rung
+;;; List order IS rank order. models.dev spells the disabled rung
 ;;; "none"; it is normalized to "off" at ingestion, and each lane re-emits its
 ;;; own spelling on the way out.
 (defparameter +effort-ladder+
@@ -427,8 +423,7 @@ is the model's own reasoning (NIL)."
   (unless (auto-effort-p effort) effort))
 
 ;;; --- model capability: catalog, overrides, and request shaping -------------
-;;; One resolution seam (the lisp mirror of src/providers/model_metadata.zig +
-;;; src/ai/model_controls.zig): the organism's own learned overrides outrank
+;;; One resolution seam: the organism's own learned overrides outrank
 ;;; the models.dev disk cache; for the window, the operator's own number in the
 ;;; shared config (providers.<id>.models[].context_window) outranks both, and
 ;;; the NODECODE_CONTEXT_TOKENS env override outranks the config. A model no
@@ -618,7 +613,7 @@ models are CATALOG-MODELs (DECODE-MODELS-CATALOG)."
   ;; *MODELS-CATALOG-RETRY-SECONDS*. The age is the memo's mtime, so a fresh
   ;; cache costs no syscall beyond the probe's.
   (let ((root (read-json-file-memo '*models-catalog-memo* *models-catalog-path*
-                                   :max-bytes (* 8 1024 1024) ; the Zig read cap
+                                   :max-bytes (* 8 1024 1024) ; 8 MiB read cap
                                    :probe '*models-catalog-probe*
                                    :probe-seconds *models-catalog-probe-seconds*
                                    :decoder #'decode-models-catalog))
@@ -714,7 +709,7 @@ order; rebuilt when the catalog is reparsed.")
 (defun models-catalog-rows (model-id &aux (root (models-catalog-table)))
   "Every (provider-id . catalog-model) namespace carrying MODEL-ID, in
 provider-id order: exact key match first, then the reseller-prefix-stripped
-id (the model_metadata.zig retry for ids like \"kr/claude-opus-5\")."
+id (retry for ids like \"kr/claude-opus-5\")."
   ;; A model id is not unique in models.dev. Every reseller that serves a
   ;; model republishes its row, and the rows disagree — `claude-opus-5`
   ;; appears in fourteen namespaces, some of which never heard of its top two
@@ -763,9 +758,9 @@ the row names none."
     (and families entry (values (gethash entry families)))))
 
 (defun catalog-limit (entry &rest keys)
-  "The first of KEYS ENTRY carries as an integer, within limit then limits —
-the models_dev.zig precedence (context reads context, input, context_input
-in that order; output reads output)."
+  "The first of KEYS ENTRY carries as an integer, within limit then limits
+(context reads context, input, context_input in that order; output reads
+output)."
   (loop for table in '("limit" "limits")
         thereis (loop for key in keys
                       thereis (json-value entry :integer table key))))
@@ -776,8 +771,8 @@ model declares no effort option at all."
   ;; models.dev publishes reasoning_options as a union — a toggle, an effort
   ;; ladder, a budget_tokens range — and an effort ladder outranks the other
   ;; two whenever a model offers both, because it is the provider's own
-  ;; vocabulary and needs no synthesized numbers (the model_controls.zig
-  ;; preference). "none" is the disabled rung under another name and
+  ;; vocabulary and needs no synthesized numbers. "none" is the disabled rung
+  ;; under another name and
   ;; normalizes to "off"; "default" and JSON null name no rung and are
   ;; dropped.
   (loop for option across (json-array entry "reasoning_options")
@@ -1194,8 +1189,8 @@ round the server answers measures it anew."
   "The smallest window-derived output cap worth sending.")
 
 (defun agent-max-output-tokens (output-limit context-tokens estimated-prompt-tokens)
-  "Shrink the model's output limit to what the context window can still hold
-(turn_engine.zig agentMaxOutputTokens): NIL when no output limit is known;
+  "Shrink the model's output limit to what the context window can still hold:
+NIL when no output limit is known;
 the full limit when no window is known or it fits; else what remains above
 the safety margin."
   ;; => (values CAP SHRUNK-P), SHRUNK-P true when the window
@@ -1206,7 +1201,7 @@ the safety margin."
   ;; one-token reply look usable. What is unusable is the caller's to
   ;; refuse (+MIN-USABLE-OUTPUT-TOKENS+), not this function's to round up
   ;; into looking fine.
-  ;; 4096 tokens of headroom (the Zig agent_output_cap_context_safety_tokens)
+  ;; 4096 tokens of context safety headroom
   (let ((available (and output-limit context-tokens
                         (max 0 (- context-tokens estimated-prompt-tokens 4096)))))
     (if (and available (< available output-limit))
@@ -1352,8 +1347,7 @@ and => it; else NIL."
 (defparameter +max-provider-evidence-bytes+ (* 256 1024)
   "Bound on retained failure evidence — the partial stream body and the
 outbound request body — so a huge stream cannot pin unbounded memory on a
-path that is already failing (transport.zig max_partial_stream_body_bytes,
-256KiB).")
+path that is already failing (256KiB).")
 
 (defun bounded-evidence (text)
   "TEXT clipped to the evidence bound, or NIL when TEXT is neither a string
@@ -1404,15 +1398,13 @@ field -- else DETAIL itself."
      ;; is that list, one model a line.
      (chain :initform nil :writable t)
      (retry-after :initform nil)
-     ;; Which retry budget this failure spends — the providers/root.zig phase →
-     ;; scope routing, captured at the signal site rather than re-derived:
-     ;; :REQUEST for failures before any stream byte (connect, DNS, non-200
-     ;; head), :STREAM for failures after a 200 head, :CONTRACT for clean
-     ;; streams that said nothing. Scope picks the budget, never the verdict
-     ;; (retryableError discards it); the default is :STREAM, the Zig
-     ;; null-phase arm.
+     ;; Which retry budget this failure spends, captured at the signal site
+     ;; rather than re-derived: :REQUEST for failures before any stream byte
+     ;; (connect, DNS, non-200 head), :STREAM for failures after a 200 head,
+     ;; :CONTRACT for clean streams that said nothing. Scope picks the budget,
+     ;; never the verdict; the default is :STREAM.
      (scope :initform :stream)
-     ;; Failure evidence (the core.zig ProviderErrorDetail retention rule):
+     ;; Failure evidence retention:
      ;; DETAIL stays a 400-char UI string, while these carry what a diagnosis
      ;; actually needs — the bounded response/partial-stream body and the exact
      ;; request that provoked it. Never logged wholesale; read at the debugger
@@ -1509,7 +1501,7 @@ failure of the attempt, never a shorter answer. Nil status makes it retryable.")
 (define-error provider-empty-response (provider-error) ()
   (:default-initargs :scope :contract)
   ;; Contract error, fed back into the retry loop as transient; spends the
-  ;; stream budget (the attempt.zig provider_contract arm).
+  ;; stream budget.
   (:documentation "A clean response carrying no content, no tool calls, and no
 reasoning."))
 
@@ -1565,8 +1557,8 @@ request could only come back on finish_reason=length with nothing in it."))
 
 (define-error provider-non-sse-response (provider-error) ()
   ;; Feeding it to the SSE walk can only produce misleading framing errors, so
-  ;; the body itself is surfaced as the verdict (transport.zig
-  ;; ProviderNonSseResponse). Status 200 makes it non-retryable: the peer
+  ;; the body itself is surfaced as the verdict. Status 200 makes it
+  ;; non-retryable: the peer
   ;; answered decisively.
   (:documentation "A 200 answer to a stream request whose Content-Type is not
 an event stream (a proxy answering stream:true with a plain JSON body)."))
@@ -1619,8 +1611,7 @@ kept) and the head of the response body."
 ;;; --- stream parts: the one event alphabet consumers see -------------------
 
 (defstruct (stream-part (:copier nil))
-  "One normalized provider stream event (the lisp StreamPart waist,
-mirroring core.zig:924 StreamPart)."
+  "One normalized provider stream event."
   ;;
   ;; KIND is one of:
   ;;   :stream-start        an attempt opened (fires per attempt, including each
@@ -1654,9 +1645,8 @@ mirroring core.zig:924 StreamPart)."
   ;;   :tool-input-start    tool call ID/INDEX/TOOL-NAME became known; fires once
   ;;                        both the call id and the tool name have arrived
   ;;   :tool-input-delta    TEXT holds this fragment; ARGUMENTS holds the
-  ;;                        accumulated state of the in-flight call after it (the
-  ;;                        accumulated view is a lisp projection convenience on
-  ;;                        top of the Zig fragment-only contract)
+  ;;                        accumulated state of the in-flight call after it (a
+  ;;                        projection convenience on top of the fragment stream)
   ;;   :tool-input-end      the tool call ID's input is complete
   ;;   :tool-call           one complete assembled tool call (ID/TOOL-NAME/ARGUMENTS)
   ;;   :error               PAYLOAD holds a provider-reported in-stream error
@@ -1665,9 +1655,9 @@ mirroring core.zig:924 StreamPart)."
   ;;   :finish              the attempt finished; its usage and its finish reason
   ;;                        are the lane's own second and third values, not slots
   ;;
-  ;; Zig kinds deliberately absent until provider-executed tools exist (no
-  ;; lisp producer, and a dead kind is worse than a missing one): tool_result,
-  ;; tool_approval_request, file, source_url.
+  ;; Kinds deliberately absent until provider-executed tools exist (a dead
+  ;; kind is worse than a missing one): tool_result, tool_approval_request,
+  ;; file, source_url.
   (kind (error "kind required") :type keyword :read-only t)
   (text nil :read-only t)
   (index nil :read-only t)
@@ -1684,7 +1674,7 @@ mirroring core.zig:924 StreamPart)."
   "Token usage with the disjoint invariant: INPUT-TOKENS counts non-cached
 input only, CACHED-INPUT-TOKENS counts cache reads, and NIL means the provider
 did not say — never zero."
-  ;; Mirrors the 8-slot core.zig:34 Usage: context use is always input +
+  ;; 8-slot disjoint usage: context use is always input +
   ;; cached-input; cache writes carry the 5m/1h split when the provider
   ;; reports one, the undifferentiated total when it does not.
   (input-tokens nil :type (or null integer))
@@ -1785,7 +1775,7 @@ since the head while none came -- or NIL while no window bounds the wait."
 
 ;;; --- usage accumulation ----------------------------------------------------
 ;;; One mutable accumulator per attempt; APPLY-* fold each wire usage object
-;;; into it field-by-field (Zig applyUsage semantics: a field is set when the
+;;; into it field-by-field (a field is set when the
 ;;; provider reports it, and absent stays NIL — "reported zero" must remain
 ;;; distinguishable from "never reported").
 
@@ -1853,7 +1843,7 @@ else NIL."
                                               (or (int "cache_creation" "ephemeral_1h_input_tokens") 0))))))))
 
 ;;; --- lane assembly: the bracket discipline and the one accumulator ---------
-;;; The lisp mirror of core.zig StreamNormalizationState: spans open lazily on
+;;; Spans open lazily on
 ;;; their first delta, text/reasoning close before :finish, and every buffered
 ;;; tool call drains to :tool-input-end + :tool-call exactly once. Every lane
 ;;; folds its dialect back into the SAME chat-shaped assistant message, because
@@ -1952,7 +1942,7 @@ closed value."
 (defun assembly-text-delta (asm id text &key close-reasoning)
   "Accumulate TEXT durably and stream it on span ID."
   ;; An empty chunk opens no span. CLOSE-REASONING first closes an open
-  ;; thinking span — the chat.zig rule that text and reasoning never
+  ;; thinking span - text and reasoning never
   ;; interleave within one span.
   ;;
   ;; Content that opens with <thinking> on a wire that streamed no reasoning
@@ -2025,7 +2015,7 @@ held prefix that never became the tag is text."
 
 (defun assembly-reasoning-delta (asm id text &key close-text)
   "Accumulate TEXT durably, mark reasoning seen, and stream it on span ID."
-  ;; CLOSE-TEXT first closes an open text span (the gen_ai.zig rule).
+  ;; CLOSE-TEXT first closes an open text span.
   (setf asm.reasoning-seen-p t)
   (incf asm.reasoning-length (length text))
   (write-string text asm.reasoning)
@@ -2127,7 +2117,7 @@ rebinds the fdefinition is honored at the next call."
   (name (error "lane name required") :type string :read-only t)
   (stream-symbol (error "stream symbol required") :type symbol :read-only t)
   (default-endpoint (error "default endpoint required") :type string :read-only t)
-  ;; The SDK family (the Provider enum in providers/root.zig): drives the
+  ;; The SDK family: drives the
   ;; env-ladder default key name, and is the fact a :CREDENTIAL hook reads to
   ;; decide whether its own auth style applies to this lane.
   (family :openai-completions :type keyword :read-only t)
@@ -2689,14 +2679,13 @@ failed: a reset, or a TLS session that died under the request."
   (third (transport-failure-row condition)))
 
 (defun retry-scope-name (scope)
-  "The wire name of a retry scope keyword (the retry_classifier.zig
-scopeName strings)."
+  "The wire name of a retry scope keyword."
   (format nil "provider_~(~a~)" (if (member scope '(:request :contract :relearn)) scope :stream)))
 
 (defun provider-retry-delay (attempt base-delay &key retry-after status)
   "Seconds to sleep before per-scope retry number ATTEMPT (1-based)."
   ;; A provider-declared Retry-After wins outright, capped at 60 seconds with
-  ;; no jitter and no curve (the Zig retryDelayMs rule: the provider knows its
+  ;; no jitter and no curve (the provider knows its
   ;; own load better than our curve). Otherwise exponential back-off from
   ;; BASE-DELAY doubling per retry, capped at 8 seconds, jittered ±10%. A 503
   ;; is the one status with its own floor — base at least 5 seconds, cap
@@ -2710,10 +2699,9 @@ scopeName strings)."
            (+ 1 (/ (- (random 2001) 1000) 10000.0))))))
 
 ;;; --- shared operator config -------------------------------------------
-;;; One reader for ~/.nodecode/config.jsonc — the SAME operator config the
-;;; Zig gateway loads (config.zig buildLocalPaths, JSONC-normalized). The
-;;; configured-provider tier below is the lisp mirror of the
-;;; providers/root.zig config collapse: providers.<id>.sdk names the lane,
+;;; One reader for ~/.nodecode/config.jsonc (JSONC-normalized). The
+;;; configured-provider tier below collapses provider settings:
+;;; providers.<id>.sdk names the lane,
 ;;; base_url the endpoint base, api_key the config credential, models the
 ;;; /models merge input, and the stream_* fields the per-provider retry
 ;;; tuning. Every consumer (/models, the credential chain, cells)
@@ -2724,7 +2712,7 @@ scopeName strings)."
 ;;; home's config, never the builder's.
 (define-startup-parameter *shared-config-path*
   (home "config.jsonc")
-  "The shared operator config (config.zig buildLocalPaths).")
+  "The shared operator config (~/.nodecode/config.jsonc).")
 
 (defun read-shared-config ()
   "(values CONFIG-OBJECT ERROR-TEXT): the parsed shared config, or NIL and
@@ -2986,8 +2974,7 @@ anything else replaces the member, and :REMOVE takes the member out)."
   ;; The object merges member by member (NLK:SET-JSONC-PATH), so an effort the
   ;; operator wrote stays.
   ;;
-  ;; Both ids are required (the rule the Zig saveDefaultModelSelection kept
-  ;; for its flat pair): a half-written pin names a model under whatever
+  ;; Both ids are required: a half-written pin names a model under whatever
   ;; provider the file happened to carry, which is exactly how the shared
   ;; config came to hold a model one lane had never served.
   (if (and (present-text provider) (present-text model))
@@ -3456,18 +3443,17 @@ shared config's general.default_model.effort, in that order."
 
 (defun present-text (value &aux (trimmed (and (stringp value) (nlk:trimmed value))))
   "VALUE trimmed, or NIL when it is no string or is blank after the trim: a
-blank value is an absent one (the Zig trimmedStringField and trimmedEnvValue
-rules), the one rule every tier of RESOLVE-PROVIDER-CREDENTIAL reads by."
+blank value is an absent one, the rule every tier of
+RESOLVE-PROVIDER-CREDENTIAL reads by."
   (and (plusp (length trimmed)) trimmed))
 
 (defun trimmed-config-string (object key)
-  "OBJECT's KEY as a trimmed non-empty string, or NIL (the Zig
-trimmedStringField rule)."
+  "OBJECT's KEY as a trimmed non-empty string, or NIL."
   (present-text (json-value object :string key)))
 
 (defun configured-provider-entry (name)
-  "The providers.<NAME> object, or NIL — exact key match, the Zig
-providerObjectForId rule — or, for a local runtime the config names no entry
+  "The providers.<NAME> object, or NIL (exact key match) - or, for a local
+runtime the config names no entry
 for (+LOCAL-RUNTIMES+), the entry it stands for (LOCAL-RUNTIME-ENTRY)."
   (when (stringp name)
     (or (json-value (read-shared-config) :object "providers" name)
@@ -3535,8 +3521,8 @@ resolves:
 
   sdk present       its lane; an sdk no lane recognizes yields NIL — the
                     provider is unusable and FIND-PROVIDER-LANE says why
-  id names a lane   that lane (`\"anthropic\": {}`), the providers/root.zig
-                    Provider.parse(provider_id) fallback
+  id names a lane   that lane (`\"anthropic\": {}`), falling back to the
+                    lane registered under provider_id
   no config entry   a lane registered under NAME itself, or the models.dev
                     catalog entry's npm package — the tier that makes an
                     auth.json-credentialed catalog provider usable without
@@ -3576,11 +3562,10 @@ provider's own lane (CONFIGURED-PROVIDER-LANE)."
 ;;; Both members are required in both: a model under an unnamed lane is how
 ;;; the shared config would hold a model no lane had served, and
 ;;; the write rule PERSIST-SHARED-MODEL-PIN keeps is the read rule here.
-;;; These are lisp-only keys, read through the refusing waist accessors: a
-;;; malformed object names its key, where the Zig-parity lenient reader
-;;; would coerce in silence. The flat general.default_provider +
-;;; general.default_model strings of the Zig schema are retired, and refused
-;;; by name rather than read: a boot that would quietly run the image's baked
+;;; Read through the refusing waist accessors: a malformed object names its
+;;; key instead of coercing in silence. The retired flat
+;;; general.default_provider + general.default_model strings are refused by
+;;; name rather than read: a boot that would quietly run the image's baked
 ;;; default while the file named another would be the same class of silence.
 
 ;;; Carried on the target (GET /api/gateway/target) as the shell's `refusal` (beside a
@@ -3625,8 +3610,8 @@ read."
 (defun seed-model-config-from-shared-config (&aux (general (json-value (read-shared-config) :object "general"))
                                                   (changed nil))
   "general.default_model seeds the process selection when the operator
-supplied no NODECODE_* override (the providers/root.zig selection
-ladder: explicit override > general default), and general.auxiliary_model
+supplied no NODECODE_* override (selection ladder: explicit override >
+general default), and general.auxiliary_model
 seeds *AUXILIARY-MODEL*."
   ;; The default provider is seeded whether or not it resolves: the footer
   ;; then names it, and the first pick or freeze refuses by its name
@@ -3823,29 +3808,25 @@ message, no tools and no history — the answer's own text."
           (ask))))))
 
 ;;; --- credential chain -------------------------------------------------
-;;; One resolution seam (the providers/root.zig localTurnCredential ladder):
-;;; config tier -> auth-file api key -> auth-file OAuth token -> environment.
-;;; Strict first-hit-wins; the hard failures (a failing !command, a corrupt
-;;; or ambiguous auth file) never fall through to the next tier — that is a
-;;; tested Zig behavior, not an accident. The config tier is *API-KEY*
-;;; (process configuration) and then the configured provider's
-;;; providers.<id>.api_key from the shared config. One lisp deviation stays
-;;; deliberate: an empty chain resolves to "public" instead of Zig's
-;;; ProviderNotConfigured, preserving the keyless default-endpoint boot.
+;;; One resolution seam: config tier -> auth-file api key -> auth-file OAuth
+;;; token -> environment. Strict first-hit-wins; hard failures (a failing
+;;; !command, a corrupt or ambiguous auth file) never fall through to the
+;;; next tier. The config tier checks *API-KEY* (process configuration) and
+;;; then providers.<id>.api_key from the shared config. An empty chain
+;;; resolves to "public", preserving the keyless default-endpoint boot.
 
 (define-error credential-error (error) ((detail :initform ""))
   (:report "credential resolution failed: ~a" detail) (:signal credential-fail)
-  ;; Aborts resolution with no fallback (the providers/root.zig hard-error
-  ;; rule).
+  ;; Aborts resolution with no fallback.
   (:documentation "A decisive credential failure: the !command indirection
 failed, or the auth file is corrupt or ambiguous."))
 
 (define-startup-parameter *auth-file-path*
   (home "auth.json")
-  "The credential store shared with the Zig gateway (auth/root.zig).")
+  "The shared credential store (~/.nodecode/auth.json).")
 
 (defparameter +credential-command-timeout-seconds+ 10
-  "Wall clock granted to a !command (config.zig command timeout).")
+  "Wall clock granted to a !command credential helper.")
 
 (defun credential-env (name)
   "Trimmed environment variable NAME, or NIL when unset or blank (the
@@ -3867,7 +3848,7 @@ trimmedEnvValue rule: empty-after-trim counts as absent)."
                     (when (sandboxed-process-p)
                       (return-from read-auth-file nil))
                     (credential-fail "auth file unreadable: ~a" e)))))
-      (when (> (length text) (* 1024 1024)) ; providers/root.zig max_auth_file_bytes
+      (when (> (length text) (* 1024 1024)) ; 1MiB auth file bound
         (credential-fail "auth file exceeds the 1MiB bound"))
       (let ((parsed (handler-case (nlk:decode-json text)
                       (error () (credential-fail "auth file is not valid JSON")))))
@@ -4367,10 +4348,10 @@ PROVIDER-FAILURE-REASON; SECONDS, how long it took."
         (error (e) (values nil (princ-to-string e) (took)))))))
 
 ;;; --- provider auth state and credential save (the /models backing) --------
-;;; The Zig connect dialog is client-side: it lists the models.dev providers
-;;; the gateway catalog carries and saves an entered API key into the SHARED
-;;; ~/.nodecode/auth.json (auth/root.zig writeApiKeyAuthFile: api_keys.<id>
-;;; = {"provider": id, "key": key}). The catalog half is tui/commands/models.lisp's
+;;; The connect dialog is client-side: it lists the models.dev providers
+;;; the gateway catalog carries and saves an entered API key into the shared
+;;; ~/.nodecode/auth.json (api_keys.<id> = {"provider": id, "key": key}).
+;;; The catalog half is tui/commands/models.lisp's
 ;;; (CONNECT-PICKER-ROWS over MODELS-CATALOG-TABLE); the two credential
 ;;; halves live here because this file owns the credential chain and the
 ;;; auth-file shape.
@@ -4397,7 +4378,7 @@ PROVIDER-FAILURE-REASON; SECONDS, how long it took."
 
 (defun configured-provider-inventory (&key (auth-path *auth-file-path*))
   "(values PROVIDER-IDS MODELS): the credentialed provider set and the
-configured model list (config.zig configuredProviderInventory)."
+configured model list."
   ;; IDS = auth.json providers, the providers whose key sits in a file of its
   ;; own under secrets/ (SECRET-FILE-PROVIDER-IDS) and shared-config providers
   ;; carrying config credentials, case-insensitively deduplicated, sorted
@@ -4409,7 +4390,7 @@ configured model list (config.zig configuredProviderInventory)."
   (let ((auth (handler-case (read-auth-file auth-path) (credential-error () nil)))
         (entries (provider-config-entries))
         (ids '()))
-    ;; auth.json's ids (config.zig appendStoredAuthProviderIds + oauthProviderId): an
+    ;; auth.json's ids: an
     ;; api_keys key is the id; an oauth_tokens key may carry a profile after a colon.
     (dolist (section '("api_keys" "oauth_tokens"))
       (when-let (table (json-value auth :object section))
@@ -4421,8 +4402,8 @@ configured model list (config.zig configuredProviderInventory)."
     ;; the secret-file tier: a key alone in secrets/ credentials its provider
     (dolist (id (secret-file-provider-ids))
       (pushnew id ids :test #'string-equal))
-    ;; config providers in two passes: the credentialed ids (config.zig
-    ;; providerHasConfigCredentials), then the models of every id listed
+    ;; config providers in two passes: the credentialed ids,
+    ;; then the models of every id listed
     (loop for (id . entry) in entries
           when (or (trimmed-config-string entry "api_key")
                    (trimmed-config-string entry "session_token")
@@ -4481,7 +4462,7 @@ twenty or more letters and digits with a digit in it."
   "Persist API-KEY for PROVIDER into the shared auth.json, creating the file
 and its directory (0700/0600) when absent; API-KEY NIL takes PROVIDER's key
 out."
-  ;; The entry shape is the Zig writeApiKeyAuthFile contract:
+  ;; Auth-file entry shape:
   ;; api_keys.<PROVIDER> = {"provider": id, "key": key}; every other field of
   ;; an existing file is preserved. The write is atomic (temp file + rename).
   ;; => the normalized provider id.
@@ -5609,7 +5590,7 @@ functions below."
   ;;     frames were recorded but the provider still declared normal completion
   ;;     (DEGRADED-FINISH, called, answers a finish reason that is neither
   ;;     "error" nor "unknown") — degrade to a warning; otherwise the first
-  ;;     recorded frame signals through SIGNAL-ERROR-FN (turn_engine.zig:4383)
+  ;;     recorded frame signals through SIGNAL-ERROR-FN
   ;;   - evidence attachment on every PROVIDER-ERROR unwinding the walk, the
   ;;     drain of a finished body's tail so its socket pools, and the
   ;;     dirty-socket-safe close on every exit
@@ -5844,8 +5825,8 @@ functions below."
 
 (defstruct (stream-cadence (:copier nil))
   "What one round's live part stream looked like, rolled up to a handful of
-numbers instead of one persisted event per chunk (the turn_engine.zig
-LiveProviderPartProjection rollup carried on the turn.provider_request fact)."
+numbers instead of one persisted event per chunk (the rollup carried on
+the turn.provider_request fact)."
   ;; Timing fields stay NIL on a round with no observer (:ON-PART NIL), where
   ;; no parts flow. SENT-MS is stamped by CALL-PROVIDER as the request goes
   ;; out; FIRST-TOKEN-MS is the first word of any kind -- text, thinking or a
@@ -5926,7 +5907,7 @@ BINDINGS, which a lane may shadow with its own spelling of one."
 through IMAGE-FN, and, when no part survived, (CONTENT-TEXT CONTENT) through
 TEXT-FN as the one block, the same text rule applied."
   ;; A NIL from either leaf drops that part. DROP-EMPTY-TEXT-P skips empty
-  ;; text parts (the gen_ai.zig addGeminiTextPart rule). The lanes'
+  ;; text parts. The lanes'
   ;; empty-content policies differ in exactly that — one input_text part, or
   ;; no parts at all — so the same flag that drops an empty text part drops
   ;; the empty fallback, and no lane restates its text leaf as a fallback.

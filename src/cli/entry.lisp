@@ -300,8 +300,7 @@ with a pointer to `nodecode --help' and exits 2.")
 
 (defun ephemeral-store-path (&optional (pid (sb-posix:getpid)))
   "A store of this process's own under the platform temp directory
-(TMPDIR, TEMP, TMP, else /tmp): nodecode-ephemeral-<pid>.db, the name the
-Zig launcher gives the same thing."
+(TMPDIR, TEMP, TMP, else /tmp): nodecode-ephemeral-<pid>.db."
   (merge-pathnames (format nil "nodecode-ephemeral-~d.db" pid)
                    (uiop:temporary-directory)))
 

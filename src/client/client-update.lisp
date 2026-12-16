@@ -418,8 +418,8 @@ repeating `Gateway` when TEXT already starts with the gateway."
                    (note-turn-flight-settled model :handoff handoff)
                    ;; A turn may have spent the account's requests or credit.
                    (unless handoff (refresh-account-meter model)))))
-              ;; Stream frames feed the live-bar activity stamp (the Zig
-              ;; active_turn_phase): the verb and the mark's pulse/sway both
+              ;; Stream frames feed the live-bar activity stamp: the verb and
+              ;; the mark's pulse/sway both
               ;; read it, so silence between frames decays into "waiting".
               (let ((verb (getf verdict :activity)))
                 (when (and verb model.turn-in-flight)
@@ -495,13 +495,11 @@ repeating `Gateway` when TEXT already starts with the gateway."
     ;; holds one, so a stray Up can never stack a second peel.
     ((and (key-msg-matches-p model :history-previous msg) (peel-queued-steer model)))
 
-    ;; Tab while a turn runs queue-submits (the Zig submit_turn_queue
-    ;; gesture, isSubmitTurnQueueKey): an ordinary start_turn the gateway
-    ;; parks behind the active turn — no dedicated queue command exists on
-    ;; the wire. This branch outranks the dropdown, mirroring the Zig
-    ;; handleComposerKey order (mid-turn Tab always queues, even with a
-    ;; suggestion open); an empty composer is a consumed no-op (the Zig
-    ;; trim-and-return-null rule). Idle Tab falls through to the base
+    ;; Tab while a turn runs queue-submits: an ordinary start_turn the gateway
+    ;; parks behind the active turn - no dedicated queue command exists on
+    ;; the wire. This branch outranks the dropdown (mid-turn Tab always queues,
+    ;; even with a suggestion open); an empty composer is a consumed no-op.
+    ;; Idle Tab falls through to the base
     ;; update, where accept-suggestion keeps its meaning.
     ((and model.turn-in-flight (key-msg-matches-p model :submit-turn-queue msg)
           ;; except on an empty composer under a status row that offers
@@ -553,8 +551,8 @@ repeating `Gateway` when TEXT already starts with the gateway."
              (composer-empty-p model))
         (close-toast model (first (chat-model-toasts model))))
        (t
-        ;; Esc-Esc on an idle shell opens the checkpoint tree (the Zig
-        ;; checkpoint-focus gesture); a lone Esc arms the gesture.
+        ;; Esc-Esc on an idle shell opens the checkpoint tree; a lone Esc arms
+        ;; the gesture.
         (let ((now (get-internal-real-time))
               (last model.last-escape-at))
           (cond
@@ -717,8 +715,8 @@ caller. Both return headers. Refusals use the same closed, structured error lane
                            (if (stringp response)
                                response
                                (and response (sb-ext:octets-to-string response :external-format :utf-8))))))
-      ;; Object or array: list routes (/sessions)
-      ;; answer a bare JSON array in the Zig lexicon. A decoded string is a
+      ;; Object or array: list routes (/sessions) answer a bare JSON array.
+      ;; A decoded string is a
       ;; lisp vector too — exclude it, it is not a JSON collection.
       (unless (or (json-value parsed :object) (json-value parsed :array))
         (error 'gateway-http-error :status status :code "invalid_response"
@@ -812,8 +810,7 @@ named, or a `:EFFORT' suffix that names a rung with no effort named."
     ((ws :initarg :ws :reader gw-connection-msg-ws))
   :documentation "A fresh connected websocket installed by the UI thread.")
 
-;;; The sync self-heal ladder (the src/tui/sync_client.zig SyncSelfHealPolicy
-;;; + SyncReconnectConfig port): quiet retries first, an escalated
+;;; The sync self-heal ladder: quiet retries first, an escalated
 ;;; :reconnecting verdict with the attempt count next, endpoint rediscovery
 ;;; through the store's holder sidecar after that, and a user-owed :failed
 ;;; verdict once the outage outlives the deadline — while the loop keeps

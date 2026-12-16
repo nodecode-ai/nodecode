@@ -63,8 +63,7 @@
      ;; chunk puts it in place (SHOW-REPLAYED-STATE).
      (replay-staging :initform nil :accessor gateway-model-replay-staging)
      (reconnect-required :initform nil :accessor gateway-model-reconnect-required)
-     ;; The sync-lifecycle chrome state (the Zig SyncLifecycleKind subset the
-     ;; lisp transport can actually be in): :connecting :connected
+     ;; The sync-lifecycle chrome state: :connecting :connected
      ;; :reconnecting :failed. Footer suffix + empty-transcript text input.
      (sync-lifecycle :initform :connecting
                      :accessor gateway-model-sync-lifecycle)
@@ -342,7 +341,7 @@ while it is still exactly what the peel wrote, and a hint says why."
   ;; DIRECTION ("undo"/"redo") lets the server resolve the target from its
   ;; tree; an explicit TARGET-TURN-ID + BOUNDARY navigates to a picked
   ;; checkpoint. RESTORE-FILES NIL is the confirm stage's "Restore
-  ;; conversation" option (Zig UndoScope conversation_only): the field is sent
+  ;; conversation" option (conversation-only undo): the field is sent
   ;; only as an explicit false — its absence keeps the gateway's
   ;; conversation_and_files default. Fire-and-forget: the result frame and the
   ;; session_resync_required broadcast drive the UI.
@@ -516,15 +515,13 @@ before the follow, is the base."
   state)
 
 ;;; --- background-shell band reducer -----------------------------------------
-;;; Port of the src/tui/model/root.zig background-process reducer cluster.
 ;;; Band rows are LIVE-ONLY state: replay never seeds them (*FOLDING-REPLAY-P*
 ;;; gates every seed), a fresh subscriber regains still-running shells from
 ;;; the gateway's subscribe-time registry snapshot frames, and dead shells
 ;;; replay their durable exit fact instead of a band row.
 
 ;;; Band seeding is gated on it: a replayed dead process would have no exit
-;;; frame to retire its row — the rejected phantom-row hazard (root.zig
-;;; applying_replay_frames).
+;;; frame to retire its row (the phantom-row hazard).
 (defvar *folding-replay-p* nil
   "T while the reducer folds replayed history (FOLD-ACCUMULATED-FRAMES, every
 chunk of a resume included).")
@@ -712,7 +709,7 @@ the tail rather than adding to it, since each preview is whole."
     row))
 
 (defun apply-running-background-update (state shell-id call-id command chunk)
-  "The three-way running upsert (root.zig applyBackgroundProcessUpdate):
+  "The three-way running upsert:
 match by shell id -> append chunk; match by tool call id -> spawn handoff
 promotes the preparing row IN PLACE (the band slot never jumps, one call
 never owns two rows); else a fresh running row."
@@ -903,9 +900,8 @@ so a streamed item and its durable fact are one row, never two."
                     (shell-status (json-value shell :string "status"))
                     (shell-id (json-value shell :integer "shell_session_id"))
                     (shell-command (json-value shell :string "command"))
-                    ;; The standalone watcher exit fact: tool name "snippet"
-                    ;; (protocol/background_exec.zig exit_fact_tool_name), empty
-                    ;; result text.
+                    ;; The standalone watcher exit fact: tool name "snippet",
+                    ;; empty result text.
                     (exit-fact-p (and (equal tool-name "snippet")
                                       (string= result ""))))
             payload
@@ -929,8 +925,7 @@ so a streamed item and its durable fact are one row, never two."
           (when (and (equal shell-status "running") (not *folding-replay-p*)
                      (not (find-band-row st call-id shell-id)))
             ;; The backgrounding handoff seeds the live band row when the
-            ;; watcher's first chunk has not arrived yet (root.zig
-            ;; seedBackgroundProcessFromToolResult).
+            ;; watcher's first chunk has not arrived yet.
             (apply-running-background-update
              st shell-id (or call-id "") (or shell-command "")
              (make-array 0 :element-type '(unsigned-byte 8))))
@@ -994,8 +989,7 @@ so a streamed item and its durable fact are one row, never two."
                              :turn-id turn-id :wake (json-value payload :array "wake")))
        ((member kind '("turn.completed" "turn.failed" "turn.cancelled") :test #'string=)
         ;; A turn that ended can never dispatch a still-preparing call, so
-        ;; every preparing preview drops (root.zig
-        ;; dropPreparingBackgroundProcesses).
+        ;; every preparing preview drops.
         (alexandria:removef (state-background-rows st) :preparing :key #'bg-band-row-status)
         ;; The kind's own word past `turn.': :COMPLETED, :FAILED or :CANCELLED,
         ;; and whether the completion rests on `steered' -- a parked steer cut
@@ -1155,15 +1149,14 @@ decoded; all state changes happen in UPDATE."
         ((string= status "accepted")
          (when (and (string= command "start_turn") turn-id)
            (note-turn-admitted model turn-id))
-         ;; The Zig undo contract: the prompt the rewind undid returns
+         ;; Undo contract: the prompt the rewind undid returns
          ;; to the composer, ready to edit and resend.
          (when-let (undone (and (string= command "navigate_checkpoint")
                                 (json-value response :text "undone_prompt")))
            (editor-reset model.editor)
            (editor-insert model.editor undone)))
         ((string= status "queued")
-         ;; The gateway parked the prompt behind the active turn (the Zig
-         ;; writeQueuedStartTurnCommandResultFrame path). Nothing turn-side
+         ;; The gateway parked the prompt behind the active turn. Nothing turn-side
          ;; changes — the durable follow-up fact renders the pending row,
          ;; so the prompt row Enter painted yields to the band (the
          ;; promotion's own fact lands the conversation row later);
@@ -1504,8 +1497,8 @@ by Enter's start and steer legs: TEXT joins the prompt-recall ring, the
 transcript pins to its bottom, the expanded prompt and the staged images are
 captured BEFORE the composer is emptied, the composer is emptied, and SEND
 is then called with those two."
-  ;; A transport that refuses does NOT put the text back — the gateway may
-  ;; well have taken it — so the refusal lands as the Zig delivery-uncertain
+  ;; A transport that refuses does NOT put the text back - the gateway may
+  ;; well have taken it - so the refusal lands as a delivery-uncertain
   ;; notice rather than as a failure, in plain words (PLAIN-ERROR-TEXT's, or
   ;; none of the condition's own). A frame the sync bound refuses
   ;; (NLK:FRAME-TOO-LARGE), or one for a link that cannot carry it now

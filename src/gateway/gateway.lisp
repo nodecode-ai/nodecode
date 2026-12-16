@@ -1720,7 +1720,7 @@ serves only the visible chain."
                                     restore-files command-id correlation-id)
   "The latch-held body of one navigation: durable head move, KV fold,
 workspace restore, resync broadcast, command result."
-  ;; RESTORE-FILES NIL is the Zig UndoScope conversation_only: the head move
+  ;; RESTORE-FILES NIL selects conversation-only undo: the head move
   ;; and KV fold still run, the workspace restore is skipped.
   (let* ((session (nlk:find-session session-id))
          (workspace (and session (nlk:durable-session-cwd session)))
@@ -1779,15 +1779,14 @@ workspace restore, resync broadcast, command result."
         :opt "undone_prompt" undone-prompt)))))
 
 ;;; --- background-exec projection seam ---------------------------------------
-;;; Live-only frames from the shell registry (src/gateway/server.zig
-;;; runBackgroundExecWatcher + wire.zig writeBackgroundProcessUpdatedFrame).
-;;; Retention: live-only — the frames (subscribe snapshots included) never
+;;; Live-only frames from the shell registry.
+;;; Retention: live-only - the frames (subscribe snapshots included) never
 ;;; touch the durable log; durable truth is the turn.tool_result pair (the
 ;;; backgrounding handoff and the watcher exit fact).
 
 (defun background-process-update-payload (update)
   "The session_background_process_updated payload for one registry UPDATE."
-  ;; Null/false optionals are omitted (the Zig wire_json shape): exit_code
+  ;; Null/false optionals are omitted on the wire: exit_code
   ;; only when known, backgrounded only when true, sudo fields only while
   ;; pending. rows/cols are omitted entirely — pipes have no geometry (decoder
   ;; default 0).
@@ -1818,8 +1817,8 @@ workspace restore, resync broadcast, command result."
     :opt "stopped" update.stopped)))
 
 (defun record-background-shell-exit-from-update (update &aux (turn-id update.turn-id))
-  "Append the durable exit fact for a FINAL update (server.zig
-recordBackgroundShellExitFact): skipped when the shell has no owning turn."
+  "Append the durable exit fact for a FINAL update: skipped when the shell
+has no owning turn."
   ;; Not broadcast live — live peers already saw the watcher's exited frame;
   ;; replay serves it. The workspace window a detached call held open closes
   ;; here too: writes landing after the yield-time bracket ride the exit fact
@@ -2333,7 +2332,7 @@ the session's selection back."
   (cond ((nlk:request-cancel-turn sid turn-id :operator retract)
          ;; Background-shell waits may be parked for minutes; the cancelled
          ;; turn's tool call must observe the cancel now, not when its yield
-         ;; window expires (server.zig wakeSession-on-cancel).
+         ;; window expires.
          (wake-exec-session (exec-registry-instance) sid)
          (result "accepted" "ok" "cancellation requested" turn-id))
         (t (result "rejected" "turn_mismatch" "turn_id is not the active turn"
@@ -2363,7 +2362,7 @@ the session's selection back."
 (define-sync-command :navigate-checkpoint ((target :text "target_turn_id")
                                            (checkpoint-id :text "checkpoint_id")
                                            (boundary :string "boundary" :default "turn")
-                                           ;; The confirm-stage scope switch (Zig UndoScope):
+                                           ;; The confirm-stage undo scope switch:
                                            ;; absent or null means the full
                                            ;; conversation_and_files restore; an explicit JSON
                                            ;; false (shasht reads it as NIL) selects
@@ -2735,7 +2734,7 @@ ARGS its message) unless TEST."
     (return-from gateway-request-json (make-hash-table :test #'equal)))
   ;; Bodies are parsed only when declared JSON: parsing whatever
   ;; bytes arrive regardless of declaration is a request-smuggling
-  ;; and CSRF-adjacent hole, and the Zig gateway refuses it too.
+  ;; and CSRF-adjacent hole, so the gateway refuses non-JSON bodies.
   (unless (string-equal "application/json" (request-media-type env))
     (nlk::protocol-refuse :unsupported_media_type "request body must be application/json"))
   ;; JSON is UTF-8 (RFC 8259). The server's raw body is a bivalent stream
@@ -2816,7 +2815,7 @@ written without an `=' carries NIL and an empty part is skipped."
    "lanes" (map 'vector (lambda (open) (and open t)) (getf entry :lanes))
    "fork" (and (getf entry :fork) t)
    "tree_sha" (getf entry :tree-sha)
-   ;; The files-preview seam (Zig checkpoint wire fields):
+   ;; The files-preview seam (checkpoint wire fields):
    ;; FILE_CHANGE_COUNT rides only when the row carries one — the listing
    ;; does not derive counts, so its absence says `ask the files route',
    ;; never `nothing changed' (an absence read as a zero is a claim the
@@ -2849,8 +2848,8 @@ written without an `=' carries NIL and an empty part is skipped."
    :when user-p "is_head" (and (getf entry :is-head) t)
    :when (not user-p) "tool_call_id" (getf entry :tool-call-id)
    :when (not user-p) "tool_name" (getf entry :tool-name)
-   ;; Lisp-only beside the Zig pair: the executable text the call's
-   ;; arguments named — the same 48-column excerpt the row draws, for the
+   ;; Executable text the call's arguments named - the same 48-column
+   ;; excerpt the row draws, for the
    ;; same reason the prompt is excerpted above. Absent, not empty, when
    ;; the call named none — the picker's fallback to the tool name is the
    ;; projection's call.
@@ -2869,12 +2868,12 @@ written without an `=' carries NIL and an empty part is skipped."
   ;; turn it branched from, and each row says which lanes it sits inside so the
   ;; picker can draw the lines.
   (:route :get "checkpoints" "checkpoint listing")
-  ;; The Zig route contract: `limit' is the only key this route accepts, and
+  ;; Route contract: `limit' is the only key this route accepts, and
   ;; a limit it cannot use is a refusal rather than a silent full listing.
   (unless (every (lambda (parameter) (equal "limit" (car parameter)))
                  (gateway-query-parameters env))
     (nlk::protocol-refuse :invalid_request "limit must be a single positive integer"))
-  ;; LIMIT keeps the NEWEST entries (the Zig list drops from the front) —
+  ;; LIMIT keeps the NEWEST entries (older entries drop from the front) -
   ;; the picker wants the recent tail — and the read starts from that tail
   ;; (SESSION-CHECKPOINTS :LIMIT) rather than composing every checkpoint the
   ;; session ever made to throw all but 64 away: 446 ms of log scan and
@@ -2900,8 +2899,8 @@ written without an `=' carries NIL and an empty part is skipped."
      "checkpoints" (coerce (mapcar #'checkpoint-entry-json entries) 'vector))))
 
 (define-gateway-route handle-gateway-checkpoint-files-http (env session-id checkpoint-id)
-  "GET /api/gateway/sessions/<id>/checkpoints/<checkpoint-id>/files — the
-lazily-fetched files preview for one checkpoint (Zig checkpointFilesPayload)."
+  "GET /api/gateway/sessions/<id>/checkpoints/<checkpoint-id>/files - the
+lazily-fetched files preview for one checkpoint."
   ;; FILES is the worktree-vs-undo-target-tree diff minus the restore engine's
   ;; foreign-write conflict set — only paths a restore would actually touch;
   ;; snapshots unavailable means an empty list rather than a wrong one; an
@@ -2959,11 +2958,10 @@ cannot open the path the fact carries, where a terminal reads it itself."
   (:route :post "evict" "history eviction")
   (if (nlk:active-turn-p session-id)
       ;; Folding history under a streaming turn would compute the
-      ;; eviction boundary from a moving log; the Zig wire code,
-      ;; verbatim (http.zig EVICT_TURN_IN_PROGRESS_BODY).
+      ;; eviction boundary from a moving log.
       (gateway-error-response 409 "turn_in_progress"
                               "a turn is in flight; cancel or await it first")
-      ;; The Zig parseSessionEvictRequest contract, strict: absent or JSON
+      ;; Strict evict request parsing: absent or JSON
       ;; null is the default (NIL), JSON false refuses — so GETHASH, never
       ;; the lenient JSON-VALUE, which folds the two together.
       (bind ((request (gateway-request-json env))
@@ -3083,8 +3081,7 @@ failure is also warned."
 
 (defun restore-model-config ()
   "Boot lane: the shared config's general defaults seed the selection, under
-the operator's NODECODE_* overrides (the providers/root.zig ladder:
-explicit override > general default)."
+the operator's NODECODE_* overrides (explicit override > general default)."
   ;; A configured default is seeded whether or not its lane resolves — the
   ;; snapshot's `refusal` then tells every shell why it cannot serve — and
   ;; only an unreadable config warns rather than failing the boot: config
@@ -3774,8 +3771,8 @@ begins fresh — and NIL for a session that began on its own."
         (t "detached")))
 
 (defun gateway-session-entry-json (entry)
-  "One session directory row in the Zig SessionInfoPayload lexicon, plus
-how the row sits in the fork tree — the same DEPTH/LANES/FORK triple the
+  "One session directory row, plus how the row sits in the fork tree - the
+same DEPTH/LANES/FORK triple the
 checkpoint listing carries (SESSION-TREE-ORDER), so one glyph renderer
 draws the /tree picker and the /sessions picker alike: DEPTH 0 on a session
 that began on its own, LANES one boolean per lane the row is inside, T
@@ -3908,7 +3905,7 @@ than the first one read. => the answer's JSON object."
 (define-gateway-route handle-gateway-sessions-http (env session-id)
   "The whole /api/gateway/sessions path family, one authority: GET with a
 SESSION-ID answers the session detail, GET without one lists the directory
-(the Zig list route returns a bare array), POST without one creates, DELETE
+(the list route returns a bare array), POST without one creates, DELETE
 with one deletes it and every session under it (?dry_run=1: says what would
 go and deletes nothing)."
   ;; Every other shape is the 405 — a POST addressed to a concrete session
@@ -4607,7 +4604,7 @@ the longest directory's (a path ending in /) that URI lies under."
                    (member (subseq host 0 (position #\: host)) '("127.0.0.1" "localhost")
                            :test #'string-equal)))
          (gateway-error-response 403 "host_refused" "this gateway answers only at 127.0.0.1 or localhost"))
-        ;; Unauthenticated liveness, the Zig /healthz body shape.
+        ;; Unauthenticated liveness check.
         ((string= uri "/healthz")
          (gateway-json-response 200 (make-json-object "ok" t "component" "gateway")))
         ;; The declared addresses (*GATEWAY-ROUTES*), exact path first: the
@@ -5989,10 +5986,8 @@ back after them (NLK:TRIM-MEMORY)."
     ;; (none may outlive the image that owns its pipes), wait for the
     ;; drain-gated exits, run one final collection so every backgrounded
     ;; shell's exit fact lands, and only then stop the watcher and reclaim
-    ;; the registry. Authority note: live Zig unwinds watcher-join before
-    ;; Registry.deinit and so loses these facts — shells alive at shutdown
-    ;; replay "running" forever, against protocol/background_exec.zig's
-    ;; own replay contract. The contract outranks the Zig unwind order.
+    ;; the registry - otherwise shells alive at shutdown would replay
+    ;; "running" forever.
     (ignore-errors (terminate-all-execs (exec-registry-instance)))
     (ignore-errors (exec-await-all-exits (exec-registry-instance)))
     (ignore-errors (background-exec-watcher-tick))

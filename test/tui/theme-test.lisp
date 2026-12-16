@@ -2,26 +2,22 @@
 ;;;;
 ;;;; SPDX-License-Identifier: MIT
 ;;;;
-;;;; Gate claims, each pinned to the Zig authority the value was ported from:
+;;;; Gate claims:
 ;;;;
-;;;;   T1. The default palette carries the Zig VisualPalette values verbatim
-;;;;       (src/tui/render_plan.zig:1264-1317).
-;;;;   T2. The 256/16-color quantizers match the Zig math
-;;;;       (src/tui/design_system.zig rgbToAnsi256 / rgbToAnsi16Index).
+;;;;   T1. The default palette carries the compiled visual defaults.
+;;;;   T2. The 256/16-color quantizers map RGB colors accurately.
 ;;;;   T3. Dimming blends toward the palette background under the 4.50:1
-;;;;       contrast floor instead of emitting SGR 2 (design_system.zig dimStyle).
-;;;;       The shadow halves every channel of the foreground, keeps the hue,
-;;;;       and leaves the background alone (design_system.zig shadowStyle).
-;;;;   T4. BREAK-FRAGMENTS obeys the wrap.zig LineBreaker invariants: word
-;;;;       policy rewinds to the last space, a lone over-wide glyph still
-;;;;       emits, empty text costs one row, wide glyphs count two columns.
-;;;;   T5. Gutter geometry matches body_layout.zig, including the diagnostic
-;;;;       mark whose continuations wrap back to the system indent.
-;;;;   T6. The theme catalog resolves the shared bundled document plus the
-;;;;       user overlay and paints the palette through the Zig choose chains
-;;;;       (config.zig theme layer + render_plan.zig
-;;;;       visualPaletteFromThemeColors), so the organism boots into
-;;;;       Tungstene exactly as the Zig TUI does.
+;;;;       contrast floor instead of emitting SGR 2. The shadow scales every
+;;;;       channel of the foreground, keeps the hue, and leaves the background
+;;;;       alone.
+;;;;   T4. BREAK-FRAGMENTS obeys line-breaking invariants: word policy rewinds
+;;;;       to the last space, a lone over-wide glyph still emits, empty text
+;;;;       costs one row, wide glyphs count two columns.
+;;;;   T5. Gutter geometry wraps continuations back to the expected indent,
+;;;;       including the diagnostic mark.
+;;;;   T6. The theme catalog resolves the bundled document plus the user
+;;;;       overlay and paints the palette through the fallback chains, so the
+;;;;       organism boots into Tungstene by default.
 
 (in-package #:nodecode.test)
 
@@ -30,7 +26,7 @@
 
 ;;; --- T1: palette values ---------------------------------------------------
 
-(deftest palette-defaults-match-zig ()
+(deftest palette-defaults-match-expected-values ()
   (flet ((fg (tone) (nle::visual-style-fg (nle:style-for-tone tone)))
          (bg (tone) (nle::visual-style-bg (nle:style-for-tone tone))))
     (is (equal '(28 31 38) (bg :background)) "background void #1C1F26")
@@ -49,7 +45,7 @@
 
 ;;; --- T2: quantizers --------------------------------------------------------
 
-(deftest quantizers-match-zig-math ()
+(deftest quantizers-match-expected-math ()
   (is (= 16 (nle:rgb-to-ansi256 '(0 0 0))) "black hits the cube origin")
   (is (= 231 (nle:rgb-to-ansi256 '(255 255 255))) "white hits the cube top")
   ;; (95 135 175) is an exact cube color: indices 1,2,3 -> 16+36+12+3.
@@ -70,7 +66,7 @@
   (is (not (nle::visual-style-dim (nle:dim-style (nle:style-for-tone :muted))))))
 
 (deftest shadow-dims-the-text-and-leaves-the-canvas ()
-  ;; The Zig shadowStyle: an overlay on the text, not a tone and not a fill.
+  ;; Shadow style: an overlay on the text, not a tone and not a fill.
   ;; The foreground drops to *SHADOW-PERCENT* of its light — a style without
   ;; one resolves it from the palette first — and the background, own or
   ;; absent, is exactly what it was: a shadowed block is quieter text on the
@@ -122,7 +118,7 @@
 
 ;;; --- render parity: row chrome under :none ---------------------------------
 ;;; The display policy itself, asserted as plain text (RUN-ALL pins the
-;;; profile), so these are the Lisp goldens for the Zig row-chrome table.
+;;; profile), so these are the plain-text goldens for the row-chrome table.
 
 (deftest tool-output-collapses-to-the-five-row-window ()
   ;; The card's output shows in the Developer view; Standard folds the call.
@@ -164,12 +160,12 @@
                lines))
     (is (every (lambda (line) (eql 0 (search "   " line))) lines))))
 
-;;; --- scrollbar geometry (src/tui/transcript.zig) ----------------------------
-;;; The Zig math verbatim: the gutter is always painted when the window can
+;;; --- scrollbar geometry ---------------------------------------------------
+;;; The gutter is always painted when the window can
 ;;; carry it, the bar sits at width - 3, the thumb is at least one row and
 ;;; fills the track when the content fits.
 
-(deftest scrollbar-geometry-matches-zig ()
+(deftest scrollbar-geometry-matches-expected-bounds ()
   ;; Each row is the thumb's arguments, then (top height).
   (is-table (arguments thumb) (equal 'thumb (multiple-value-list (apply #'nle:scrollbar-thumb 'arguments)))
     ((10 10 10 0) (0 10) "content that fits fills the whole track")
@@ -192,10 +188,8 @@
                    (format nil "~(~a~) frame ~s is two braille cells" kind frame))))))
 
 ;;; --- T6: theme catalog + Tungstene overlay ---------------------------------
-;;; Pinned to src/config.zig (document grammar, key mapping, derivations) and
-;;; src/tui/render_plan.zig visualPaletteFromThemeColors (the choose chains).
-;;; The Zig TUI renders Tungstene, not the compiled defaults, so this layer is
-;;; what makes the two organisms actually paint the same frame.
+;;; Document grammar, key mapping, derivations, and fallback chains: the TUI
+;;; renders Tungstene rather than the bare compiled defaults.
 
 (defun theme-palette (name &rest documents)
   "The palette NAME's colors paint, DOCUMENTS the THEME-COLORS-FOR-NAME keys."
@@ -207,7 +201,7 @@ COLORS, alternating JSON keys and values."
   (let ((theme (nlk:json-object "name" name "colors" (apply #'nlk:make-json-object colors))))
     (theme-palette name layer (nlk:encode-json-object (nlk:json-object "themes" (vector theme))))))
 
-(deftest bundled-catalog-lists-the-zig-themes ()
+(deftest bundled-catalog-lists-the-bundled-themes ()
   (is (equal '("Tungstene" "Hello Kitty Lo-Fi" "Komorebi" "Blueprint Daylight")
              (nle:theme-catalog :user nil))))
 
@@ -273,7 +267,7 @@ COLORS, alternating JSON keys and values."
     (nle:engage-theme :name "Komorebi" :user-document nil)
     (is (equal '(5 10 5) (nle::visual-style-bg (nle:style-for-tone :background))) "switching back restores canvas")))
 
-(deftest tungstene-overlay-matches-the-zig-choose-chains ()
+(deftest tungstene-overlay-matches-the-choose-chains ()
   (let ((palette (theme-palette "Tungstene")))
     ;; Each row is the style part read, the tone, and the rgb it must carry.
     (is-table (part tone rgb) (equal 'rgb (part (gethash tone palette)))
@@ -365,13 +359,12 @@ COLORS, alternating JSON keys and values."
   (let ((nle:*palette* (nle:default-palette)))
     (is (eq nle:*palette* (nle:engage-theme :name "")))))
 
-;;; --- T7: syntax highlighting (src/tui/syntax_highlight.zig) ----------------
-;;; The Zig file's own tests, ported with their offsets (ASCII, so byte and
-;;; character positions agree), plus the language-gated comment rules and the
+;;; --- T7: syntax highlighting -----------------------------------------------
+;;; Tokenizer offset tests, language-gated comment rules, and the
 ;;; token->tone map the transcript paints with.
 
 (defun token-kind-at (tokens offset)
-  "The kind covering OFFSET, or :plain — the Zig testKindAt helper."
+  "The kind covering OFFSET, or :plain."
   (loop for token in tokens
         when (and (>= offset token.start) (< offset token.end))
           return token.kind
@@ -387,7 +380,7 @@ COLORS, alternating JSON keys and values."
      (:command 22 "head follows the pipe as a command") (:flag 27 "-5 is a flag")
      (:operator 30 "&& is an operator") (:command 33 "echo follows && as a command")
      ;; done is in the shell keyword set: the tokenizer is lexical, not
-     ;; grammatical (the Zig comment, kept).
+     ;; grammatical.
      (:keyword 38 "done colors as a keyword")))
   (env-prefix-variables-and-redirects "FOO=bar cmd $HOME ${X}y 2>&1 > out.txt"
    '((:variable 0 "FOO assignment name") (:operator 3 "= assignment operator")
@@ -442,7 +435,7 @@ COLORS, alternating JSON keys and values."
                   (:truecolor (("TERM" . "wezterm")) "wezterm by name too")
                   (:ansi (("TERM" . "xterm")) "a bare xterm stays 16-color")
                   (:ansi (("TERM" . "xterm-kitty") ("NO_COLOR" . "1"))
-                   "NO_COLOR outranks the name: 16-color, the Zig mapping")
+                   "NO_COLOR outranks the name: 16-color")
                   (:none (("TERM" . "xterm-kitty")) "no tty, no color" :is-tty nil)))
     (destructuring-bind (profile env why &key (is-tty t)) case
       (is (eq profile (nle::detect-color-profile

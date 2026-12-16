@@ -595,8 +595,7 @@ left, once the directory read lands."
       (slash-sessions-op model :seat id))))
 
 ;;; --- the /sessions transcript preview ------------------------------------
-;;; The Zig sessions_dialog_preview lane (model/root.zig
-;;; pendingGatewaySessionsDialogHistory + sessionsDialogPreview): the
+;;; The /sessions dialog preview lane: the
 ;;; highlighted row's durable history is read once over the history pager,
 ;;; folded through the same frame authority the subscription replay uses,
 ;;; and substituted for the transcript underneath the dialog. Enter promotes
@@ -653,7 +652,7 @@ repaint; FOLLOW has the lane follow it live at once."
   ;; INSTALL-SESSION-PAGE): the read is a gateway round trip — a history page,
   ;; its hash check, JSON both ways — and a shell that waits for it on the loop
   ;; thread would answer no key until it lands. A failed read leaves the lane
-  ;; empty so the next highlight retries (the Zig cleared-target re-selection);
+  ;; empty so the next highlight retries;
   ;; no failure is kept as a page.
   (let ((key (cons session-id position)))
     (cond
@@ -1488,7 +1487,7 @@ retained turn through the turn id THROUGH."
                        ;; Bare /evict posts an empty object: the route
                        ;; is the single owner of the 50% default.
                        :body (json-object :opt "percent" percent :opt "through" through))))
-        ;; The Zig contextEvictMessage ack, counted in words: it reports
+        ;; Eviction ack, counted in words: it reports
         ;; the realized eviction, not the request.
         (format nil "Evicted ~d turn~:p (~d% of history context) · ~d message~:p retained · recall: see log"
                 (gethash "evicted_turn_count" response)
@@ -1496,8 +1495,7 @@ retained turn through the turn id THROUGH."
                 (gethash "retained_message_count" response)))))
 
 ;;; --- attach-or-own entry ------------------------------------------------
-;;; Distilled from the Zig TUI's foreground-gateway ladder (src/tui/root.zig)
-;;; and the database lifetime lease (src/db/lease.zig): exactly one process
+;;; Foreground-gateway ladder and database lifetime lease: exactly one process
 ;;; owns the store and serves it; every UI — including the owner's own — is a
 ;;; WebSocket client of that gateway. A second launch does not die on the
 ;;; ownership lock; it reads the endpoint the owner published in the store's

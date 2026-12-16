@@ -883,7 +883,7 @@ the pair a transcript gate folds, written as one FOLD-MODEL call."
 (defun block-body-lines (block)
   "BLOCK's painted rows without the padding rows it owns above and below its
 body."
-  ;; Every display block carries both pads (the Zig block_padding lines), so a
+  ;; Every display block carries both padding lines, so a
   ;; test that names body content reads past them; the padding contract itself
   ;; is proved by BLOCKS-OWN-THEIR-PADDING-ROWS.
   (butlast (rest block.lines)))

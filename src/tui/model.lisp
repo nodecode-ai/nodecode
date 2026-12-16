@@ -22,8 +22,7 @@ for the many bars and rows that paint one run of text in one tone."
    ;; Where the terminal's hardware cursor parks this frame: (col . row),
    ;; zero-based frame cells, or NIL to hide it. COMPOSE-FRAME writes it
    ;; while stacking rows (the composer caret cell); SHELL-VIEW reads it
-   ;; into the view-state so the renderer emits the real cursor — the Zig
-   ;; composer.zig cursor_visible/cursor contract on vaxis.
+   ;; into the view-state so the renderer emits the real cursor.
    (parked-cursor :initform nil :accessor chat-model-parked-cursor)
    (term-width :initform 80 :accessor chat-model-term-width)
    (term-height :initform 24 :accessor chat-model-term-height)
@@ -43,8 +42,8 @@ for the many bars and rows that paint one run of text in one tone."
    ;; along because the projected rows are SGR-baked strings, so they are
    ;; stale the moment either moves (PROJECTION-CACHE-LIVE-P). TRANSCRIPT-DIRTY marks state mutated by a
    ;; stream reducer without an immediate render: the next frame-clock tick
-   ;; folds it into one full render — the Zig stream_framerate coalescing
-   ;; rule, which bounds re-projection to the frame cadence instead of the
+   ;; folds it into one full render, bounding re-projection to the frame
+   ;; cadence instead of the
    ;; stream's arrival rate. Both live-only.
    (projection-cache :initform nil :accessor chat-model-projection-cache)
    ;; The live chrome as STATUS-CHROME-KEY read it at the last compose; a
@@ -78,7 +77,7 @@ for the many bars and rows that paint one run of text in one tone."
    ;; active exactly while SLASH-SUGGESTIONS of the live composer text is
    ;; non-empty, so only the selection needs storing (clamped at read).
    (slash-selection :initform 0 :accessor chat-model-slash-selection)
-   ;; Prompt history (Zig ComposerState history): newest-first entries,
+   ;; Prompt history: newest-first entries,
    ;; the index while navigating (NIL when editing), and the stashed draft
    ;; the walk started from — restored when Down passes the newest match.
    (prompt-history :initform nil :accessor chat-model-prompt-history)
@@ -92,7 +91,7 @@ for the many bars and rows that paint one run of text in one tone."
    (follow-bottom :initform t :accessor chat-model-follow-bottom)
    ;; The open modal picker (PICKER-DIALOG), or NIL. While open it owns
    ;; every key; the frame overlays it above the composer like the slash
-   ;; dropdown (the Zig dialog family: /tree, /sessions, pickers).
+   ;; dropdown (/tree, /sessions, pickers).
    (dialog :initform nil :accessor chat-model-dialog)
    ;; `nodecode setup' asked for the setup wizard on the first frame -- or
    ;; `nodecode gateway setup' for a channel's setup sheet, (:channel-setup
@@ -109,32 +108,31 @@ for the many bars and rows that paint one run of text in one tone."
    ;; screen and kept for the shell's life. Live-only.
    (home-tip :initform nil :accessor chat-model-home-tip)
    ;; Ctrl+F over an open dialog (TOGGLE-DIALOG-FULLSCREEN): T sizes the
-   ;; docked panel to every row under the frame head, over the Zig docked
+   ;; docked panel to every row under the frame head, over the docked
    ;; height and over a dialog's own BODY-ROWS. One preference for every
    ;; dialog, kept for the shell's life and never persisted (live-only): a
    ;; picker closed and reopened comes back at the size the operator chose.
    (dialog-fullscreen :initform nil :accessor chat-model-dialog-fullscreen)
-   ;; The open dialog's transcript substitution (the Zig
-   ;; sessions_dialog_preview lane): (SESSION-ID . STATE) while a picker
+   ;; The open dialog's transcript substitution: (SESSION-ID . STATE) while a
+   ;; picker
    ;; previews another session's folded history, NIL otherwise. Live-only
    ;; and detached — the live state stays resident underneath, so closing
    ;; the dialog is the restore, by construction.
    (transcript-preview :initform nil :accessor chat-model-transcript-preview)
    ;; Ctrl+O: Developer or Standard viewport. Live-only, shell-local.
    (tool-detail :initform :standard :accessor chat-model-tool-detail)
-   ;; The one clicked-open card, group or thought's expand key (the Zig
-   ;; expandedToolCallId accordion), or NIL.
+   ;; The one clicked-open card, group or thought's expand key, or NIL.
    (expanded-tool-call :initform nil :accessor chat-model-expanded-tool-call)
    ;; The resolved keymap: action keyword -> KEY-CHORD list, defaults
    ;; overlaid with the ~/.nodecode/keybinds.json overrides once at
    ;; model creation (keys.lisp RESOLVE-KEYBINDS).
    (keymap :initform (resolve-keybinds) :accessor chat-model-keymap)
    ;; Collapsed pastes: (id . text) newest-last, expanded into the outgoing
-   ;; prompt at submit (the Zig ComposerState.pastes).
+   ;; prompt at submit.
    (pastes :initform nil :accessor chat-model-pastes)
    (paste-counter :initform 0 :accessor chat-model-paste-counter)
    ;; Images staged for the next prompt: (media-type . base64) — drained at
-   ;; submit (the Zig ComposerState.images pending-attachment slot).
+   ;; submit.
    (pending-images :initform nil :accessor chat-model-pending-images)
    ;; The composer's @ catalog, walked on a thread of its own and never on a
    ;; trigger's keystroke (START-COMPOSER-CATALOG-WALK); the -LOADED flag
@@ -214,7 +212,7 @@ for the many bars and rows that paint one run of text in one tone."
    ;; Kitty graphics: T once the terminal answered the capability query
    ;; (init sends NLT:REQUEST-KITTY-GRAPHICS; absence of a reply leaves the
    ;; fallback rendering), plus the transmitted-image cache — payload text
-   ;; -> NLT:TERMINAL-IMAGE (or :FAILED), bounded like the Zig AssetCache.
+   ;; -> NLT:TERMINAL-IMAGE (or :FAILED), bounded in size.
    (kitty-graphics :initform nil :accessor chat-model-kitty-graphics)
    ;; The terminal's DA1 answer: NIL until it came, then whether it listed
    ;; sixel with no multiplexer between (:SIXEL) or not (:NONE). With the
@@ -242,15 +240,14 @@ for the many bars and rows that paint one run of text in one tone."
   "Columns transcript rows wrap at: the frame width minus the 2-column left
 inset and the 2 the scroll gutter keeps at the right edge, a blank and the
 rail, so the margins match (the one width authority for transcript content)."
-  ;; The Zig gutter kept 5 (2 blank, the bar, 2 blank): the text stopped five
-  ;; columns short of the edge and the strip read as an empty pane beside it.
+  ;; Keeping 2 columns (blank + rail) instead of a 5-column gutter avoids an
+  ;; empty-looking pane along the right edge.
   (max 1 (- width 4)))
 
 (defun composer-box-width (width)
   "Columns the composer box spans: the transcript's own, so the box ends where
 the message boxes do and the scroll gutter's columns stay clear beside it."
-  ;; Without this, the Zig box would span WIDTH - 4 and stick out three
-  ;; columns past every message box above it.
+  ;; Keeps the composer aligned with the message boxes above it.
   (transcript-text-width width))
 
 (defun composer-text-inset ()
@@ -288,14 +285,13 @@ where they happen to agree."
   (max 1 (- (composer-box-width width) (composer-text-inset) 2)))
 
 (defun shell-footer-p (height)
-  "Whether the shell carries the footer band and the boxed composer; short
-windows drop both (Zig shellFooterRow returns null below 12 rows and the
-composer falls back to its single-line mode)."
+  "Whether the shell carries the footer band and the boxed composer; windows
+below 12 rows drop both and fall back to single-line composer mode."
   (>= height 12))
 
 (defun shell-overhead (height &optional (composer-rows 1))
-  "Rows the shell chrome owns around the transcript, the Zig ChatShell
-stack: blank row 0, the header row, the chat top-padding row (3), the
+  "Rows the shell chrome owns around the transcript: blank row 0, the header
+row, the chat top-padding row (3), the
 transcript/composer gap (1), then either the composer box — COMPOSER-ROWS
 text rows between two pad rows — the composer/footer gap, the footer, and
 the final blank, or, below 12 rows, the single-line composer and two
@@ -306,12 +302,10 @@ band yields exactly the extra text rows."
       7))
 
 (defun composer-max-rows (height)
-  "The composer growth cap (Zig composerMaxVisibleTextRows, pi-mono editor
-parity): 30% of the window, at least 5 rows, never past HEIGHT - 10 — the
-nine chrome rows SHELL-OVERHEAD stacks around the box plus the one
-transcript row the band keeps at minimum (Zig's HEIGHT - 8 assumes its own
-stack; here it let a 12-row window compose 14). The short shell mode stays
-single-line."
+  "The composer growth cap (pi-mono editor parity): 30% of the window, at
+least 5 rows, never past HEIGHT - 10 - the nine chrome rows SHELL-OVERHEAD
+stacks around the box plus the one transcript row the band keeps at minimum.
+The short shell mode stays single-line."
   (if (shell-footer-p height)
       (max 1 (min (max 5 (floor (* height 3) 10)) (- height 10)))
       1))
@@ -719,8 +713,7 @@ status's under it or in its place (COMPOSER-STATUS-LINES), to the growth cap."
   "Fit the transcript viewport under the composer's current height and under
 an open dialog's docked panel."
   ;; The composer grows and shrinks as the operator edits and the panel docks
-  ;; over the composer; the transcript band yields the rows (the Zig ChatShell
-  ;; reflow plus reserveTranscriptAboveDialog).
+  ;; over the composer; the transcript band yields the rows.
   (setf (band-window-height (chat-model-band model))
         (max 1 (- height (shell-overhead height rows)
                   (multiple-value-bind (panel above) (docked-dialog-frame-rows model)
@@ -730,8 +723,7 @@ an open dialog's docked panel."
                           (max 0 (- (max 1 (- height (shell-overhead height rows)))
                                     (nth-value 2 (docked-dialog-above-bands above)))))))
                   ;; The dropdown panel's rows below the composer (the
-                  ;; Zig composer lift: the band yields them so the
-                  ;; frame keeps its height).
+                  ;; band yields them so the frame keeps its height).
                   (or (composer-dropdown-geometry model) 0)))))
 
 (defun initialize-chat-model-ui (model)
@@ -739,13 +731,13 @@ an open dialog's docked panel."
   ;; Read real terminal dimensions so the alt-screen layout fills the window.
   (multiple-value-bind (term-w term-h) (nlt:terminal-size)
     (setf (chat-model-term-width model) term-w (chat-model-term-height model) term-h)
-    ;; The composer is the Zig box: text rows inside a filled rectangle,
+    ;; The composer draws text rows inside a filled rectangle,
     ;; no prompt glyph and no placeholder -- empty, it is the blinking
     ;; caret alone (COMPOSER-ROWS). The box grows with its content to the
     ;; pi-mono cap and then scrolls internally. The editor owns editing and
     ;; scrolling; COMPOSER-ROWS owns the paint; no painted caret — the
-    ;; shell parks the terminal's hardware cursor at the caret cell (the
-    ;; Zig composer cursor contract, which COMPOSE-FRAME keeps).
+    ;; shell parks the terminal's hardware cursor at the caret cell (which
+    ;; COMPOSE-FRAME keeps).
     ;;
     ;; The editor wraps at the composer's own width, unlike the transcript
     ;; viewport below: it holds live, unstyled text whose caret must map to
@@ -764,8 +756,8 @@ an open dialog's docked panel."
   (render-state model))
 
 ;;; --- frame clock ---------------------------------------------------------
-;;; The one animation pacing authority (the Zig frame loop, which renders
-;;; every animating frame regardless of stream traffic). Pacing must NOT
+;;; The one animation pacing authority, rendering every animating frame
+;;; regardless of stream traffic. Pacing must NOT
 ;;; ride the program's worker: it is one thread (the single-writer
 ;;; discipline) and a local turn occupies it for its whole duration, so a
 ;;; tick queued as a command would wait behind the turn and the spinner
@@ -780,8 +772,8 @@ an open dialog's docked panel."
 
 (defun live-chrome-animating-p (model &key (dialog-ticks t))
   "Whether chrome needs frames between input and stream events: a running
-turn (spinner, elapsed clock, waiting sway — the Zig
-transcriptStatusAnimating predicate), live background rows, or a transient
+turn (spinner, elapsed clock, waiting sway), live background rows, or a
+transient
 hint still on screen (its five-second decay only lands if something
 repaints after it expires)."
   ;; With DIALOG-TICKS, an open dialog carrying a tick handler counts too:

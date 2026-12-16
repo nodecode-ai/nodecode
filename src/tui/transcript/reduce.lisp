@@ -32,15 +32,13 @@
     state))
 
 ;;; --- transcript rows ------------------------------------------------------
-;;; The chronology contract, distilled from the Zig TUI's three-layer
-;;; DisplayBlock flow (src/tui/model/transcript_row.zig): a semantic row with
+;;; The chronology contract: a semantic row with
 ;;; kind/role/retention identity, a two-lane store (bounded mutable tail
 ;;; window + promoted history), and coalescing rules that give every streamed
 ;;; item and its later durable fact one row instead of two. Reducers ingest
 ;;; rows and the display policy renders them. One row per tool call: the
 ;;; streamed arguments, the durable call fact, and the result all reduce onto
-;;; the same row, keyed by call id, exactly as the Zig model coalesces tool
-;;; phases.
+;;; the same row, keyed by call id, coalescing tool phases.
 ;;;
 ;;; Rows grow oldest-last, matching the event log's forward order. State is
 ;;; rebuilt per fold rather than shared: FOLD-IS-DETERMINISTIC folds one log
@@ -204,7 +202,7 @@ lane, or a fresh one when the lane is a new list."
   ;; hands out a copy), and a fresh copy per promoted row made a long
   ;; replay's fold quadratic in its rows.
   (let ((tail (append (gethash "tail_rows" state '()) (list row))))
-    (loop while (> (length tail) 16) ; the Zig max_tail_rows bound
+    (loop while (> (length tail) 16) ; max tail rows bound
           do (append-history-rows state (list (pop tail))))
     (setf (gethash "tail_rows" state) tail))
   row)

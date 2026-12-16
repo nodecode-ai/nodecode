@@ -105,8 +105,7 @@ no text and no image."
      ;; wire-required max_tokens).
      :opt "max_tokens" (effective-max-output-tokens context)
      ;; Chat-completions dialects have no reliable disable spelling; an
-     ;; off selection omits the field so the provider default applies
-     ;; (ai/model_controls.zig applyOpenAICompatible).
+     ;; off selection omits the field so the provider default applies.
      :when (and effort (not (string-equal effort "off")))
      "reasoning_effort" effort)))
 
@@ -167,8 +166,8 @@ chat-shaped assistant message."
                       (encode-json-body body "messages"
                                         (compiled-turn-context-memo context))))
          :state ((finish-reason nil))
-         ;; Close every open span before :finish (the chat.zig finish order:
-         ;; drain tools, close reasoning, close text), then reconstruct the
+         ;; Close every open span before :finish (drain tools, close reasoning,
+         ;; close text), then reconstruct the
          ;; message in the chat wire shape.
          :close-order (:tools :reasoning :text)
          :after-finish ((note-phase "stream-done finish=~a tool-calls=~d" finish-reason
@@ -206,8 +205,8 @@ chat-shaped assistant message."
           (cond ((or (repetition-p fr) (repetition-p sr)) (setf finish-reason "repetition"))
                 ((and fr (not (equal finish-reason "repetition"))) (setf finish-reason fr))))
         ;; Content chunk. Its arrival closes an open
-        ;; thinking span (the chat.zig rule: text and
-        ;; reasoning never interleave within one span).
+        ;; thinking span (text and reasoning never
+        ;; interleave within one span).
         ;; A content list is typed chunks, thinking and text in the order sent.
         (typecase dc
           (string (assembly-text-delta asm "txt-0" dc :close-reasoning t))

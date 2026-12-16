@@ -5,18 +5,17 @@
 (in-package #:nodecode.evolved)
 
 ;;; --- /tree files preview + restore confirm stage --------------------------
-;;; The Zig checkpoint chrome: the selected /tree row lazily fetches and
-;;; shows its changed files ("3 file changes: a.zig, b.zig, c.zig, +2
-;;; more"), and picking a user-prompt row interposes the two-option
+;;; Checkpoint chrome: the selected /tree row lazily fetches and shows its
+;;; changed files ("3 file changes: a.lisp, b.lisp, c.lisp, +2 more"), and
+;;; picking a user-prompt row interposes the two-option
 ;;; "Restore checkpoint" dialog before any navigation fires.
 
 (defun checkpoint-file-change-label (count)
-  "\"N file change(s)\" — the Zig fileChangeLabel (singular drops the s)."
+  "\"N file change(s)\" (singular drops the s)."
   (format nil "~d file change~:p" count))
 
 (defun checkpoint-file-list-label (paths &key (max-paths 3))
-  "Up to MAX-PATHS paths \", \"-joined with a \", +K more\" overflow tail
-(the Zig session_dialogs fileListLabel)."
+  "Up to MAX-PATHS paths \", \"-joined with a \", +K more\" overflow tail."
   (let* ((shown (subseq paths 0 (min max-paths (length paths))))
          (overflow (- (length paths) (length shown))))
     (format nil "~{~a~^, ~}~@[, +~d more~]"
@@ -24,16 +23,16 @@
 
 (defun checkpoint-files-suffix (count &optional paths)
   "The selected-row files chrome: \"  ·  N file changes\" bare until the
-path list lands, then \": p1, p2, p3, +K more\" (Zig dialogs.zig selected
-tree-row composition). Empty PATHS keep the bare count."
+path list lands, then \": p1, p2, p3, +K more\". Empty PATHS keep the
+bare count."
   (format nil "  ·  ~a~@[: ~a~]"
           (checkpoint-file-change-label count)
           (and paths (checkpoint-file-list-label paths))))
 
 (defun checkpoint-row-ensure-files (row fetch &aux (value (picker-row-value row))
                                                    (checkpoint-id (getf value :checkpoint-id)))
-  "The lazy files arm for one highlighted /tree ROW (Zig
-pendingSessionTreeCheckpointFiles): rows without a capture or with zero
+  "The lazy files arm for one highlighted /tree ROW: rows without a capture
+or with zero
 count never fetch; a loaded row never refetches; FETCH => (values files
 ok) — a failed fetch (OK NIL) leaves the row bare so the next highlight
 retries. => ROW."
@@ -50,8 +49,7 @@ retries. => ROW."
                 (getf (picker-row-value row) :files) files
                 (getf (picker-row-value row) :file-change-count) count
                 (picker-row-suffix row)
-                ;; No files: no chrome (a bare `0 file changes' is chrome
-                ;; the Zig never drew either).
+                ;; No files: omit the chrome rather than drawing `0 file changes'.
                 (if (plusp count)
                     (checkpoint-files-suffix count files)
                     ""))))))
@@ -665,7 +663,7 @@ the search's, not the fold's. => T when the fold moved."
                   :detail descriptor
                   :checkpoint-id checkpoint-id
                   ;; The prompt excerpt doubles as the restore dialog's
-                  ;; third-row summary (the Zig item.summary hand-off).
+                  ;; third-row summary.
                   :summary (if user-p prompt "")
                   :file-change-count files))))
 
@@ -717,9 +715,8 @@ the search's, not the fold's. => T when the fold moved."
                             (tree-move-rows state value option
                                             (docked-panel-room model.term-width)))))
                (t
-                ;; Tool rows keep direct Enter-navigate — the head on the
-                ;; turn, the workspace at that call — the Zig /tree dialog
-                ;; had no confirm stage for them either.
+                ;; Tool rows keep direct Enter-navigate - the head on the
+                ;; turn, the workspace at that call - with no confirm stage.
                 (navigate "turn")
                 nil))))
          :searchable t
@@ -754,11 +751,10 @@ the search's, not the fold's. => T when the fold moved."
         (setf (tree-fold model.dialog) state)
         nil)))
 (defun relative-age-label (updated-at now-ms)
-  "The Zig relativeAgeLabel copy: \"just now\", \"Nm ago\", \"Nh ago\",
-\"Nd ago\"; a stamp that does not parse passes through verbatim."
+  "Relative age copy: \"just now\", \"Nm ago\", \"Nh ago\", \"Nd ago\"; a
+stamp that does not parse passes through verbatim."
   ;; The shell's ISO-8601-MS is this image's one reader for the stamp shape
-  ;; the wire writes, and it declines the same garbage the Zig days-from-civil
-  ;; parser declined.
+  ;; the wire writes, declining invalid dates.
   (let* ((updated (iso-8601-ms updated-at))
          (diff (and updated (floor (- now-ms updated) 1000))))
     (cond ((null updated) updated-at)

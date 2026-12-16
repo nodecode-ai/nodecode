@@ -721,8 +721,8 @@ they come and popped when they go away, the window title when it moved."
     (pop-kitty-keyboard stream)))
 
 ;;; --- the clipboard -------------------------------------------------------
-;;; The external helper chain first (wl-copy, xclip, xsel: the same chain
-;;; the Zig TUI runs), then OSC 52 through the terminal, wrapped for a
+;;; The external helper chain first (wl-copy, xclip, xsel), then OSC 52
+;;; through the terminal, wrapped for a
 ;;; tmux or screen the terminal sits behind.
 
 (defvar *clipboard-use-command* #-win32 t #+win32 nil

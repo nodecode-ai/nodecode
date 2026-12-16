@@ -2,10 +2,8 @@
 ;;;;
 ;;;; SPDX-License-Identifier: MIT
 ;;;;
-;;;; This system is the product. The Zig tree it grew up beside was moved out
-;;;; of this repository; nothing here reaches into it, and
-;;;; the root justfile's plain recipes (build, test, release, lint, check) are
-;;;; this system's.
+;;;; This system is the product, and the root justfile's plain recipes
+;;;; (build, test, release, lint, check) are this system's.
 ;;;;
 ;;;; Layout: src/ groups one-owner-per-concern files into domain directories
 ;;;; (term, waist, wire, store, session, organism, engine, tui, surface); the
@@ -523,10 +521,9 @@ of stacking."
   :depends-on ("nodecode" "nodecode-context" "ironclad")
   ;; program-op is the same save-lisp-and-die seam A6 (heredity) builds on; the
   ;; dependency comments on the main system track which systems keep that dump
-  ;; free of foreign state. build-pathname is relative to this file — and
-  ;; exempt from ASDF's cache output-translations, as all image dumps are — so
-  ;; the binary lands at the repo root next to the Zig ./nodecode launcher.
-  ;; Built via `just release`.
+  ;; free of foreign state. build-pathname is relative to this file - and
+  ;; exempt from ASDF's cache output-translations, as all image dumps are - so
+  ;; the binary lands at the repo root as ./nodecode. Built via `just release`.
   :build-operation "program-op"
   :build-pathname "nodecode"
   ;; warm.lisp runs the launch path once as the last act of the load, so

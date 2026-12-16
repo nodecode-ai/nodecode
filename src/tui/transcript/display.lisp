@@ -5,11 +5,10 @@
 (in-package #:nodecode.evolved)
 
 ;;; --- display policy: logical lines ----------------------------------------
-;;; Row semantics to renderable rows in two steps, mirroring the Zig layers:
-;;; a row becomes LOGICAL LINES (text + styled spans + gutter role), and the
-;;; layout pass wraps each logical line at the frame width through the one
-;;; line-break authority (theme.lisp BREAK-FRAGMENTS), painting gutters and
-;;; hanging indents exactly as src/tui/body_layout.zig and transcript.zig do.
+;;; Row semantics to renderable rows in two steps: a row becomes LOGICAL
+;;; LINES (text + styled spans + gutter role), and the layout pass wraps each
+;;; logical line at the frame width through the one line-break authority
+;;; (theme.lisp BREAK-FRAGMENTS), painting gutters and hanging indents.
 
 (defstruct (mspan (:constructor mspan (start end &key tone bold italic dim
                                             underline strike hidden link ground glint)))
@@ -64,7 +63,7 @@ forms, evaluated in order -- stored on the copy. => the copy."
   (fill nil)
   ;; Painted under a shadow: every glyph of the row — text, spans, gutter —
   ;; at *SHADOW-PERCENT* of the light, the canvas beneath them untouched
-  ;; (SHADOW-STYLE). The Zig cell-level shadow pass, carried on the lline so
+  ;; (SHADOW-STYLE). Cell-level shadow flag carried on the lline so
   ;; LLINE-RENDER keys on it.
   (shadow nil)
   (rule nil)
@@ -84,8 +83,8 @@ forms, evaluated in order -- stored on the copy. => the copy."
 (defparameter *tool-detail* :standard
   "Render-scope viewport mode, :DEVELOPER or :STANDARD.")
 
-;;; RENDER-STATE binds it from the model's EXPANDED-TOOL-CALL slot (the Zig
-;;; expandedToolCallId accordion). It opens what it names whatever the detail
+;;; RENDER-STATE binds it from the model's EXPANDED-TOOL-CALL slot. It opens
+;;; what it names whatever the detail
 ;;; level.
 (defvar *expanded-tool-call* nil
   "Render-scope accordion state: the expand key of the one clicked-open
@@ -187,7 +186,7 @@ the run shut (TOOL-GROUP-OPEN-P)."
   (and key (equal (open-key) key)))
 
 ;;; RENDER-STATE binds it from the model; the hovered block paints on the
-;;; :hover background (the Zig setHoveredToolCall/UserPrompt states).
+;;; :hover background.
 (defvar *hover-row* nil
   "Render-scope hover state: the TRANSCRIPT-ROW under the pointer, or NIL.")
 

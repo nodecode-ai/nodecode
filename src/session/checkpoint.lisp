@@ -2,7 +2,7 @@
 ;;;;
 ;;;; SPDX-License-Identifier: MIT
 ;;;;
-;;;; pi-mono model, not the Zig hidden-frame port: turns form an append-only
+;;;; pi-mono model: turns form an append-only
 ;;;; tree via PARENT-TURN-ID stamps on TURN.STARTED, and each session has one
 ;;;; durable movable head. A rewind appends SESSION.HEAD_MOVED; redo is the
 ;;;; same fact aimed at the abandoned head (PREVIOUS-TURN-ID in every move
@@ -474,13 +474,12 @@ chain in PARENTS that has one, else the newest capture on no turn."
             thereis (gethash turn-id newest))
       loose))
 
-;;; --- changed-files projection (the Zig undoImpactFiles derivation) --------
+;;; --- changed-files projection ---------------------------------------------
 ;;; What restoring a checkpoint would ACTUALLY touch: the worktree-vs-
-;;; target-tree diff, where the target is the predecessor capture's tree —
-;;; never rollback receipts — MINUS the paths the restore engine would
+;;; target-tree diff, where the target is the predecessor capture's tree -
+;;; never rollback receipts - MINUS the paths the restore engine would
 ;;; refuse as foreign-write conflicts (disk departing from the session's
-;;; last recorded write). The raw diff is the Zig undoImpactFiles shape;
-;;; the conflict subtraction is a deliberate divergence: a workspace shared
+;;; last recorded write). The conflict subtraction matters because a workspace shared
 ;;; across sessions accrues foreign drift, and advertising paths a restore
 ;;; will refuse reads as cross-session leakage. Absent knowledge (no
 ;;; git, no workspace, captures disabled, no captured tree, no derivable

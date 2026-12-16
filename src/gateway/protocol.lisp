@@ -311,22 +311,18 @@ carry is refused by the decoder and shown as `unsupported projection type'
 (defparameter +session-frame-kinds+
   ;; Exactly the kinds with a live producer or consumer -- a new frame kind
   ;; earns its entry together with the code that emits or folds it, never as
-  ;; a reservation. The underscore turn_* quartet is the ZIG gateway's wire
-  ;; lexicon (protocol/sync.zig GatewayTurnFrameEventKind wireName): the lisp
-  ;; client attaches to either gateway, so those kinds have a live foreign
-  ;; producer even though the lisp gateway only ever nests dot-kinds inside
-  ;; session_stream_event frames.
+  ;; a reservation. The underscore turn_* quartet is the legacy flat wire
+  ;; lexicon kept for backwards-compatible clients, while this gateway nests
+  ;; dot-kinds inside session_stream_event frames.
   '("session_stream_event" "session_stream_resumed"
     "session_checkpoint_undo_applied"
     "session_resync_required" "sync_protocol_error"
     "gateway_turn_command_result"
-    ;; Live-only background-shell output/lifecycle frames
-    ;; (Zig wire.zig writeBackgroundProcessUpdatedFrame),
+    ;; Live-only background-shell output/lifecycle frames,
     ;; including subscribe-time registry snapshots. Retention:
-    ;; live-only — the durable truth is the turn.tool_result
+    ;; live-only - the durable truth is the turn.tool_result
     ;; pair (handoff + watcher exit fact); these frames never
-    ;; replay (src/protocol/background_exec.zig retention
-    ;; table).
+    ;; replay.
     "session_background_process_updated"
     ;; Live-only: how the forks of a running call stand (organism/fork.lisp
     ;; FORK-COLLECT-PROGRESS), drawn under the call. Retention: live-only --
@@ -440,7 +436,7 @@ so the payload need not carry the token again."
 
 ;;; --- user image attachments -------------------------------------------------
 ;;; A turn's images ride inside the prompt's `content` array, after the text
-;;; item (the Zig appendPromptContentItems / parseImageAttachments pair):
+;;; item:
 ;;;
 ;;;   {"type":"image","source":{"type":"base64","media_type":..,"data":..}}
 ;;;
@@ -466,7 +462,7 @@ so the payload need not carry the token again."
   ;; An item of any other shape — no source, a source this wire does not speak, a
   ;; base64 source missing its media type or its data — is skipped rather than
   ;; refused: one bad attachment must not cost the user the prompt it rode with
-  ;; (the Zig warn-and-skip rule).
+  ;; (warn-and-skip).
   (loop for item across (or (json-value content :array) #())
         for source = (json-value item :object "source")
         for media-type = (json-value source :text "media_type")
@@ -481,7 +477,7 @@ so the payload need not carry the token again."
   (member kind '(:start-turn :steer-turn)))
 
 (defun normalize-gateway-request (kind request)
-  "Normalize Zig-compatible request content into Lisp gateway fields."
+  "Normalize wire request content into gateway fields."
   (let* ((normalized (copy-json-object request))
          (content (and (content-command-p kind)
                        (gethash "content" normalized)))
@@ -505,7 +501,7 @@ so the payload need not carry the token again."
         (let ((prompt (gethash "prompt" request)))
           (when (stringp prompt)
             ;; The text item is first even when empty; attachments follow in
-            ;; their original order (Zig appendPromptContentItems).
+            ;; their original order.
             (setf (gethash "content" request)
                   (coerce (cons (make-json-object "type" "text" "text" prompt)
                                 (image-content-items (gethash "images" request)))

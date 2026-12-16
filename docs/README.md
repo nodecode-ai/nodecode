@@ -168,12 +168,11 @@ its image that way (`warm`, `warm-dump`, `trial` in `launch.lisp`).
 
 GC pauses matter and throughput does not. Measured: a gen0 collection takes
 10.0 ms and a full GC over a populated heap 86.0 ms, against a 16.6 ms frame
-at 60 fps. A typed f64 sum runs in 53.0 ms on SBCL against 44.1 ms on Zig, and
-a JSON frame decodes in 7.0 us. So history lives in SQLite, the image holds
-the active turn's working set, and full GC runs while the provider's reply is
-in flight.
+at 60 fps. A typed f64 sum runs in 53.0 ms on SBCL, and a JSON frame decodes in
+7.0 us. So history lives in SQLite, the image holds the active turn's working
+set, and full GC runs while the provider's reply is in flight.
 
-No Zig FFI until `sb-sprof` names a hot spot. A measured FFI call costs 8 ns,
+No native FFI until `sb-sprof` names a hot spot. A measured FFI call costs 8 ns,
 so the option stays cheap and unused.
 
 ## Containment

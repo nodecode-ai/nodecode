@@ -10,16 +10,11 @@
 (in-package #:nodecode.evolved)
 
 ;;; --- the OpenAI Responses lane ----------------------------------------------
-;;; The openai/responses.zig distillation, HTTP SSE only: the Zig lane's
-;;; websocket beta transport (codex default, single-reconnect rule, frame
-;;; envelopes) is deliberately out of scope — the ChatGPT backend accepts the
-;;; same SSE POST, and one transport keeps the walk identical to the other
-;;; lanes. The second deliberate divergence: STORE IS ALWAYS FALSE. Zig
-;;; leaves store unset (server default true) and replays history as
-;;; item_reference stubs against server-side state; this organism's history
-;;; authority is its own durable log, so every request is stateless and
-;;; reasoning replays by value with its encrypted content — the path Zig's
-;;; own model_controls comment names as required for stateless multi-turn.
+;;; HTTP SSE only (no websocket beta transport): the ChatGPT backend accepts
+;;; the same SSE POST, and one transport keeps the walk identical to the other
+;;; lanes. STORE IS ALWAYS FALSE: this organism's history authority is its own
+;;; durable log, so every request is stateless and reasoning replays by value
+;;; with its encrypted content rather than via server-side item_reference stubs.
 
 (defun responses-input-text-part (text)
   (json-object "type" "input_text" "text" text))
@@ -49,8 +44,8 @@ tool result as function_call_output. Under THINKING-P an assistant message
 with no item to replay carries a reasoning item of its own text; under
 CONTINUED-P (CONTINUED-ANSWERS) a replayed item carries its text as a
 reasoning_text part in place of the summary."
-  ;; Reasoning without an OpenAI item id cannot replay and is dropped (the Zig
-  ;; rule) — except under THINKING-P, where DeepSeek's endpoint refuses an
+  ;; Reasoning without an OpenAI item id cannot replay and is dropped -
+  ;; except under THINKING-P, where DeepSeek's endpoint refuses an
   ;; assistant item with no reasoning_text before it (400 "The
   ;; `reasoning_text` in the thinking mode must be passed back"): the exit
   ;; wake's call (EXIT-WAKE-MESSAGE) and a round another lane answered carry
@@ -212,7 +207,7 @@ prompt is not among them: it rides as instructions (RESPONSES-REQUEST-BODY)."
                              config.tool-choice))))
 
 (define-provider-lane call-responses-streaming
-    ;; the Responses API endpoint (responses.zig default_base_url + path)
+    ;; the Responses API endpoint
     (:name "openai-responses" :family :openai :reasoning-carry :text :path "/responses"
      :default-endpoint "https://api.openai.com/v1/responses" :npm "@ai-sdk/openai")
   "POST to the Responses API with stream:true, walk the typed event stream,
@@ -244,20 +239,20 @@ wire shape."
                  (reasoning-items '())
                  (finish-reason nil)
                  (error-frame nil))
-         ;; The responses.zig finish order: close text, close reasoning,
+         ;; Finish order: close text, close reasoning,
          ;; drain tools, then finish; then a terminal error signals.
          :close-order (:text :reasoning :tools)
          :message (:when reasoning-items
                    "reasoning_items" (responses-reasoning-items reasoning-items))
          :after-finish
          ((when error-frame
-            ;; responses.zig:1117: overflow keeps its code for eviction; the fatal table is 400.
+            ;; Overflow keeps its code for eviction; the fatal table is 400.
             (let* ((code (json-first error-frame :string '("code") '("error" "code")))
-                   ;; the context does not fit (responses.zig:1131)
+                   ;; the context does not fit
                    (overflow (member code '("context_length_exceeded"
                                             "model_context_window_exceeded")
                                      :test #'string-equal))
-                   ;; no retry can clear (responses.zig:1121)
+                   ;; no retry can clear
                    (fatal (member code '("insufficient_quota" "usage_not_included"
                                          "invalid_prompt" "cyber_policy")
                                   :test #'string-equal)))

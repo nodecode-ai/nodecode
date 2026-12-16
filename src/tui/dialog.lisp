@@ -5,45 +5,41 @@
 (in-package #:nodecode.evolved)
 
 ;;; --- the docked dialog panel -------------------------------------------------
-;;; One chrome for every dialog, mirroring src/tui/dialog.zig
-;;; computeDockedDialog plus the dialogs.zig renderDockedPanel family. The
-;;; panel docks at the bottom of the chat content area — over the composer,
-;;; not above it, because Zig draws it after the composer onto the same rows
-;;; (ui.zig ChatShell.render order) — and paints one composer-toned surface:
-;;; content inset 3 columns from the left and 4 from the right, a four-row
-;;; header (the tab row, a blank, the search-or-summary row, a blank), the
-;;; list body with its scrollbar in the padded rect's last column, then a
-;;; three-row footer whose middle row carries the key hints. The area's own
-;;; last row stays canvas: it is the gap Zig leaves between the docked panel
+;;; One chrome for every docked dialog. The panel docks at the bottom of the
+;;; chat content area - over the composer, not above it - and paints one
+;;; composer-toned surface: content inset 3 columns from the left and 4 from
+;;; the right, a four-row header (the tab row, a blank, the search-or-summary
+;;; row, a blank), the list body with its scrollbar in the padded rect's last
+;;; column, then a three-row footer whose middle row carries the key hints.
+;;; The area's own last row stays canvas as the gap between the docked panel
 ;;; and the shell footer.
 ;;;
 ;;; Selection is tone, not a marker and not a highlight bar: the selected row
-;;; prints in the composer tone and every other row in the system tone, and
-;;; every tone is forced onto the panel surface (Zig shortcutPickerStyle), so
-;;; the panel reads as a single surface.
+;;; prints in the dialog accent tone and every other row in the system tone,
+;;; and every tone is forced onto the panel surface so the panel reads as a
+;;; single surface.
 ;;;
 ;;; The dialog is model state (unlike the derived dropdown) because its rows
 ;;; come from a control-op response, not from the live composer text.
 
 (defparameter *dialog-frame-max-height* 20
-  "Tallest docked panel (Zig dialog_frame_max_height).")
+  "Maximum height of a docked dialog panel.")
 
 (defparameter *docked-dialog-footer-rows* 3
-  "Footer rows a docked panel reserves (Zig docked_dialog_footer_rows).")
+  "Footer rows a docked panel reserves.")
 
 (defparameter *docked-panel-pad-left* 3
-  "Columns of panel fill left of the content (Zig computeDockedDialog padding).")
+  "Columns of panel fill left of the content.")
 
 (defparameter *docked-panel-pad-right* 4
   "Columns of panel fill right of the content.")
 
 ;;; The tab row alone prints at column 0.
 (defparameter *docked-panel-content-col* 1
-  "Content column inside the padded rect (Zig docked_panel_content_col).")
+  "Content column inside the padded rect.")
 
 (defparameter *docked-panel-search-row* 2
-  "Header row carrying the search or summary text (Zig
-docked_panel_search_row).")
+  "Header row carrying the search or summary text.")
 
 (defparameter *dialog-row-overflow-mark* " … "
   "What a dialog entry too long for its row wears at the cut: a 1-width gap,
@@ -53,10 +49,9 @@ text or the dots sitting flush against the edge.")
 
 (defstruct picker-row
   "One selectable dialog entry."
-  ;; KEY is the optional leading column (the Zig DialogListItem
-  ;; key/label/detail triple); empty
+  ;; KEY is the optional leading column (key/label/detail triple); empty
   ;; for the ordinary two-column rows. SUFFIX is selected-row-only chrome
-  ;; appended after DETAIL — the Zig /tree files preview, which only the
+  ;; appended after DETAIL - e.g. the /tree files preview, which only the
   ;; highlighted row carries. MARK is a status glyph painted ahead of
   ;; everything in its own MARK-TONE — the one column a row colors by what it
   ;; says rather than by whether it is selected. A HEADING row names the
@@ -146,11 +141,11 @@ the label its badge (PICKER-ROW-BADGE)."
   ;; ON-SELECT is called with (MODEL VALUE) for the chosen row and returns a
   ;; notice string or NIL; the dialog closes first so a handler can
   ;; immediately open a successor dialog. ON-DETAIL is the same contract on
-  ;; the detail gesture (Right / i, the Zig isDialogDetailKey) — the cells
+  ;; the detail gesture (Right / i) - the cells
   ;; dialog's drill into one cell's facts.
   ;;
   ;; TITLE is the tab label the header row highlights and CONTEXT the muted
-  ;; label beside it (the Zig renderDockedTabRow pair: " Sessions " plus "
+  ;; label beside it (tab-row pair: " Sessions " plus "
   ;; Gateway"). SUBTITLE is the header's third row on a dialog with no search
   ;; field, the slot the search input owns otherwise. SUMMARY-ROWS, painted
   ;; rows (lists of segs) already fitted to the panel, stand in that row's
@@ -166,12 +161,11 @@ the label its badge (PICKER-ROW-BADGE)."
   ;; window while the highlight stays on the row the pointer is on, and one
   ;; index cannot say both. DIALOG-BODY-VIEWPORT settles this on every paint
   ;; and every hit-test, so the two can never disagree about which rows show
-  ;; — the Zig activeDialogViewportOffset, which its paged dialogs carry per
-  ;; items view.
+  ;; (active dialog viewport offset carried per paged list).
   (view-offset 0 :type integer)
   (on-select nil)
   ;; ON-HIGHLIGHT is called with (MODEL ROW) whenever the selection lands
-  ;; on a row — the Zig selection-change lazy-fetch seam (the /tree
+  ;; on a row - selection-change lazy-fetch seam (the /tree
   ;; checkpoint files arm). Handlers own their idempotence. Delivery is
   ;; deferred: selection moves stage the row in PENDING-HIGHLIGHT and the
   ;; frame-clock tick delivers it (PICKER-FLUSH-HIGHLIGHT); only the
@@ -190,15 +184,15 @@ the label its badge (PICKER-ROW-BADGE)."
   ;; follow the selection instead of waiting for a full stop.
   (last-highlight-at 0 :type integer)
   ;; ON-CANCEL is called with (MODEL) when Esc dismisses the dialog without
-  ;; a selection — the Zig cancelThemePreviewSession seam: a dialog whose
+  ;; a selection - e.g. a dialog whose
   ;; highlight handler previews live state restores it here.
   (on-cancel nil)
   (on-detail nil)
   ;; HINT overrides the derived footer line while rows exist — dialogs
-  ;; with bespoke key copy (the restore-checkpoint confirm stage). It is the
-  ;; Zig renderDockedFooterText flavour: one muted line.
+  ;; with bespoke key copy (the restore-checkpoint confirm stage): one muted
+  ;; footer text line.
   (hint nil)
-  ;; FOOTER-HINTS is the other Zig footer flavour (renderDockedKeyHintFooter):
+  ;; FOOTER-HINTS is the structured key-hint footer flavour:
   ;; a dialog kind whose DIALOG-PANEL-ROWS (KEY . LABEL) conses paint as
   ;; alternating system/muted segments, or those conses themselves, for a
   ;; dialog whose keys change while it is open (the exec view). It outranks
@@ -210,22 +204,22 @@ the label its badge (PICKER-ROW-BADGE)."
   (searchable nil)
   (search "" :type string)
   (search-placeholder "" :type string)
-  ;; The body's own copy while nothing matches (Zig DialogListView
-  ;; empty_label), not a footer line: the hint row keeps its key copy.
+  ;; The body's own copy while nothing matches, not a footer line: the hint
+  ;; row keeps its key copy.
   (empty-label "No items" :type string)
-  ;; The distinguished copy while a live query hid every row (the Zig
-  ;; "No matching sessions" / "No checkpoints match this filter" swap —
+  ;; The distinguished copy while a live query hid every row (e.g.
+  ;; "No matching sessions" / "No checkpoints match this filter" -
   ;; a dead end and a keystroke are different situations). NIL keeps
   ;; EMPTY-LABEL for both.
   (no-match-label nil)
   ;; Rows carry the two-column `> ` gutter on every profile, not only under
-  ;; :none — the Zig option-row look (renderCheckpointRestoreOptionRow).
+  ;; :none - option-row gutter style.
   (option-marker nil)
   ;; The DockedDialogOptions override: a three-row header drops the
   ;; blank under the summary row, which is the shape the answer-demanding
-  ;; panels use (Zig's sudo prompt).
+  ;; panels use (e.g. confirmation/sudo prompts).
   (header-rows nil)
-  ;; The Zig renderTitledDockedHeader tone pair. A :composer title is the
+  ;; Titled docked header tone pair. A :composer title is the
   ;; tab-row look and drops bold to match the chrome; an :approval title is
   ;; the answer-demanding look and keeps it. The summary tone is :muted on a
   ;; picker and :system where the third row is a live prompt, not a label.
@@ -253,7 +247,7 @@ the label its badge (PICKER-ROW-BADGE)."
   (marks '() :type list)
   ;; --- the input mode ---
   ;; INPUT-LABEL non-NIL puts one text field in the body in place of the
-  ;; list (the Zig renderConnectDockedInput row): INPUT is its text,
+  ;; list (docked input row): INPUT is its text,
   ;; INPUT-SECRET-P masks it, INPUT-CONTEXT is the muted rule line under
   ;; it. Printable keys edit INPUT uncapped; Enter calls ON-INPUT with
   ;; (MODEL TEXT), Esc with (MODEL NIL) — a dialog without ON-INPUT leaves
@@ -282,7 +276,7 @@ the label its badge (PICKER-ROW-BADGE)."
   ;; id) or (:custom t)), which PROVIDER-ROWS, a function of no
   ;; arguments, answers anew at open and after each saved key; the text
   ;; steps ride the picker's own input mode (INPUT-LABEL / INPUT), cleared
-  ;; whenever the flow leaves the step — the Zig zero-on-clear discipline,
+  ;; whenever the flow leaves the step - zero-on-clear discipline,
   ;; minus the byte scrubbing CL cannot promise. CUSTOM-P is also the result's
   ;; return route: a typed provider id returns to its own step, a picked one
   ;; to the key step. The result is a failure's: a saved key returns to the
@@ -434,8 +428,8 @@ outside it dimmed toward its ground, or NIL while no sheet is open."
 (OPEN-PICKER-DIALOG's :HIGHLIGHT-DELIVERY :LIVE): PICKER-DIALOG -> T.")
 
 (defun picker-notify-highlight (model dialog &key (instant (picker-live-highlights dialog)))
-  "Deliver or stage the highlight for the currently selected visible row —
-the Zig fetch-on-selection-change seam."
+  "Deliver or stage the highlight for the currently selected visible row
+(fetch-on-selection-change)."
   ;; Highlight handlers do real work: the sessions dialog hydrates a whole
   ;; preview over HTTP, the tree dialog fetches checkpoint files, the themes
   ;; dialog rebuilds the palette. Two regimes, chosen by the caller:
@@ -610,8 +604,8 @@ tab of the strip."
                            (highlight-delivery :instant) &allow-other-keys)
   "Open a dialog over MODEL."
   ;; Empty ROWS still open — the tab row plus the body's empty label tell the
-  ;; operator there is nothing to pick. SEARCHABLE dialogs (the Zig dialogSpec
-  ;; searchable kinds) own the header's third row with the shared
+  ;; operator there is nothing to pick. SEARCHABLE dialogs own the header's
+  ;; third row with the shared
   ;; type-to-filter input; every other dialog shows SUBTITLE there.
   ;; ON-HIGHLIGHT fires immediately for the initially selected row.
   ;;
@@ -820,8 +814,7 @@ it answers. No row, or no handler: nothing happens."
     (when dialog
       (let* ((rows (picker-visible-rows dialog))
              (count (length rows))
-             ;; Ctrl+P / Ctrl+N walk the list alongside the arrows (the Zig
-             ;; isPreviousDialogItemKey / isNextDialogItemKey chords). They
+             ;; Ctrl+P / Ctrl+N walk the list alongside the arrows. They
              ;; carry ctrl, so they never reach the search-input branch below.
              (delta (cond ((or (eq key :up) (and ctrl (characterp key) (char-equal key #\p)))
                            -1)
@@ -891,11 +884,10 @@ it answers. No row, or no handler: nothing happens."
                                       (remove row.value dialog.marks :test #'equal)))
                (picker-mark-rows dialog)
                (funcall dialog.on-toggle model row.value marked))))
-          ;; The detail gesture (Zig isDialogDetailKey: Right, i, I) on
-          ;; dialogs that carry a detail handler — the cells dialog's
-          ;; drill into one cell's facts. Bare letters stay search input on
-          ;; searchable dialogs; with no selected row the key is a
-          ;; consumed no-op, exactly like the Zig empty-list case.
+          ;; The detail gesture (Right, i, I) on dialogs that carry a
+          ;; detail handler - the cells dialog's drill into one cell's
+          ;; facts. Bare letters stay search input on searchable dialogs;
+          ;; with no selected row the key is a consumed no-op.
           ((and (picker-dialog-on-detail dialog)
                 (or (eq key :right)
                     (and (not dialog.searchable) (not ctrl) (not alt)
@@ -915,8 +907,8 @@ it answers. No row, or no handler: nothing happens."
                 (model-key-matches-p model :rename key mod))
            (funcall (picker-rename-handlers dialog) model dialog))
           ;; Tab walks a tabbed dialog's strip: the scope tabs of one list
-          ;; whose rows are bucketed, where the Zig keeps one dialog per
-          ;; filter. Another tab is another list, so the cursor comes home
+          ;; whose rows are bucketed. Another tab is another list, so the
+          ;; cursor comes home
           ;; with it (PICKER-TAB-MUTATE), and Shift+Tab walks back.
           ((and (eq key :tab) (picker-dialog-tabs dialog))
            (picker-tab-mutate dialog (if shift -1 1)))
@@ -937,7 +929,7 @@ it answers. No row, or no handler: nothing happens."
         ;; The selection may have landed on a new row (movement, filter
         ;; edits). Re-notify while this dialog is still the open one —
         ;; highlight handlers are idempotent, and a failed lazy fetch gets
-        ;; its retry exactly here (the Zig cleared-target re-selection).
+        ;; its retry here on re-selection.
         ;; Every key stages: a held arrow is a burst, and the tick delivers
         ;; the row the operator rests on (one per throttle window while the
         ;; selection keeps moving) -- never a hydrate per landing. A live
@@ -991,8 +983,8 @@ chain clipboard writes take — macOS's pasteboard, else wl-copy, xclip,
 xsel.")
 
 (defun docked-panel-surface-bg ()
-  "The panel's fill: the :composer surface every tone is forced onto (Zig
-shortcutPickerStyle), or NIL under the :none profile."
+  "The panel's fill: the :composer surface every tone is forced onto, or NIL
+under the :none profile."
   ;; SEG-RENDER already backs a tone without its own bg with the fill it is
   ;; handed, and :composer — the one panel tone that carries a bg — carries
   ;; exactly this one, so the forcing needs no per-segment override.
@@ -1030,7 +1022,7 @@ otherwise."
   ;; row too long for its rect wears at the cut — the dialog entry's ` … ', a
   ;; 1-width gap either side of the one-column triple dot, so a row hitting
   ;; the right edge says it continues instead of ending flush against it; NIL
-  ;; cuts bare, the Zig `.wrap = .none' truncation. RIGHT, when given, is a
+  ;; cuts bare (unwrapped truncation). RIGHT, when given, is a
   ;; second lane painted flush against the rect's right edge, with
   ;; *DOCKED-PANEL-LANE-GAP* columns of fill between it and SEGS: the row's
   ;; own text keeps the left lane and is what truncates when the two would
@@ -1042,9 +1034,8 @@ otherwise."
   ;; The decomposition is exact by construction — pad-left + col + room + the
   ;; scrollbar lane + pad-right always sums to WIDTH — so a narrow window
   ;; loses padding and content rather than pushing the row past the frame.
-  ;; The scrollbar only claims its lane when one is left for it, which is the
-  ;; same guard Zig keeps (a scrollbar writes inside its window, never past
-  ;; its right edge).
+  ;; The scrollbar only claims its lane when one is left for it (a scrollbar
+  ;; writes inside its window, never past its right edge).
   (let* ((pad-left (min pad-left (max 0 width)))
          (pad-right (min pad-right (- width pad-left)))
          (lead-width (max 0 (min lead-width (- width pad-left pad-right))))
@@ -1079,7 +1070,7 @@ otherwise."
                              (mapcar (lambda (seg)
                                        ;; Every tone the panel paints sits on the
                                        ;; panel surface, tones with a bg of their
-                                       ;; own included (Zig shortcutPickerStyle);
+                                       ;; own included;
                                        ;; a style given whole keeps its own.
                                        (seg-render seg fill
                                                    :force-bg (not (visual-style-p seg.tone))))
@@ -1124,7 +1115,7 @@ panel's pads and content column out, and the bar's lane when SCROLLBAR."
             *docked-panel-pad-right* (if scrollbar 1 0))))
 
 (defun dialog-list-viewport (total selected offset height)
-  "The Zig computeDialogListViewport contract: => (values SELECTED OFFSET
+  "Dialog list viewport math: => (values SELECTED OFFSET
 VISIBLE-COUNT) for TOTAL rows shown in a HEIGHT-row body, with the window
 pulled just far enough to keep SELECTED inside it."
   (if (or (zerop total) (zerop height))
@@ -1149,22 +1140,20 @@ VIEW-OFFSET while keeping a day heading when the selected row still fits."
     (values selection offset visible)))
 
 (defun dialog-entry-segs (row selected &key marker tabbed room columns)
-  "One docked list row (the Zig renderDockedRow family): the primary column
-in the dialog accent tone while selected and the system tone otherwise, every
-trailing field muted, two spaces between columns."
-  ;; The accent is :dialog-accent rather than Zig's :composer — same choose
-  ;; chain, but :composer belongs to the composer box, and a layer that
-  ;; neutralizes that box would otherwise leave the selected row the same grey
-  ;; as every other one. A row carrying KEY reads as the Zig label/value shape
-  ;; (renderLabelValueDockedRow) — the field name leads and its value follows
-  ;; muted. SUFFIX is selected-row-only chrome, the Zig files preview that
-  ;; would drown the list on every row.
+  "One docked list row: the primary column in the dialog accent tone while
+selected and the system tone otherwise, every trailing field muted, two spaces
+between columns."
+  ;; The accent is :dialog-accent rather than :composer - same choose chain,
+  ;; but :composer belongs to the composer box, and a layer that neutralizes
+  ;; that box would otherwise leave the selected row the same grey as every
+  ;; other one. A row carrying KEY reads as a label/value row - the field name
+  ;; leads and its value follows muted. SUFFIX is selected-row-only chrome
+  ;; (e.g. the files preview that would drown the list on every row).
   ;;
-  ;; MARKER adds the two-column `> ` gutter Zig spends on its option rows
-  ;; (renderCheckpointRestoreOptionRow). The panel asks for it only under a
-  ;; profile that paints no color, where tone alone cannot say which row is
-  ;; selected — Zig degrades the same way, but a shell with no colors is still
-  ;; expected to be usable. Every row in the list gets the gutter, so the
+  ;; MARKER adds the two-column `> ` gutter used on option rows. The panel
+  ;; asks for it under a profile that paints no color, where tone alone cannot
+  ;; say which row is selected, keeping a colorless shell usable. Every row in
+  ;; the list gets the gutter, so the
   ;; columns stay aligned within a profile.
   ;;
   ;; TABBED says the dialog's tab row already names the row's bucket, so the
@@ -1215,20 +1204,18 @@ trailing field muted, two spaces between columns."
 ;;; on which kind of dialog is open.
 
 (defun dialog-header-row-count (dialog)
-  "Header rows the panel reserves (Zig DockedDialogOptions header_rows): the
+  "Header rows the panel reserves: the
 tab row, a blank, the summary -- one row, or its SUMMARY-ROWS -- and a blank."
   (or dialog.header-rows
       (+ 3 (max 1 (length dialog.summary-rows))))) 
 (defun dialog-footer-row-count (dialog)
   "Footer reservation; :NONE removes both hint copy and its space."
   (if (eq :none (picker-dialog-footer-hints dialog)) 0 *docked-dialog-footer-rows*))
-   ; Zig keymap_dialog_header_rows
 
-;;; Panel geometry. The Zig docked area spans from its own top edge down to
-;;; shellContentBottomRow, and the transcript yields the rows it covers
-;;; (reserveTranscriptAboveDialog). Its height is the dialog's content, under
-;;; the cap; without the cap, Zig's full-height panel would leave a short list
-;;; blank rows the transcript could have had, the /sessions preview above it
+;;; Panel geometry. The docked area spans from its own top edge down to the
+;;; content bottom row, and the transcript yields the rows it covers. Its
+;;; height fits the dialog's content under the cap so a short list does not
+;;; steal blank rows from the transcript or the /sessions preview above it
 ;;; first of all.
 
 (defun dialog-body-height (dialog width &optional (rows (dialog-content-rows dialog width)))
@@ -1257,8 +1244,8 @@ content would take -- chrome, picture and every body row."
   (let* (;; Every row under the frame head down to the shell footer, the
          ;; whole of a fullscreen panel. The head is three rows — the
          ;; blank, the header, the chat top-padding row — and the panel
-         ;; reaches none of them: Zig's full-height panel covers the
-         ;; padding row, so a fullscreen panel sits one canvas row under
+         ;; reaches none of them, leaving the top-padding row intact so a
+         ;; fullscreen panel sits one canvas row under
          ;; the header the way a docked one sits one under the transcript.
          (reach (if (shell-footer-p height) (- height 5) (- height 3)))
          ;; The padding row and the canvas gap beside the header and footer.
@@ -1301,12 +1288,10 @@ the docked panel cuts off rows a full one would show; NIL otherwise."
   ;; The area's last row is the canvas gap above the shell footer, so the
   ;; panel paints one row fewer than it spans.
   ;;
-  ;; The area's bottom edge is the Zig shellContentBottomRow — the footer row
-  ;; on a window tall enough to carry a footer, the window's own bottom
-  ;; otherwise — and the frame head above it — the blank row, the header row
-  ;; and the chat top-padding row — is out of the panel's reach (Zig's
-  ;; full-height panel covers the padding row; here it stays the head's, so a
-  ;; panel never touches the header). Under the shell's DIALOG-FULLSCREEN flag
+  ;; The area's bottom edge is the footer row on a window tall enough to carry
+  ;; a footer, or the window's own bottom otherwise - and the frame head above
+  ;; it (the blank row, header row, and chat top-padding row) stays out of the
+  ;; panel's reach, so a panel never touches the header. Under the shell's DIALOG-FULLSCREEN flag
   ;; the panel spans that whole reach, whatever the dialog's own rows say;
   ;; otherwise it is its chrome and its body (DIALOG-BODY-HEIGHT) under
   ;; *DIALOG-FRAME-MAX-HEIGHT*. A sheet docks nothing: its window stands
@@ -1316,7 +1301,7 @@ the docked panel cuts off rows a full one would show; NIL otherwise."
     (let* ((height (max 4 (chat-model-term-height model)))
            (panel (multiple-value-bind (docked reach) (docked-dialog-heights model dialog)
                     (if (chat-model-dialog-fullscreen model) reach docked))))
-      ;; Under 5 rows no panel: Zig's header-only strip has no shape in this shell.
+      ;; Under 5 rows no panel fits cleanly.
       (when (>= panel 5)
         (if (shell-footer-p height)
             ;; …the panel's own canvas gap row, the footer, the final blank.
@@ -1329,8 +1314,8 @@ the docked panel cuts off rows a full one would show; NIL otherwise."
   "=> (values PAD GAP BAND): how the ABOVE rows of a docked frame divide,
 after the blank and header rows every frame owns."
   ;; PAD is the chat top-padding row (always present: the panel's reach stops
-  ;; above it), GAP the one canvas row Zig leaves between the transcript and
-  ;; the panel (reserveTranscriptAboveDialog stops the band at `dialog.area.y
+  ;; above it), GAP the one canvas row left between the transcript and the
+  ;; panel (the band stops at `dialog.area.y
   ;; - 1`, so that row paints neither transcript nor panel surface), and BAND
   ;; the transcript rows that remain. Both the frame stack and the viewport
   ;; reservation read this one seam, so they cannot disagree about which row
@@ -1341,7 +1326,7 @@ after the blank and header rows every frame owns."
   "The header's third row: the live search query, or the placeholder, on a
 searchable dialog; the summary line otherwise."
   ;; No caret glyph paints here — the hardware cursor parks just past the
-  ;; query instead (Zig dockedDialogSearchFocus; COMPOSE-FRAME parks it).
+  ;; query instead (COMPOSE-FRAME parks it).
   (cond ((not dialog.searchable)
          (when (plusp (length dialog.subtitle)) (list (seg dialog.subtitle dialog.summary-tone))))
         ((plusp (length dialog.search)) (list (seg dialog.search :composer)))
@@ -1369,7 +1354,7 @@ one shows it (PICKER-TAB-PICK)."
 blank, the search-or-summary row at *DOCKED-PANEL-SEARCH-ROW* -- or the
 dialog's SUMMARY-ROWS from there -- a blank."
   ;; A :dialog-accent title reads as the tab row and drops bold to match the
-  ;; chrome (Zig renderTitledDockedHeader, which spends :composer there); any
+  ;; chrome; any
   ;; other tone keeps it.
   (let* ((tabs (picker-dialog-tabs dialog))
          ;; A tabbed dialog's title is chrome, not the highlighted label: the
@@ -1403,12 +1388,11 @@ dialog's SUMMARY-ROWS from there -- a blank."
     (subseq rows 0 (min count (length rows)))))
 
 (defparameter *dialog-input-field-gap* 2
-  "Columns between an input field's label and its value (Zig
-connectDialogInputFocus field_col).")
+  "Columns between an input field's label and its value.")
 
 (defun dialog-input-field (dialog)
-  "=> (values LABEL SHOWN-VALUE) for a dialog in input mode (the Zig
-connectInputFieldLabel pair), or NIL for every list body: the text, or one
+  "=> (values LABEL SHOWN-VALUE) for a dialog in input mode, or NIL for
+every list body: the text, or one
 * per byte of a secret — never the secret."
   ;; One seam: the field row paints from it and the hardware cursor parks from
   ;; it.
@@ -1667,15 +1651,12 @@ The two panel rows outside these are its leading pad and canvas gap."
   "The open dialog's docked panel: the painted rows COMPOSE-FRAME stacks over
 the band's tail, the transcript/composer gap, and the composer."
   ;; NIL while no dialog is open. The footer is a blank, the hint row, a
-  ;; blank, truncated to its band; a one-row footer keeps only the blank —
-  ;; Zig's renderer prints its hint at row 1 and returns early below two rows.
+  ;; blank, truncated to its band; a one-row footer keeps only the blank
+  ;; since the hint prints at row 1.
   (when (and dialog panel)
     (bind ((surface (docked-panel-surface-bg))
            ((header footer body) (dialog-panel-bands dialog panel))
-           ;; The key-hint sets by dialog kind, verbatim from the Zig renderDockedKeyHintFooter
-           ;; call sites — keys and their trailing spacing exactly as Zig writes them,
-           ;; minus chords this shell does not bind (the session tree's ctrl+f fork and
-           ;; tab filter, both Zig-only, would name keys that do nothing here; the
+           ;; Key-hint sets by dialog kind (chords this shell actually binds; the
            ;; fullscreen toggle every dialog shares is appended below while it
            ;; would show more, DIALOG-FULLSCREEN-HINT).
            ;; /sessions says only what its rows do -- Esc, the arrows and typing
@@ -1696,7 +1677,7 @@ the band's tail, the transcript/composer gap, and the composer."
            ;; key saved, a row's line run, while the panel stays or comes back.
            (said (let ((status (active-status model)))
                    (and status (< (since-ms (composer-status-born status)) 5000) status)))
-           ;; Without key hints: the picker's own HINT, else the Zig default copy.
+           ;; Without key hints: the picker's own HINT, else the default copy.
            (hint (or dialog.hint
                      (cond ((picker-dialog-searchable dialog)
                             "esc close  up/down navigate  type search")
@@ -1805,8 +1786,7 @@ the body or the panel owns no list."
 (defun dialog-hover-index (model y)
   "Frame mouse Y (1-based) to the visible-row index under the pointer in
 the open picker's list body, or NIL outside the body or past its last
-occupied row — the Zig handleActiveDialogHover hit-test
-(dialogBodySelectionIndex through the shared list viewport)."
+occupied row (body hit-test through the shared list viewport)."
   ;; The window it indexes into is the one the paint settled
   ;; (DIALOG-BODY-VIEWPORT), so the row under the pointer is the row the
   ;; operator sees highlighted.
@@ -1817,8 +1797,8 @@ occupied row — the Zig handleActiveDialogHover hit-test
           (+ offset row))))))
 
 (defun dialog-apply-hover (model y &aux (dialog (chat-model-dialog model)))
-  "Pull the open picker's selection onto the row under the pointer — the
-Zig handleActiveDialogHover seam shared by every list dialog."
+  "Pull the open picker's selection onto the row under the pointer (shared
+hover handler for every list dialog)."
   ;; => T when Y
   ;; lands on an occupied body row. A selection move re-fires the highlight
   ;; seam, so hover previews exactly like keyboard navigation.

@@ -802,8 +802,7 @@ in precedence order: llama.cpp streams `reasoning_content`, vLLM streams
 
 (declaim (inline jsonc-space-p))
 (defun jsonc-space-p (character)
-  "The whitespace set of this dialect, #\\Page included (config.zig
-normalizeJsonc)."
+  "The whitespace set of this dialect, #\\Page included."
   ;; Note shasht itself does not accept #\Page, so it survives normalization
   ;; only as the gap between tokens it already was.
   (or (char= character #\Space)
@@ -877,9 +876,8 @@ none."
 
 ;;; --- the JSONC edit side ----------------------------------------------------
 ;;; Setting one member of an operator-owned document, every other byte
-;;; unchanged. Decode-mutate-re-encode is what the Zig sibling does
-;;; (config.zig saveConfigMutationAtPath) and it cannot be copied here on two
-;;; counts. It normalizes first, so it deletes every comment in the operator's
+;;; unchanged. Decode-mutate-re-encode cannot be used here on two counts: it
+;;; normalizes first, so it deletes every comment in the operator's
 ;;; file; and shasht decodes objects into hash tables, so a round trip would
 ;;; also scramble their key order -- while its ordered :alist format collapses
 ;;; {} and false both onto NIL, which would rewrite an empty provider block as

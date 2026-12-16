@@ -14,7 +14,7 @@
 ;;;; collapses :NULL to absent.
 ;;;;
 ;;;; PROVIDER.LISP'S TRIMMED-CONFIG-STRING IS EXEMPT, deliberately: it is the
-;;;; Zig-parity lenient reader (coerces numbers to strings, never refuses) for
+;;;; lenient reader (coerces numbers to strings, never refuses) for
 ;;;; the provider table, a different contract from the refusing accessors here.
 
 (in-package #:nodecode.kernel)

@@ -523,7 +523,7 @@ renderer, the program loop.")
    ;; --- theme catalog (theme.lisp, Tungstene overlay parity) ---
    #:default-palette #:theme-catalog #:theme-colors-for-name
    #:palette-from-theme-colors #:configured-theme-name #:engage-theme
-   ;; --- syntax highlighting (theme.lisp, syntax_highlight.zig port) ---
+   ;; --- syntax highlighting (theme.lisp) ---
    #:tokenize-line #:tokenize-shell #:token-tone
    ;; --- live TUI (C2) ---
    #:chat-model

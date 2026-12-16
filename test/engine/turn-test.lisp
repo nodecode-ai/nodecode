@@ -1991,7 +1991,7 @@ dex:post's, unused."
 (deftest loop-runs-tool-rounds-unbounded (let* ((session (nle::make-session))
                                                 (rounds 64)
                                                 (seen 0)))
-  ;; Parity with the Zig turn engine: there is no round ceiling. The model
+  ;; There is no round ceiling: the model
   ;; decides when to stop, so a turn that needs far more than the old twelve
   ;; rounds gets them, and the recursion stays flat while it does.
   (nle:admit session "keep going")
@@ -2376,7 +2376,7 @@ canned stream of LINES — the message, the usage, the finish reason."
   ;; Thinking mode is endpoint configuration, not an in-band conversation
   ;; fact: a deepseek-family model must see reasoning_content on every
   ;; replayed assistant message, including hydrated tool rounds that never
-  ;; carried one (the proven Zig rule).
+  ;; carried one.
   (let* ((nle::*model* "deepseek-v4-flash-free")
          (with-reasoning (nle::message "assistant" "seen"))
          (bare (nle::message "assistant" "bare")))
@@ -2581,7 +2581,7 @@ canned stream of LINES — the message, the usage, the finish reason."
 
 (defun collect-part-tags (context &aux (tags '()))
   "Run the streaming fold over the current mock stream and return the ordered
-list of part kinds (the lisp analogue of the Zig part-tag goldens)."
+list of part kinds."
   (nle::call-provider-streaming context :on-part (lambda (part) (push part.kind tags)))
   (nreverse tags))
 
@@ -2835,7 +2835,7 @@ time — the shape of a long generation from a slow model."))
 ;;; F2 gates: retry policy
 ;;; =========================================================================
 
-(deftest retry-classification-matches-the-zig-set ()
+(deftest retry-classification-covers-expected-statuses ()
   (flet ((retryable (status)
            (nle::retryable-provider-error-p
             (make-condition 'nle::provider-error :status status))))
@@ -2854,7 +2854,7 @@ time — the shape of a long generation from a slow model."))
     (is (< delay 9) "back-off is capped at 8 seconds plus jitter")))
 
 (deftest service-unavailable-has-its-own-delay-floor ()
-  ;; The one per-status override (retry_policy.zig service_unavailable):
+  ;; The one per-status override (503 service unavailable):
   ;; a 503's first retry waits at least ~5 seconds however small the
   ;; configured base, and its cap rises to 60; a 429 rides the plain curve.
   (let ((delay (nle::provider-retry-delay 1 0 :status 503)))
@@ -2886,7 +2886,7 @@ and the first call past the plan succeeds. CALLS-VAR counts lane calls."
 
 (deftest request-budget-is-per-stream-attempt-and-refills (let ((nle::*max-stream-retries* 5)
                                                                 (nle::*max-request-retries* 4)))
-  ;; The attempt.zig reset rule: a stream retry zeroes the request counter,
+  ;; Reset rule: a stream retry zeroes the request counter,
   ;; so four request failures fit before AND after a stream failure under
   ;; max-request-retries 4 — the budgets multiply, never add.
   (with-lane-failures (calls (list :request :request :request :request
@@ -5812,7 +5812,7 @@ next boot resume."
 ;;; thinking, the provider_request fact, cache breakpoints, cancellation
 ;;; =========================================================================
 
-;;; --- the degraded-error rule (turn_engine.zig:4383) -----------------------
+;;; --- the degraded-error rule ----------------------------------------------
 
 (deftest streaming-error-frame-with-declared-completion-degrades (let ((warned nil)
                                                                        (tags '())))
@@ -6377,7 +6377,7 @@ a path that does not exist instead."
            "anthropic" :auth-path auth)))))
 
 ;;; --- configured providers: the shared-config tier ---------------------------
-;;; The lisp mirror of the providers/root.zig config collapse over
+;;; Shared-config provider collapse over
 ;;; ~/.nodecode/config.jsonc: providers.<id>.sdk names the lane, base_url
 ;;; the endpoint base, api_key the config credential, the stream_* fields
 ;;; the per-turn retry tuning, and general.default_* the boot seed.
@@ -6471,7 +6471,7 @@ the key a :credential hook answers, ENV PROOF_API_KEY; NIL is absent."
 
 (deftest configured-provider-sdk-names-the-lane-and-base-url-the-endpoint ()
   (with-temp-shared-config ("{
-  // the Zig-shared operator config, comments and all
+  // the shared operator config, comments and all
   \"providers\": {
     \"local-oai\": {\"sdk\": \"openai-responses\", \"base_url\": \"https://oai.example/v1\", \"api_key\": \"k1\"},
     \"local-ant\": {\"sdk\": \"anthropic\", \"base_url\": \"https://ant.example/v1/\", \"api_key\": \"k2\"},
@@ -7791,7 +7791,7 @@ cloudflare-workers-ai's and databricks' do: one in the path, one the host.")
       (is (equal before (uiop:read-file-string path))))))
 
 (deftest shared-config-seed-yields-to-an-explicit-env-override ()
-  ;; The providers/root.zig ladder, and the whole ladder now that the store
+  ;; Provider selection ladder, and the whole ladder now that the store
   ;; rows are gone: an explicit NODECODE_* override at launch outranks the
   ;; persisted default; with none set, the config pair is what a boot restores.
   (with-temp-shared-config ("{\"general\": {\"default_model\": {\"provider\": \"openai-completions\",
@@ -8437,8 +8437,8 @@ cloudflare-workers-ai's and databricks' do: one in the path, one the host.")
                    (make-forced-eviction-turn "next" 5 6 100 nil))
              "live"))))
 
-(deftest plan-forced-eviction-matches-zig-boundary-walk ()
-  ;; The Zig planForcedEviction contract: whole turns are the unit, the
+(deftest plan-forced-eviction-walks-turn-boundaries ()
+  ;; Forced eviction contract: whole turns are the unit, the
   ;; boundary is the first turn edge at or past the percent target, the
   ;; newest turn is always retained, and an empty plan means nothing folds.
   (let ((plan (nle::plan-forced-eviction
@@ -8475,7 +8475,7 @@ cloudflare-workers-ai's and databricks' do: one in the path, one the host.")
                    (make-forced-eviction-turn "tiny-2" 3 4 10))
              1))))
 
-(deftest history-eviction-stub-carries-zig-typography ()
+(deftest history-eviction-stub-carries-expected-typography ()
   ;; The renderEvictionStub span typography: en dash and middle dots. The
   ;; trailing clause names RECALL-LOG — a road sign must point at a read the
   ;; organism actually ships, so the gate holds the copy and the fboundp
@@ -8962,8 +8962,8 @@ three
 
 (deftest cancel-mid-stream-records-partial-text (with-session-store ("cancel-partial"))
   ;; A cancel that unwinds the lane mid-stream carries the streamed text on
-  ;; the condition; RUN's handler durably closes the round with it (the Zig
-  ;; appendOpenAssistantMessageCompletionsLocked backstop) before recording
+  ;; the condition; RUN's handler durably closes the round with it before
+  ;; recording
   ;; the cancel.
   (let* ((turn (nlk:admit-turn "cancel-partial" "cp-cmd" "hello")) (turn-id turn.turn-id))
     (with-provider-stub (nil
@@ -9747,8 +9747,8 @@ signals is a decider that cannot be reached. Every other call goes out."
           (is (equal '("moved-default" "max") (run-once "later")) "a session not yet begun starts on the new one"))))))
 
 (deftest provider-auth-state-and-api-key-save (with-temp-file (auth-path))
-  ;; The /models backing: an entered key saves into the SHARED auth.json in
-  ;; the Zig writeApiKeyAuthFile shape, the state listing reads it back, and
+  ;; The /models backing: an entered key saves into the shared auth.json,
+  ;; the state listing reads it back, and
   ;; the ordinary credential chain resolves it.
   (let ((nle::*api-key* nil))
     (is (equal "anthropic"

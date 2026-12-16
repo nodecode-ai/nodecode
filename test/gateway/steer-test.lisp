@@ -2,7 +2,7 @@
 ;;;;
 ;;;; Claims:
 ;;;;   1. A steer_turn command round-trips the wire: prompt normalizes
-;;;;      through the Zig content-part shape, expected_turn_id survives.
+;;;;      through the content-part shape, expected_turn_id survives.
 ;;;;   2. Submitting while a turn runs takes the steer path: history noted,
 ;;;;      composer reset, turn stays in flight, and a delivery failure lands
 ;;;;      in the notice lane instead of signalling.
@@ -70,7 +70,7 @@ in flight and TURN-ID names the admitted turn."
     (is (equal "too early" (composer-value model)))))
 
 ;;; --- the Tab queue-submit gesture -------------------------------------------
-;;; The Zig submit_turn_queue split: Enter steers the running turn, Tab
+;;; Queue-submit split: Enter steers the running turn, Tab
 ;;; enqueues an ordinary start_turn the gateway parks behind it. No
 ;;; dedicated queue command exists on the wire in either runtime.
 

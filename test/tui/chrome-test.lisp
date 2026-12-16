@@ -1,7 +1,7 @@
 ;;;; chrome-test.lisp --- U5 gates: header ctx/token lane + footer right lane.
 ;;;;
 ;;;; Claims:
-;;;;   1. Token counts format compactly (Zig appendTokenCount).
+;;;;   1. Token counts format compactly.
 ;;;;   2. A recorded turn.usage fact folds into state and the header's right
 ;;;;      lane renders tenth-precision occupancy + token arrows from it,
 ;;;;      carrying the same cache/reasoning notes the live bar carries.
@@ -504,7 +504,7 @@ and loses the rest."
       (is (not (ctx-seg)) "low occupancy never claims a bar slot"))))
 
 (deftest queued-steer-lines-render-under-the-status-block ()
-  ;; render_plan.zig collectTranscriptStatusLines: a queued follow-up prompt
+  ;; A queued follow-up prompt
   ;; is queue state rendered INSIDE the status block — after the live turn
   ;; bar (and the background band), never as a transcript row above it.
   (with-queued-prompts (model "steer-under-bar" ("queue 1" :prompt-id "p-1")
@@ -660,7 +660,7 @@ and loses the rest."
         (is (not (search "quiet" bar)) "a stream that never spoke has been quiet all along")))))
 
 (deftest queued-steer-prompt-caps-at-five-lines ()
-  ;; render_plan.zig max_pending_steer_prompt_lines: five prompt lines per
+  ;; Five prompt lines per
   ;; queued steer, the remainder as one counted `[N lines omitted]` clause.
   (with-queued-prompts (model "steer-cap" ((format nil "line 1~%line 2~%line 3~%line 4~%line 5~%~
 line 6~%line 7")
@@ -746,7 +746,7 @@ line 6~%line 7")
     (is (= 40 (length (nle::picker-dialog-rows model.dialog))))))
 
 ;;; --- home / logo screen ------------------------------------------------------
-;;; The Zig landing surface (screens.zig + home.zig): predicate, geometry,
+;;; Landing surface: predicate, geometry,
 ;;; exact copy, and the composer-placeholder swap.
 
 (deftest home-screen-shows-logo-version-tip (with-frame-model (model 80 24 :session-id "home-gate"))
@@ -845,8 +845,7 @@ line 6~%line 7")
     (press model key))
   (is (eq :done (nle::chat-model-mark-glow model)) "the old key code leaves the mark still"))
 (deftest home-screen-carries-no-session-identity ()
-  ;; The Zig shell painted the header's session title only when NOT home
-  ;; (shell_chrome.zig renderHeader wraps the title in `!isHomeScreen'). A
+  ;; The header paints the session title only when NOT on the home screen. A
   ;; shell with no committed prompt has no title to carry, and
   ;; SESSION-DISPLAY-TITLE falls back to the raw durable id there, so the
   ;; landing screen printed `s-XXXX' above the logo and named nothing.
@@ -864,8 +863,7 @@ line 6~%line 7")
 
 (deftest home-screen-keeps-the-header-status-lane ()
   ;; The home gate wraps the identity lane only: a usage fact is not a
-  ;; session identity, and the Zig header painted its right lane on both
-  ;; screens (`if (layout.status_visible)' outside the home gate).
+  ;; session identity, so the header paints its right lane on both screens.
   (with-frame-model (model 100 24 :session-id "home-status")
     (with-pinned-window ("chrome-model" 200000)
       (fold-usage model :input 7000 :output 512 :cached 1000 :model "chrome-model")
@@ -1211,7 +1209,7 @@ line 6~%line 7")
   ;; /clear used to leave a blank transcript: SWITCH-GATEWAY-SESSION's
   ;; "[switched to …]" notice dismissed home-screen-p, so the landing
   ;; band never painted. The visual result of a fresh empty session is
-  ;; the home screen (Zig create_session + isHomeScreen).
+  ;; the home screen.
   ((nle::send-subscribe (ws ids))
    (nle::gateway-model-http-call (model method path body)
      (nlk::make-json-object "session_id" "fresh-after-clear")))

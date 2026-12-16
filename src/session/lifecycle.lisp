@@ -32,9 +32,8 @@
      ;; Streamed-but-unrecorded assistant text at the moment the cancel
      ;; unwound the provider lane. CALL-PROVIDER's part observer fills this
      ;; via HANDLER-BIND as the signal passes, so RUN's cancel handler can
-     ;; durably close the round with what streamed — the text was billed
-     ;; whether recorded or not (the Zig
-     ;; appendOpenAssistantMessageCompletionsLocked backstop).
+     ;; durably close the round with what streamed - the text was billed
+     ;; whether recorded or not.
      (partial-text :initarg nil :initform nil :writable t)
      ;; Streamed-but-unrecorded thinking text and in-flight tool-call fragments
      ;; at the same moment, filled the same way: the cancel must not destroy
@@ -485,8 +484,8 @@ pending prompt vector: the newest queue snapshot's, whichever turn wrote it."
   (and (hash-table-p prompt) (equal "steer" (gethash "disposition" prompt))))
 
 (defun follow-up-count (prompts)
-  "How many of PROMPTS wait for promotion — the queue depth a client is told,
-which never counts a steer (Zig pendingFollowUpCount)."
+  "How many of PROMPTS wait for promotion - the queue depth a client is told,
+which never counts a steer."
   (count-if-not #'steer-prompt-p prompts))
 
 (defun queue-snapshot-payload (session-id turn-id prompts)
@@ -967,8 +966,8 @@ writer's transaction the floor as that transaction sees it."
   ;; stood at when eviction was decided (a renderer dims rows against it), and
   ;; turn/message counts on both sides of the boundary so a divider renders
   ;; without re-folding the log. Operator evictions additionally record the
-  ;; requested/realized percent and the token split the forced planner realized
-  ;; (the Zig SessionContextEvictionEvent fields); the automatic policy omits
+  ;; requested/realized percent and the token split the forced planner realized;
+  ;; the automatic policy omits
   ;; them — a budget fill has no percent contract.
   ;;
   ;; Returns (VALUES FLOOR EVENT-ID SOURCE-WATERMARK) when the floor advanced,
@@ -1429,8 +1428,7 @@ one shape for both. EXIT-CODE is the evaluation's, SHELL-EXIT its last (sh
 ...)'s status, TAIL the last lines it wrote and TAIL-CUT whether it wrote
 more before them, ERROR the report of the condition it failed on, STOPPED
 who stopped it when someone did (the engine's stop document); an unknown
-one is omitted, never invented (the Zig shellMetadataJson null-omission
-shape)."
+one is omitted, never invented."
   (json-object "shell_session_id" shell-session-id
                "status" "exited"
                "command" command
@@ -1446,9 +1444,7 @@ shape)."
                                      &key shell-exit tail tail-cut error stopped workspace-diff)
   "Durable close of one backgrounded shell lifecycle: a TURN.TOOL_RESULT fact
 on the owning turn, keyed by the run call's CALL-ID and carrying the exited
-background_shell metadata (the Zig recordBackgroundShellExitFact contract:
-result text \"\", tool name \"snippet\" — protocol/background_exec.zig
-exit_fact_tool_name)."
+background_shell metadata (result text \"\", tool name \"snippet\")."
   ;; Retention: persisted-history — replay rebuilds the transcript row's final
   ;; state from this fact; without it the durable snapshot would report
   ;; running forever.

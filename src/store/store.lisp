@@ -571,8 +571,7 @@ ended the transaction (the ROLLBACK's own when NIL)."
 
 ;;; --- lifecycle ----------------------------------------------------------
 
-;;; Ownership is distilled from the Zig gateway's database lifetime lease
-;;; (src/db/lease.zig). Two sidecars next to the database:
+;;; Database lifetime lease. Two sidecars next to the database:
 ;;;
 ;;;   <db>.lock   the authority: an fcntl record lock held for the store's
 ;;;               lifetime. It dies with its holder, so there is no stale-pid
@@ -754,9 +753,8 @@ leaves the store free.")
         store.lock-fd nil))
 
 (defun publish-store-endpoint (port &optional (store *store*))
-  "Rewrite the holder sidecar with the gateway's bound PORT — the lease.zig
-publishEndpoint seam — so a contender that loses the lock can attach instead
-of dying."
+  "Rewrite the holder sidecar with the gateway's bound PORT so a contender
+that loses the lock can attach instead of dying."
   ;; NIL retracts a previous publication. No-op unless this process owns an
   ;; open store.
   (when (and (store-open-p store) store.lease-path)
@@ -790,7 +788,7 @@ store."
            (store (make-store :path full :lease-path lease-path :lock-fd lock-fd)))
       (unless lock-fd
         ;; The owner writes its sidecar right after locking; ride that
-        ;; publication window (lease.zig polls the same way) rather than
+        ;; publication window by polling briefly rather than
         ;; reporting an anonymous owner on a microsecond race.
         (wait-until (lambda () (read-store-holder full)) (deadline-after 0.25))
         (multiple-value-bind (pid port) (read-store-holder full)

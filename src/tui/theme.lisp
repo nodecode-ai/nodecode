@@ -2,12 +2,9 @@
 ;;;;
 ;;;; SPDX-License-Identifier: MIT
 ;;;;
-;;;; Distilled from the Zig TUI's design authority so both organisms render the
-;;;; same design: src/tui/render_plan.zig (VisualPalette, the tone table),
-;;;; src/tui/design_system.zig (color-profile resolution, quantizers, the dim
-;;;; primitive), src/tui/wrap.zig (the one line-break authority), and
-;;;; src/tui/body_layout.zig (gutter geometry). Values are copied verbatim;
-;;;; where this port narrows a mechanism, the docstring says so.
+;;;; Design authority for the TUI: visual palette and tone table, color-profile
+;;;; resolution, quantizers, the dim/shadow primitives, line breaking, and
+;;;; gutter geometry.
 ;;;;
 ;;;; Everything here is pure: no I/O beyond reading environment variables in
 ;;;; DETECT-COLOR-PROFILE. The mutable display policy in transcript/ consumes this
@@ -17,12 +14,12 @@
 (in-package #:nodecode.evolved)
 
 ;;; --- rgb and visual style ------------------------------------------------
-;;; An rgb is a 3-element list (r g b), 0-255 each — the Zig Rgb = [3]u8.
+;;; An rgb is a 3-element list (r g b), 0-255 each.
 
 (defstruct (visual-style (:constructor vstyle (&key fg bg bold dim italic underline strike)))
   "One resolved style: optional fg/bg rgb plus attributes."
-  ;; The Zig VisualStyle carries fg/bg/bold/dim; italic and underline live at
-  ;; the paint sites there and are folded into the style here so a segment is
+  ;; Carries fg/bg/bold/dim plus italic and underline folded into the style so
+  ;; a segment is
   ;; one value. STRIKE is SGR 9, what a Markdown ~~run~~ draws with.
   (fg nil) (bg nil) (bold nil) (dim nil) (italic nil) (underline nil) (strike nil))
 
@@ -41,16 +38,14 @@
           :strike (if strikep strike style.strike)))
 
 ;;; --- the palette ---------------------------------------------------------
-;;; Field-for-field the Zig VisualPalette defaults (render_plan.zig:1264-1317).
-;;; The Zig default theme "Tungstene" overlays these from JSON at startup; the
-;;; theme-catalog layer is a recorded gap, so these compiled-in defaults are
-;;; the whole palette for now.
+;;; Default palette entries, overlaid at startup by the active theme
+;;; (default "Tungstene").
 
 (defparameter *tones*
   `((:background ,(vstyle :bg '(28 31 38)) (:foreground) (:background-void :background))
     (:foreground ,(vstyle :fg '(235 238 244)) (:foreground))
     (:title ,(vstyle :fg '(242 244 248) :bold t) (:primary :foreground))
-    ;; Session header title — warm amber accent (Zig comment kept).
+    ;; Session header title - warm amber accent.
     (:session-title ,(vstyle :fg '(246 192 117)) (:accent1 :syntax-keyword :foreground))
     (:chrome ,(vstyle :fg '(210 214 222)) (:secondary :foreground))
     (:muted ,(vstyle :fg '(142 150 164)) (:tertiary :secondary))
@@ -155,13 +150,11 @@
     (:diff-added-emphasis ,(vstyle :fg '(130 214 176) :bg '(62 92 86))
      (:success :syntax-builtin :accent4))
     (:diff-removed-emphasis ,(vstyle :fg '(255 126 126) :bg '(101 61 68)) (:error-color))
-    ;; Word-level diff emphasis paint: the Zig renderer forces the
-    ;; emphasis fg to the content foreground at paint time
-    ;; (transcript.zig appendDiffBodySegments emphasis_style.fg =
-    ;; content_style.fg), so these derived tones carry the
+    ;; Word-level diff emphasis paint: emphasis fg uses the content
+    ;; foreground at paint time, so these derived tones carry the
     ;; foreground fg over the emphasis bg.
     ;; The word-emphasis paint tones: content foreground over the
-    ;; emphasis wash (the Zig fg-override; the wash is derived below).
+    ;; emphasis wash (the wash is derived below).
     (:diff-added-word ,(vstyle :fg '(235 238 244) :bg '(62 92 86)) (:foreground))
     (:diff-removed-word ,(vstyle :fg '(235 238 244) :bg '(101 61 68)) (:foreground))
     (:syntax-keyword ,(vstyle :fg '(71 208 177) :bold t) (:syntax-keyword))
@@ -175,7 +168,7 @@
     (:syntax-builtin ,(vstyle :fg '(94 201 123)) (:syntax-builtin))
     (:syntax-operator ,(vstyle :fg '(168 176 188)) (:syntax-operator))
     ;; Shell flags/variables have no dedicated theme keys; derive from
-    ;; accents (the Zig comments, kept with their chains).
+    ;; accents.
     (:syntax-flag ,(vstyle :fg '(200 160 255)) (:accent2 :syntax-constant))
     (:syntax-variable ,(vstyle :fg '(255 198 93)) (:syntax-number :syntax-constant))
     ;; Shell command words: warm accent, deliberately not builtin-green.
@@ -254,7 +247,7 @@ One table, so a tone cannot reach the palette with its overlay forgotten.")
 ;;; --- blending, contrast, and the dim primitive ---------------------------
 
 (defun blend-rgb (fg bg percent)
-  "PERCENT parts FG over BG, integer math rounded (Zig blendRgb)."
+  "PERCENT parts FG over BG, integer math rounded."
   (cond ((null fg) bg)
         ((null bg) fg)
         (t (mapcar (lambda (f b)
@@ -323,7 +316,7 @@ the sheet, its rail and the lift under its chosen row.")
 background under a 4.50:1 contrast floor on every ground it may be painted
 on -- its own background, else each of *TEXT-GROUNDS*."
   ;; This replaces the terminal SGR 2 attribute, which only de-emphasizes
-  ;; correctly on dark palettes (Zig dimStyle). A style with no resolvable fg
+  ;; correctly on dark palettes. A style with no resolvable fg
   ;; keeps the terminal attribute instead.
   (alexandria:ensure-gethash style *dim-style-cache*
    (let* ((grounds (if style.bg
@@ -338,22 +331,21 @@ on -- its own background, else each of *TEXT-GROUNDS*."
          (style-with style :dim t)))))
 
 ;;; --- the shadow primitive ------------------------------------------------
-;;; A shade laid over painted text rather than a tone: the Zig shadowStyle
-;;; every cell of a shadowed region passes through (design_system.zig; the
-;;; startup connect backdrop, the rewind shadow the transcript once carried).
+;;; A shade laid over painted text rather than a tone, applied to every cell
+;;; of a shadowed region.
 ;;; The color is kept, the light is cut. Only the glyphs darken: the
 ;;; canvas under them is left exactly as the block would paint it, so a
 ;;; shadowed block is quieter text on the same surface, not a darker band.
 
 (defparameter *shadow-percent* 68
   "Share of each color channel a shadowed cell keeps.")
-;; At half (the Zig shadowChannel), a folded thought's Ice blue reads 2.9:1
+;; At 50%, a folded thought's Ice blue reads 2.9:1
 ;; on the canvas, the one line on screen under 3:1. At 68 it reads 4.7:1, and
 ;; still sits under the 7:1 of the muted lines around it.
 
 (defun shadow-rgb (rgb)
   "RGB at *SHADOW-PERCENT* of every channel: the same hue at less light,
-integer floor per channel (Zig shadowColor). NIL stays NIL."
+integer floor per channel. NIL stays NIL."
   ;; On a palette whose ink is dark the shade lifts instead: each channel
   ;; keeps that share of its distance from white, so a shadowed run fades
   ;; toward the paper there as it fades toward the dark here.
@@ -369,15 +361,14 @@ palette :foreground first so there is a color to dim."
   ;; does not, which is what keeps a shadowed block from reading as a block in
   ;; its own darker band. An overlay, not a retint — every span keeps its own
   ;; hue, which is what tells a shadowed block from a block in a quieter tone.
-  ;; Where Zig also raises the SGR 2 attribute, this port stops at the blend:
+  ;; Stops at the blend without raising SGR 2:
   ;; the dim law above holds here too, and SGR 2 is a terminal-defined second
   ;; darkening that would take shadowed prose under the legible floor.
   (style-with style :fg (shadow-rgb (or style.fg (visual-style-fg (style-for-tone :foreground))))))
 
 ;;; --- color profile -------------------------------------------------------
-;;; The Zig ordering (design_system.zig detectAutoColorProfile), which differs
-;;; from the detector cl-tuition carried in one deliberate choice: NO_COLOR maps to
-;;; :ansi (16-color), not :none. Two additions past the Zig table, both born
+;;; Auto color-profile detection. Unlike cl-tuition's detector, NO_COLOR maps
+;;; to :ansi (16-color), not :none. Includes two additions born
 ;;; of ssh stripping COLORTERM while forwarding TERM: terminals known to have
 ;;; always honored 24-bit SGR resolve :truecolor on their TERM name alone,
 ;;; and a live probe (NLT:REQUEST-TRUECOLOR, sent by the shell's INIT) may
@@ -393,8 +384,8 @@ transparent theme's colours are solved against, since its canvas is the
 terminal's.")
 
 (defun detect-color-profile (&key (is-tty t) (getenv #'uiop:getenv))
-  "Resolve :auto against the environment, Zig rule order plus the
-known-truecolor terminal names."
+  "Resolve :auto against the environment, including known-truecolor terminal
+names."
   ;; GETENV is the environment read, a function of the variable name — tests
   ;; hand a table.
   (flet ((env (name) (json-value (funcall getenv name) :text))
@@ -443,7 +434,7 @@ next EFFECTIVE-COLOR-PROFILE re-resolves in the process that asks."
 
 (pushnew 'forget-color-profile sb-ext:*save-hooks*)
 
-;;; --- quantizers (Zig design_system.zig rgbToAnsi256 / rgbToAnsi16Index) ---
+;;; --- quantizers ----------------------------------------------------------
 
 (defun rgb-to-ansi256 (rgb)
   "Nearest xterm-256 index: 6x6x6 cube vs grayscale ramp by squared distance."
@@ -465,7 +456,7 @@ next EFFECTIVE-COLOR-PROFILE re-resolves in the process that asks."
   '((0 0 0) (205 0 0) (0 205 0) (205 205 0) (0 0 205) (205 0 205)
     (0 205 205) (229 229 229) (127 127 127) (255 0 0) (0 255 0)
     (255 255 0) (92 92 255) (255 0 255) (0 255 255) (255 255 255))
-  "The Zig 16-color reference table (xterm defaults).")
+  "16-color xterm reference table.")
 
 (defun rgb-to-ansi16 (rgb)
   "Nearest 16-color index by squared distance."
@@ -603,10 +594,9 @@ itself, uncopied, when it carries none — the common case, one scan."
   (member ch '(#\Space #\Tab #\Return #\Newline)))
 
 ;;; --- display width and the line breaker ----------------------------------
-;;; Port of src/tui/wrap.zig LineBreaker. Width measurement delegates to
-;;; the terminal core's codepoint table (NLT:CODEPOINT-WIDTH: east-asian wide and
-;;; combining marks, not full UAX #29 clusters — a recorded delta from the
-;;; Zig grapheme iterator), under the display authority above for controls.
+;;; Line breaking. Width measurement delegates to the terminal core's codepoint
+;;; table (NLT:CODEPOINT-WIDTH: east-asian wide and combining marks, not full
+;;; UAX #29 clusters), under the display authority above for controls.
 
 (declaim (inline char-display-width))
 (defun char-display-width (ch)
@@ -644,7 +634,7 @@ after its last , - / _ or . instead of where the row runs out."
   ;; whole to the next row instead of being divided between two. A word wider
   ;; than any row is the one hard break; the overflow guard requires a
   ;; non-empty fragment first, so one glyph wider than the row still emits
-  ;; alone (the Zig wrap.zig invariant). Empty text yields one empty fragment:
+  ;; alone. Empty text yields one empty fragment:
   ;; a blank line still costs one row.
   (declare (type fixnum len))
   (flet ((shown-p (index) (not (and hidden (= 1 (sbit hidden index))))))
@@ -757,12 +747,12 @@ row opens on, and where it and the rows it wraps onto start.")
 band's outer inset.")
 
 (defparameter *transcript-right-padding* 1
-  "Trailing column body text never touches (Zig transcript_text_right_padding).")
+  "Trailing column body text never touches.")
 
 (defparameter *max-markdown-hang* 24
-  "Cap on markdown hanging indents (Zig max_markdown_hang).")
+  "Cap on markdown hanging indents.")
 
-;;; --- status marks (src/tui/render_plan.zig) -------------------------------
+;;; --- status marks ---------------------------------------------------------
 
 (defparameter *status-mark-interrupted* "×")
 ;;; One mark per kind of verb the live bar names: every activity family
@@ -802,7 +792,7 @@ and retype, :WRITE a page filling, :DEFINE parens filling with a body,
   (let ((frames (cdr (assoc kind *status-marks*))))
     (aref frames (mod (truncate elapsed-ms *status-running-frame-ms*) (length frames)))))
 
-;;; --- scrollbar geometry (src/tui/transcript.zig) ---------------------------
+;;; --- scrollbar geometry --------------------------------------------------
 ;;; The transcript's scroll rail: painted only while the band can scroll. The
 ;;; right edge of a frame is: text … gap(1) rail(1), so the rail sits in the
 ;;; last column, width - 1, and the right margin matches the left inset.
@@ -810,16 +800,15 @@ and retype, :WRITE a page filling, :DEFINE parens filling with a body,
 (defun scrollbar-thumb (track-height visible-rows total-rows scroll
                         &key (round-fn #'floor) fits-nil)
   "The thumb for a track of TRACK-HEIGHT rows over TOTAL-ROWS of content with
-VISIBLE-ROWS in view, scrolled to SCROLL: (values top height), the Zig
-transcriptScrollbarThumb math verbatim."
+VISIBLE-ROWS in view, scrolled to SCROLL: (values top height)."
   ;; The thumb is at least one row; a content total of zero still paints one.
-  ;; The one thumb geometry in the shell: the two rounding rules Zig ships
-  ;; differ only in ROUND-FN — #'floor for the transcript gutter and the
+  ;; The one thumb geometry in the shell: the two rounding rules differ only
+  ;; in ROUND-FN - #'floor for the transcript gutter and the
   ;; composer dropdown (dropdownScrollbarThumb, which is this function with
   ;; the track as its own visible count), #'ceiling for the docked picker
   ;; (renderShortcutPickerScrollbar). FITS-NIL is that picker's other
-  ;; divergence: it answers (values nil nil) while the content fits, because
-  ;; Zig draws no bar there at all, where the transcript fills its track
+  ;; divergence: it answers (values nil nil) while the content fits, so no
+  ;; bar is drawn there, whereas the transcript fills its track
   ;; instead.
   (if (or (zerop track-height)
           (and fits-nil (<= total-rows visible-rows)))
@@ -833,9 +822,8 @@ transcriptScrollbarThumb math verbatim."
                       (floor (* (min scroll max-scroll) (- track-height height)) max-scroll))))
         (values top height))))
 
-;;; --- theme catalog (src/config.zig) ---------------------------------------
-;;; The Zig TUI never actually renders the compiled VisualPalette defaults: at
-;;; startup it resolves general.theme (schema default "Tungstene") against the
+;;; --- theme catalog --------------------------------------------------------
+;;; At startup the TUI resolves general.theme (default "Tungstene") against the
 ;;; bundled themes document plus the user's ~/.nodecode/themes.json and overlays
 ;;; the result. This section is that layer: same documents, same key grammar,
 ;;; same derivations, same chooseRgb fallback chains.
@@ -853,7 +841,7 @@ its canvas and input-surface policy in the dumped image.")
 
 ;;; Theme color objects. Keys are the ThemeColors field grammar: kebab JSON
 ;;; keys name snake fields, "error" names error_color, unknown keys are
-;;; silently ignored (config.zig applyThemeColor).
+;;; silently ignored.
 
 (defun theme-document-rows (text)
   "The decoded themes entries. Shape checks for each entry belong to its reader."
@@ -866,7 +854,7 @@ its canvas and input-surface policy in the dumped image.")
                                         (user nil))
   "The resolved color table for theme NAME: every matching entry in the
 bundled document, then every matching entry in the USER document, overlaid in
-order (config.zig themeColorsForName)."
+order."
   ;; Signals when no document names the theme — the canonical path fails
   ;; clearly rather than downgrading.
   (let ((colors (make-hash-table :test #'eq))
@@ -911,7 +899,7 @@ order (config.zig themeColorsForName)."
                                   (mapcar (lambda (v c) (truncate (+ (* wv v) (* wc c) bias) 4))
                                           void canvas)))))))
       ;; Every theme a document names NAME overlays in turn; a document without a
-      ;; "themes" array matches nothing (config.zig applyThemeDocumentColors).
+      ;; "themes" array matches nothing.
       (dolist (document (remove nil (list bundled user)))
         (when-let (themes (theme-document-rows document))
           (unless (and (vectorp themes) (not (stringp themes)))
@@ -937,7 +925,7 @@ order (config.zig themeColorsForName)."
 
 (defun theme-catalog (&key (user (read-user-themes)) &aux (names '()))
   "Theme names, bundled first then user additions, first occurrence winning
-(config.zig themeCatalogFromDocuments)."
+(bundled first, then user additions)."
   (dolist (text (list *bundled-themes-json* user) (nreverse names))
     (when text
       (loop for theme across (or (theme-document-rows text) #())
@@ -1129,15 +1117,15 @@ onto TO: a tone no theme key reaches stands on the turned canvas too."
            palette)
   palette)
 
-;;; --- the theme overlay (src/tui/render_plan.zig visualPaletteFromThemeColors)
+;;; --- the theme overlay ----------------------------------------------------
 
 (defun palette-from-theme-colors (colors &aux (canvas (turning-canvas colors))
                                               (colors (if canvas (turned-colors colors canvas) colors))
                                               (palette (if canvas
                                                            (turned-palette (default-palette) canvas)
                                                            (default-palette))))
-  "A fresh palette: the compiled defaults with COLORS overlaid through the Zig
-chooseRgb fallback chains, verbatim."
+  "A fresh palette: the compiled defaults with COLORS overlaid through the
+fallback chains."
   ;; A chain that resolves to nothing keeps the default, so a sparse theme
   ;; still renders completely; attributes (bold, dim) always survive because
   ;; the overlay only replaces colors. On a canvas TURNING-CANVAS names,
@@ -1170,16 +1158,16 @@ chooseRgb fallback chains, verbatim."
           do (put tone slot rgb))
     ;; The hover lift is derived from the bubble surface just overlaid,
     ;; so every theme keeps a visible affordance without a theme key
-    ;; (brightened per channel, saturating at 255 — the Zig `+|`).
+    ;; (brightened per channel, saturating at 255).
     (put :user-block-hover :fg (fg :user-block))
     (put :user-block-hover :bg
-         ;; 26 a channel over the bubble's own surface (Zig user_block_hover_lift).
+         ;; 26 per channel over the bubble's own surface.
          (mapcar (lambda (channel) (min 255 (+ channel 26))) (bg :user-block)))
     (let ((success (c :success :syntax-builtin :accent4))
           (void (c :background-void :background))
           (danger (c :error-color)))
-      ;; The wash blends against the already-overlaid danger fg, the Zig
-      ;; ordering: danger was set from :error-color above.
+      ;; The wash blends against the already-overlaid danger fg (set from
+      ;; :error-color above).
       (put :diagnostic-block :bg
            (blend-rgb (or danger (fg :danger)) (c :background-surface :background-void) 18))
       (loop for (added removed percent) in '((:diff-added-line :diff-removed-line 15)
@@ -1238,9 +1226,8 @@ chooseRgb fallback chains, verbatim."
 ;;; --- startup engagement ----------------------------------------------------
 
 (defun configured-theme-name (&optional config-text)
-  "The theme the operator configured: general.theme in ~/.nodecode/config.jsonc
-(the same file the Zig organism reads), else the schema default \"Tungstene\"
-(src/config/schema.zig)."
+  "The theme the operator configured: general.theme in ~/.nodecode/config.jsonc,
+else the default \"Tungstene\"."
   ;; CONFIG-TEXT substitutes for the file in tests. An unreadable or shapeless
   ;; config falls back to the default: theme selection is cosmetic, not worth
   ;; refusing startup over — resolution of the NAMED theme stays strict in
@@ -1284,8 +1271,8 @@ configured theme the one engaged from then on; best-effort."
                           (user-document nil user-document-p))
   "Resolve NAME against the bundled and user theme documents and install the
 palette."
-  ;; An empty NAME keeps the compiled defaults (Zig startupThemeColors skips
-  ;; the overlay when no theme is configured); a NAME no document carries
+  ;; An empty NAME keeps the compiled defaults (no overlay when no theme is
+  ;; configured); a NAME no document carries
   ;; signals. Returns the installed palette.
   (cond ((zerop (length name)) *palette*)
         (t
@@ -1299,12 +1286,11 @@ palette."
                  :user (if user-document-p user-document
                            (read-user-themes))))))))
 
-;;; --- syntax highlighting (src/tui/syntax_highlight.zig) --------------------
+;;; --- syntax highlighting -------------------------------------------------
 ;;; The one tokenization authority behind every syntax-* tone: a language-aware
 ;;; generic tokenizer for fenced code bodies and a shell-state-aware tokenizer
-;;; for command headers. Ported verbatim; offsets are character indices where
-;;; the Zig works in bytes (equivalent for the ASCII classes both scan — a
-;;; non-ASCII character is never alpha, so it stays plain in both).
+;;; for command headers. Offsets are character indices; non-ASCII characters
+;;; are never classified as alpha and stay plain.
 
 (define-record (syntax-token (:constructor syntax-token (start end kind)) (:export :readers))
   "One classified run over a line: [START,END) plus a kind keyword."
@@ -1320,7 +1306,7 @@ palette."
                     t))))
 
 ;;; Identifier sets. Membership runs per identifier on every rendered frame,
-;;; so these are hash sets like the Zig StaticStringMaps.
+;;; so these are hash sets.
 
 (macrolet ((define-word-sets (&rest rows)
              `(progn ,@(loop for (name . words) in rows
@@ -1389,7 +1375,7 @@ and builtin sets (or a builtin prefix character) and its line-comment family —
 row names — none at all, `text', `console' — has no profile and takes no
 tokens.")
 
-;;; Character classes (ASCII, the Zig predicates).
+;;; ASCII character classes.
 
 (defun %digit-p (ch) (char<= #\0 ch #\9))
 (defun %alnum-p (ch) (and (< (char-code ch) 128) (alphanumericp ch)))
@@ -1406,7 +1392,7 @@ tokens.")
 (defun scan-quoted-string (text start quote &aux (len (length text))
                                                  (index (1+ start)))
   "End of the quoted run opened at START; backslash escapes skip a character
-and an unterminated quote runs to the end (Zig scanQuotedString)."
+and an unterminated quote runs to the end."
   (loop while (< index len)
         do (let ((ch (char text index)))
              (setf index (min (+ index (if (char= ch #\\) 2 1)) len))
@@ -1430,8 +1416,8 @@ opens at START."
 
 (defmacro with-token-collector ((emit take index) &body body)
   "Bind EMIT to a (start end kind) collector that drops :plain and empty
-runs, coalesces adjacent same-kind tokens, and stops at the token budget —
-the Zig Tokens.append contract — INDEX to the scan cursor, from 0, and TAKE
+runs, coalesces adjacent same-kind tokens, and stops at the token budget -
+INDEX to the scan cursor, from 0, and TAKE
 to (end kind): emit INDEX..END as KIND and move the cursor to END."
   ;; The body's value is discarded; the collected token list returns.
   (let ((tokens (gensym "TOKENS")) (count (gensym "COUNT")))
@@ -1443,7 +1429,7 @@ to (end kind): emit INDEX..END as KIND and move the cursor to END."
                                 (= (syntax-token-end last) start)
                                 (eq (syntax-token-kind last) kind))
                            (setf (syntax-token-end last) end))
-                          ;; The Zig fixed-buffer bound: runs past 512 tokens stay plain.
+                          ;; Fixed token budget: runs past 512 tokens stay plain.
                           ((< ,count 512)
                            (push (syntax-token start end kind) ,tokens)
                            (incf ,count)))))))
@@ -1454,8 +1440,8 @@ to (end kind): emit INDEX..END as KIND and move the cursor to END."
        (nreverse ,tokens))))
 
 (defun tokenize-line (line language)
-  "Classified tokens over one code line under LANGUAGE
-(Zig syntax_highlight.zig tokenizeLine), none when *LANGUAGE-PROFILES* does
+  "Classified tokens over one code line under LANGUAGE; none when
+*LANGUAGE-PROFILES* does
 not know LANGUAGE."
   ;; Unclassified runs are absent — they paint in the caller's base style.
   ;; A fence with no language, or one no profile names, is plain code: the
@@ -1481,7 +1467,7 @@ not know LANGUAGE."
                     (take (if close (+ close 2) len) :comment)))
                  ((member (char line index) '(#\" #\' #\`))
                   (take (scan-quoted-string line index (char line index)) :string))
-                 ;; Numbers keep the loose Zig shape: alphanumerics plus _ . + - so
+                 ;; Numbers use a permissive shape: alphanumerics plus _ . + - so
                  ;; 0x1f, 1_000, and 1.5e-3 stay one token.
                  ((number-start-p line index)
                   (take (scan-run line index "_.+-") :number))
@@ -1511,7 +1497,7 @@ not know LANGUAGE."
 
 (defun scan-shell-variable (text start &aux (len (length text)))
   "End of the $-form opened at START: ${...}, special single-character
-variables, or an identifier run (Zig scanVariable)."
+variables, or an identifier run."
   (cond ((>= (1+ start) len) (1+ start))
         ((char= (char text (1+ start)) #\{)
          (if-let (close (position #\} text :start (+ start 2))) (1+ close) len))
@@ -1533,8 +1519,7 @@ variables, or an identifier run (Zig scanVariable)."
     ("0>" . 2) ("1>" . 2) ("2>" . 2) (">" . 1) ("<" . 1)))
 
 (defun tokenize-shell (text)
-  "Classified tokens over full shell command TEXT, which may span newlines
-(Zig syntax_highlight.zig tokenizeShell)."
+  "Classified tokens over full shell command TEXT, which may span newlines."
   (with-token-collector (emit take index)
     (let ((len (length text))
           (command-position t) end)
@@ -1555,7 +1540,7 @@ variables, or an identifier run (Zig scanVariable)."
                  (advance (scan-quoted-string text index ch) :string nil))
                 ((char= ch #\$)
                  ;; $( opens a command context; $VAR/${...} color as
-                 ;; variables; a bare $ stays plain (the Zig fallthrough).
+                 ;; variables; a bare $ stays plain.
                  (cond ((prefix-at-p text index "$(") (advance (+ index 2) :operator t))
                        ((< (1+ index) (setf end (scan-shell-variable text index)))
                         (advance end :variable nil))

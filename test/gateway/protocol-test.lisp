@@ -84,14 +84,14 @@
     ("{\"sequence\":1,\"session_id\":\"s\",\"cursor\":-2,\"payload\":{\"type\":\"turn_started\"}}")
     ("{\"sequence\":2,\"payload\":{\"type\":\"gateway_turn_command_result\",\"result\":{\"session_id\":\"s\"}}}")))
 
-(deftest protocol-accepts-zig-session-stream-event ()
+(deftest protocol-accepts-session-stream-event ()
   (let ((frame (nlk:decode-sync-message
                 "{\"sequence\":7,\"session_id\":\"session-a\",\"payload\":{\"type\":\"session_stream_event\",\"session_id\":\"session-a\",\"frame\":{\"seq\":7,\"session_id\":\"session-a\",\"turn_id\":\"turn-a\",\"event\":{\"type\":\"turn_completed\"}}}}")))
     (is (eq :projection frame.type))
     (is (equal "session_stream_event"
                (gethash "type" frame.payload)))))
 
-(deftest protocol-normalizes-zig-content-delta ()
+(deftest protocol-normalizes-content-delta ()
   (let* ((content (vector (nlk::make-json-object "type" "text" "text" "hello")))
          (request (nlk:json-object "session_id" "s" "content" content)))
     (is (equal "hello" (gethash "prompt" (nlk::normalize-gateway-request :start-turn request))))))
@@ -152,7 +152,7 @@
 
 ;;; --- user image attachments -------------------------------------------------
 ;;; The wire carries a turn's images as image items in the prompt's content
-;;; array, the Zig appendPromptContentItems / parseImageAttachments shape. The
+;;; array (typed text and base64 image content parts). The
 ;;; codec is the only surface that speaks it: above it, images are
 ;;; (MEDIA-TYPE . BASE64) conses in the request's `images` field.
 

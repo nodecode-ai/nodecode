@@ -228,7 +228,7 @@ shell runs, at ARGS (MARKDOWN-EXPORT-PATH)."
 
 (defun headless-evict (args session-id)
   (require-headless-session session-id "evict")
-  ;; Why nothing went, or the Zig contextEvictMessage ack — the realized
+  ;; Why nothing went, or the eviction ack - the realized
   ;; eviction, not the request. A turn in flight refuses, as the route does:
   ;; its boundary would be planned over a moving log. What went is published,
   ;; so a shell attached to the session sees the divider whoever asked.

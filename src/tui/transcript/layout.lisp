@@ -65,7 +65,7 @@ while the terminal has not said, which nothing guesses at."
         (when (and fg bg)
           (setf style (style-with
                        style :fg (blend-rgb
-                                  fg bg 63)))))) ; Zig's 4.5:1 contrast floor
+                                  fg bg 63)))))) ; 4.5:1 contrast floor
     (when seg.dim
       (setf style (dim-style style)))
     (when (or seg.bold seg.italic seg.underline seg.strike)
@@ -113,7 +113,7 @@ of them that does."
   ;; the edge (the chrome … of CLIP-TEXT-TO-WIDTH, the docked row's
   ;; gap-dot-pad ` … '); its own display width comes out of the budget, so a
   ;; mark wider than WIDTH is dropped and the cut stays bare. Without it the
-  ;; cut is bare too, the Zig `.wrap = .none' panel truncation. The one row
+  ;; cut is bare too (unwrapped panel truncation). The one row
   ;; painter's overflow guard: a row never exceeds the width it was asked for,
   ;; so a lane that cannot fit — the live turn bar naming a long model on a
   ;; narrow window — elides instead of spilling past the edge into the
@@ -141,8 +141,8 @@ of them that does."
 
 (defun render-row (prefix-segs body-segs fill-bg width &key shadow)
   "One painted viewport row, never wider than WIDTH."
-  ;; A fill paints the row background to WIDTH; bare rows end at their content
-  ;; (Zig lineWithChrome). SHADOW paints the row's text at less light; the
+  ;; A fill paints the row background to WIDTH; bare rows end at their content.
+  ;; SHADOW paints the row's text at less light; the
   ;; fill is not text and keeps its tone.
   (let* ((segs (clip-segs (append prefix-segs body-segs) width :mark "…"))
          (content (apply #'concatenate 'string
@@ -341,7 +341,7 @@ glint crosses and the time it set off (GLINT-OVERLAY)."
     (let ((fill-bg (or (and line.fill
                             (visual-style-bg (style-for-tone line.fill)))
                        ;; Unfilled rows still paint the canvas to full width:
-                       ;; the Zig frame memset means no row ever ends on the
+                       ;; the full-frame canvas fill means no row ever ends on the
                        ;; terminal's default background (NIL under :none, so
                        ;; plain-text goldens keep their ragged right edge).
                        (canvas-fill-bg)))
@@ -355,7 +355,7 @@ glint crosses and the time it set off (GLINT-OVERLAY)."
                   (list* (make-seg :text (spaces cont-indent))
                          (append marks (list (make-seg :text (spaces (- line.hang (segs-display-width marks))))))))))
       (if line.rule
-          ;; A full-width thematic-break rule (Zig markdown_rule_fill).
+          ;; A full-width thematic-break rule.
           (let ((rule (make-string (lline-widths line width) :initial-element #\─)))
             (values (list (render-row (list (make-seg :text lead))
                                       (list (make-seg :text rule :tone line.tone :dim line.dim))
@@ -491,7 +491,7 @@ identity."
          (list rows plain))))))
 
 ;;; --- row chrome: transcript rows to logical lines --------------------------
-;;; The per-kind table from src/tui/transcript.zig: assistant prose in plain
+;;; Per-kind transcript chrome: assistant prose in plain
 ;;; foreground (NOT the assistant green — that tone marks identity chrome),
 ;;; reasoning as that same prose under a shadow (the text at less light
 ;;; on the same canvas, not a quieter tone and not a darker band), user
@@ -501,14 +501,13 @@ identity."
 ;;; failures as "■ Error:" diagnostic blocks.
 
 (defun block-pad-lline (tone &aux (cache (load-time-value (make-hash-table :test 'eq))))
-  "One blank padding row — the Zig block_padding viewport line every
-transcript block owns above and below its body (render_plan.zig
-collectTranscriptRows)."
+  "One blank padding row that every transcript block owns above and below
+its body."
   ;; TONE, when non-NIL, extends a filled block's background through the pad
   ;; so the block reads as a card rather than a bare painted line; NIL leaves
   ;; the pad on the canvas, which is what the unfilled styles (assistant
   ;; prose, reasoning, tool blocks) render. The :status role keeps the
-  ;; plain-text projection at the Zig writer's single space. Interned per
+  ;; plain-text projection at a single space. Interned per
   ;; tone: pads are immutable like every rendered lline (the hover pass copies
   ;; before it writes), so every block shares the same pad object and
   ;; LLINE-RENDER memoizes its paint once per theme.
@@ -953,14 +952,14 @@ whole."
                                                     (json-value exited :object "stopped")
                                                     (json-value row.metadata :object
                                                                 "background_read" "stopped"))))
-  "Tool output behind the ⎿ gutter, dimmed, collapsed to the Zig 5-visual-row
+  "Tool output behind the ⎿ gutter, dimmed, collapsed to a 5-visual-row
 window: two head rows, one \"⋮ +N lines (click to expand)\" clause,
 two tail rows. A
 call that ran on in the background and exited shows the last lines its exit
 kept instead, in the danger tone unless it ended done, and the report of the
 condition it failed on after them, whole."
   ;; The budget counts wrapped visual rows at the tool body width, so one long
-  ;; line cannot inflate the preview (Zig toolOutputPreviewForWidth). The
+  ;; line cannot inflate the preview. The
   ;; result reads as TOOL-RESULT-SHOWN has it, the page's reading too: a
   ;; run/write_stdin envelope as its stream, an eval result as the
   ;; text it produced without the harness's notes to the model, a background
@@ -989,7 +988,7 @@ condition it failed on after them, whole."
          (total (reduce #'+ llines :key (lambda (ll) (length (lline-fragments ll width))))))
     (append
      (if (or (detail-open-p (tool-row-expand-key row))
-             (<= total 5))              ; the Zig max_output_preview_lines budget
+             (<= total 5))              ; max output preview lines
          llines
          ;; Two visual rows each side of the omission line.
          (append

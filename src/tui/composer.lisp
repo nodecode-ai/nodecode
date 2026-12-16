@@ -62,7 +62,7 @@ when the key is none of the field's own."
 
 ;;; --- keybind consultation ---------------------------------------------------
 ;;; The update function dispatches through the resolved keymap (keys.lisp)
-;;; instead of hardcoded characters, the Zig keybinds.zig resolution.
+;;; instead of hardcoded characters.
 
 (defun model-key-matches-p (model action code mod)
   "Whether the pressed CODE+MOD dispatches ACTION under MODEL's keymap."
@@ -79,7 +79,7 @@ into a running image live at the next keystroke."
     (setf (chat-model-keymap model) (resolve-keybinds))))
 
 (defun composer-empty-p (model)
-  "The Zig ComposerState.isEmpty gate: trimmed text empty."
+  "True when the composer text is empty after trimming."
   (zerop (length (nlk:trimmed (editor-value (chat-model-editor model))))))
 
 ;;; --- the composer status ------------------------------------------------------
@@ -146,7 +146,7 @@ a held one until the composer's text moves off the draft it was said over."
   (when-let (status (chat-model-composer-status model))
     (if (if (composer-status-held status)
             (equal (composer-status-draft status) (composer-draft model))
-            (< (since-ms (composer-status-born status)) 5000)) ; Zig composer_notice_visible_ms
+            (< (since-ms (composer-status-born status)) 5000)) ; notice visible duration (ms)
         status
         (setf (chat-model-composer-status model) nil))))
 
@@ -155,7 +155,7 @@ a held one until the composer's text moves off the draft it was said over."
   (when-let (status (active-status model)) (composer-status-text status)))
 
 ;;; --- composer autocomplete: the slash and @file lanes -----------------------
-;;; The Zig composer_suggestions.zig triggers beside the slash dropdown: `/`
+;;; Composer suggestion triggers beside the slash dropdown: `/`
 ;;; completes catalog commands, `@` workspace paths. Both produce the same
 ;;; row, so the panel, the ghost, the navigation and the accept below are each
 ;;; written once. Every list is derived from the live composer text every
@@ -191,7 +191,7 @@ a held one until the composer's text moves off the draft it was said over."
   ;; TEXT is the canonical `/name` the label paints and Tab writes; REMAINDER
   ;; completes the trigger the operator is ACTUALLY typing, so a command
   ;; reached through an alias ghosts that alias while accepting it still
-  ;; writes the canonical name — the Zig ghost/accept split, kept.
+  ;; writes the canonical name (ghost/accept split).
   (mapcar (lambda (entry)
             (let* ((name (slash-command-name entry))
                    (aliases entry.aliases)
@@ -261,8 +261,7 @@ stand. Returns the command to run after the update, or NIL."
 
 (defun composer-token-filter (text trigger)
   "The bare token after the last TRIGGER character, or NIL once whitespace
-follows it (Zig composerFileMentionFilterAtCursor with the cursor at end of
-text)."
+follows it (with the cursor at end of text)."
   (when-let (pos (position trigger text :from-end t))
     (let ((filter (subseq text (1+ pos))))
       (unless (find-if #'blank-char-p filter)
@@ -400,10 +399,9 @@ filter and catalog."
 
 (defun token-suggestions-for (model &aux (text (editor-value (chat-model-editor model))))
   "The active @ suggestion list, or NIL."
-  ;; The slash lane owns `/` inputs outright (Zig
-  ;; composerSuggestionsForComposerText order); the list exists only while the
-  ;; caret sits at the end of the text (the Zig composerSuggestionList cursor
-  ;; gate), so completions always land on the trigger token. The catalog is
+  ;; The slash lane owns `/` inputs outright; the list exists only while the
+  ;; caret sits at the end of the text, so completions always land on the
+  ;; trigger token. The catalog is
   ;; walked off this path: an unloaded one asks for the walk
   ;; (START-COMPOSER-CATALOG-WALK) and this reads whatever has landed, so no
   ;; keystroke ever waits on the filesystem. Each new @ token asks for a fresh
@@ -550,7 +548,7 @@ first character, or NIL."
 
 (defun composer-suggestions-for (model)
   "The live dropdown's rows, from whichever lane matches: the slash catalog
-owns `/` inputs outright (Zig composerSuggestionsForComposerText order) and
+owns `/` inputs outright and
 the token lanes take everything else."
   ;; NIL is also every caller's reading of `no dropdown is open`. Under an
   ;; ask the text is the ask's, never a command or a token to complete.
@@ -564,7 +562,7 @@ the token lanes take everything else."
                (chat-model-slash-selection model)))
 
 (defun accept-suggestion (model)
-  "Complete the highlighted row (Zig acceptComposerInlineSuggestion)."
+  "Complete the highlighted row."
   ;; A slash row rewrites the whole composer with the canonical name alone:
   ;; a command is its name, so nothing is invited after it, and the dropdown
   ;; stays on the row, Enter running it. A token row inserts its remainder
@@ -587,8 +585,7 @@ the token lanes take everything else."
 
 (defun accept-token-suggestion-for-submit (model)
   "Enter over an open TOKEN dropdown completes instead of submitting, but
-only when the completion would actually change the text (Zig
-acceptComposerTokenSuggestionForSubmit)."
+only when the completion would actually change the text."
   ;; The slash lane is not this lane: Enter there dispatches the command.
   (let ((suggestion (selected-composer-suggestion model)))
     (when (and suggestion (not (eq :slash suggestion.source))
@@ -616,35 +613,34 @@ acceptComposerTokenSuggestionForSubmit)."
 
 (defun composer-ghost-remainder (model &aux (ta (chat-model-editor model)))
   "The inline dim completion after the cursor: the selected row's remainder,
-only while the caret sits at the end of the text (the Zig
-composerSuggestionList cursor-at-end gate). NIL when nothing completes."
+only while the caret sits at the end of the text. NIL when nothing completes."
   (when (and (plusp (length (editor-value ta)))
              (composer-cursor-at-end-p ta))
     (let ((suggestion (selected-composer-suggestion model)))
       (and suggestion (json-value suggestion.remainder :text)))))
 
 ;;; --- the composer dropdown panel ---------------------------------------------
-;;; The Zig composer dropdown (composer.zig renderDropdownBody): one row
+;;; The composer dropdown: one row
 ;;; shape for the slash and @file lanes, docked BELOW the composer
 ;;; box — the composer lifts and the transcript band yields the rows — on
 ;;; the composer's own content surface with the box's two-column canvas
 ;;; margins. Rows have no selection bar: the completion target always
 ;;; paints in the composer token style (composerMarkerStyle) and selection
 ;;; brightens the description column from muted to the surface foreground.
-;;; The token style is :syntax-command, not the Zig :syntax-builtin: every
+;;; The token style is :syntax-command rather than :syntax-builtin: every
 ;;; bundled theme keeps builtin green while the rest of the palette runs
 ;;; warm (Tungstene: builtin #65a30d against accents #fca864/#fa8b3e), so
 ;;; the green lane read as off-theme chrome. :syntax-command is the warm
 ;;; command-word tone the shell lexer already paints (#fdba74), and a
 ;;; completion target is a command word. A list longer than the window grows
-;;; the Zig scrollbar lane at the rect's right edge, and the panel ends in
+;;; a scrollbar lane at the rect's right edge, and the panel ends in
 ;;; one surface-filled padding row (composer_dropdown_rows = visible + 1).
 
 (defun composer-dropdown-geometry (model)
   "=> (values PANEL-ROWS VISIBLE-COUNT TOTAL-COUNT) for the active
 dropdown, or NIL."
-  ;; PANEL-ROWS counts the visible entries plus the bottom padding row (Zig
-  ;; composer_dropdown_rows = visible + 1), clamped so the transcript band
+  ;; PANEL-ROWS counts the visible entries plus the bottom padding row
+  ;; (visible + 1), clamped so the transcript band
   ;; keeps a row. NIL while no lane matches or while a docked dialog owns the
   ;; bottom of the shell — a dialog outranks the composer for keys, so a stale
   ;; dropdown under it would be chrome without a gesture.
@@ -659,8 +655,7 @@ dropdown, or NIL."
 
 (defun dropdown-label-width (suggestion)
   "Display columns SUGGESTION spends before the detail column: the
-completion target plus the parenthesized alias (Zig
-dropdownLabelWidthForItem)."
+completion target plus the parenthesized alias."
   (+ (text-display-width suggestion.text)
      (if (plusp (length suggestion.alias))
          (+ 2 (text-display-width suggestion.alias) 1)
@@ -694,8 +689,7 @@ the same column."
 columns on its left (the composer's own, COMPOSER-LEFT-MARGIN) and the rest
 of the row on its right — painted with the box's own bg, not the dropdown
 surface — around a DOCKED-PANEL-ROW with no side padding and the 2 + 1 + 2
-scrollbar lane the dropdown reserves (*SCROLLBAR-RESERVED-COLUMNS*, Zig
-dropdownItemWindow + renderDropdownScrollbar)."
+scrollbar lane the dropdown reserves (*SCROLLBAR-RESERVED-COLUMNS*)."
   ;; A description too long for the row ends in `…' at the cut; without this
   ;; it would stop mid-word at the edge.
   (let* ((box (composer-box-width width))
@@ -716,8 +710,8 @@ dropdownItemWindow + renderDropdownScrollbar)."
 
 (defun composer-dropdown-panel-rows (model width bg)
   "The active dropdown's panel rows: the windowed entries plus the bottom
-padding row, all on the composer surface (Zig renderDropdownBody fills the
-whole dropdown rect). NIL while no lane matches or the window has no room."
+padding row, all on the composer surface. NIL while no lane matches or the
+window has no room."
   (multiple-value-bind (panel visible count)
       (composer-dropdown-geometry model)
     (when panel
@@ -745,12 +739,12 @@ whole dropdown rect). NIL while no lane matches or the window has no room."
              ;; The dropdown paints on the composer's content surface —
              ;; :user-block, the tone the box itself flips to once the
              ;; operator types, and a dropdown only exists over typed text
-             ;; (composer.zig composerContentTone) — or NIL under :none.
+             ;; - or NIL under :none.
              (surface (unless (eq (effective-color-profile) :none)
                         (visual-style-bg (style-for-tone :user-block))))
              (bar-p (> count visible))
              ;; The dropdown's bar spans its own window, so the track is
-             ;; also the visible count (Zig dropdownScrollbarThumb).
+             ;; also the visible count.
              ((thumb-top thumb-height) (when bar-p (scrollbar-thumb visible visible count top))))
         (append
          (loop for entry in window
@@ -783,7 +777,7 @@ whole dropdown rect). NIL while no lane matches or the window has no room."
                         :right (dropdown-hotkey-lane model entry hotkey-width)
                         :scrollbar (scrollbar-cell thumb-top thumb-height row)))
          ;; The panel's own bottom padding row: surface fill, no
-         ;; scrollbar cell (Zig draws the bar on the row window only).
+         ;; scrollbar cell (the bar draws on the row window only).
          (list (dropdown-panel-row '() width bg surface margin)))))))
 
 (defun attach-composer-prompt (model text)
@@ -802,7 +796,7 @@ included, which a paste would picture or trim."
         (push (cons id text) (chat-model-pastes model)))))
 
 ;;; --- paste capture and image attachments -------------------------------------
-;;; The Zig attachComposerPaste / attachComposerImage pair: large pastes
+;;; Paste capture and image attachments: large pastes
 ;;; collapse to a [Paste #N] marker re-expanded at submit; Ctrl+V probes the
 ;;; system clipboard for an image and stages it as a pending attachment.
 
@@ -811,8 +805,7 @@ included, which a paste would picture or trim."
 marker with the content stashed for submit-time expansion when large."
   ;; => T when anything landed.
   (when (plusp (length normalized))
-    ;; Past either bound the paste collapses (Zig
-    ;; shouldCollapseComposerPaste).
+    ;; Past either bound the paste collapses.
     (if (or (> (length normalized) *paste-collapse-max-chars*)
             (> (1+ (count #\Newline normalized)) *paste-collapse-max-lines*))
         (let ((id (incf (chat-model-paste-counter model))))
@@ -823,8 +816,7 @@ marker with the content stashed for submit-time expansion when large."
 
 (defun expand-composer-pastes (model prompt)
   "PROMPT with every stored `[Paste #N]` marker replaced by its captured
-content; markers without a store pass through (Zig
-expandComposerPasteMarkers)."
+content; markers without a store pass through."
   ;; A marker matches a store entry only as that entry spells it, so
   ;; `[Paste #03]' is text, not paste 3.
   (ppcre:regex-replace-all "\\[Paste #\\d+\\]" prompt
@@ -912,14 +904,14 @@ or NIL when it names no image type or carries no payload."
 
 (defun read-clipboard-image-base64 ()
   "=> (values MEDIA-TYPE BASE64) for the system clipboard's image, or NIL."
-  ;; Probes the same Wayland/X11 helpers as the Zig readImageCommand,
+  ;; Probes Wayland/X11 clipboard image helpers,
   ;; capturing through `base64` so the payload never transits a character
   ;; decode; a Mac has neither, and answers PNG from its pasteboard; Windows
   ;; answers the type and the payload together, in one PowerShell run.
   #+win32
   (clipboard-image-line (command-output (list (windows-clipboard-image-argv)) :stripped t))
   #-win32
-  (dolist (media-type '("image/png" "image/jpeg" "image/webp" "image/gif")) ; Zig image_media_types
+  (dolist (media-type '("image/png" "image/jpeg" "image/webp" "image/gif")) ; supported image media types
     (when-let (output (command-output
                        #+darwin (and (equal media-type "image/png")
                                      (list (list "osascript" "-l" "JavaScript"
