@@ -1001,14 +1001,34 @@ completed. BODY runs with SID bound."
                                    :session (nle:intern-session "cancel-wrote")
                                    :command-id "cw-cmd" :admitted-turn turn)))))
           (flet ((spawned () (first registry.processes)))
-            (await (:tries 250 :rest 0.02)
-              (and (nlk::cancellation-signal-waiting-threads (nlk::turn-signal turn))
-                   (spawned) (nle::exec-process-preview (spawned))
-                   (search "half-way" (nle::octets-to-text (nle::exec-process-preview (spawned))))))
+            (is (await (:timeout 20 :rest 0.02)
+                  (and (nlk::cancellation-signal-waiting-threads (nlk::turn-signal turn))
+                       (spawned) (nle::exec-process-preview (spawned))
+                       (search "half-way" (nle::octets-to-text (nle::exec-process-preview (spawned)))))) "the call parked, its shell had written half-way")
             (nlk:request-cancel-turn "cancel-wrote" turn-id :operator)
             (is (eq :cancelled (bt2:join-thread worker)))
             (let ((result (first (session-events "cancel-wrote" :type 'nlk:tool-result-event))))
               (is (equal (format nil "half-way~%interrupted by user") (nlk:tool-result-event-result result)) "the shell's lines, then the words"))))))))
+
+(deftest a-turns-cancel-that-kills-the-shell-records-who-stopped-it (with-exec-registry (registry))
+  ;; SH's own waker on the turn's cancel kills its child, and when the
+  ;; evaluation ended on that before the cut call's cleanup stopped it,
+  ;; nothing recorded the stop: the model read a bare `interrupted by user'
+  ;; with none of the shell's lines, and the card no stop (one cancel in ten
+  ;; on a loaded box, 2026-12-16). An evaluation past its yield window has no
+  ;; call left to clean up, so the waker is its only stop, every time.
+  (with-session-store ("cancel-shell")
+    (let* ((turn (nlk:admit-turn "cancel-shell" "cs-cmd" "run it"))
+           (nle::*current-durable-turn* turn))
+      (nle::background-capable-eval "(sh \"echo half-way; sleep 47.2\")" 50)
+      (let ((process (first registry.processes)))
+        (is (await (:timeout 20 :rest 0.02)
+              (and process (nle::exec-process-preview process)
+                   (search "half-way" (nle::octets-to-text (nle::exec-process-preview process))))) "the shell wrote half-way")
+        (nlk:request-cancel-turn "cancel-shell" turn.turn-id :operator)
+        (is (await (:timeout 20 :rest 0.01) (eq :exited (nle::exec-process-status process))) "the cancel ended the evaluation")
+        (is (eq :operator (getf (nle::exec-process-stopped process) :by)) "the operator's stop, recorded")
+        (is (equal (format nil "half-way~%") (nle::exec-stop-shell-tail process)) "what the shell wrote by the stop")))))
 
 (deftest an-interrupted-sh-answers-what-its-child-wrote (with-exec-registry (registry))
   ;; An agent stopped a backgrounded `nodecode add' after four hours and read

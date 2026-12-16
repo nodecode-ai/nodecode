@@ -548,16 +548,14 @@ THUNK's extent has ended."
           (bt2:with-lock-held ((nlk::waker-entry-lock entry))
             (setf (nlk::waker-entry-live entry) nil))))))
 
-(defun exec-stop-process (process &key hard message by reason &aux (thread process.wait-thread))
-  "Abort a background evaluation: by default the BACKGROUND-EVAL-INTERRUPT
-condition injected into its thread; with HARD, thread termination
-(SB-THREAD's abort unwinds past every handler, the guarantee a form that
-swallows the soft interrupt condition forces). BY names who stopped it --
-:OPERATOR from a surface, :TURN when its turn was cancelled for REASON,
-:SHUTDOWN, :MODEL through (eval-interrupt) -- for the card that closes it."
-  ;; MESSAGE, when given, is the value the soft abort exits with in place of
-  ;; the verb's own text. Never under the registry lock (a shutdown holds it
-  ;; here): the stop is one slot, set once.
+(defun exec-record-stop (process &key hard message by reason)
+  "EXEC-STOP-PROCESS without the abort: record BY's stop of PROCESS, for
+REASON and ending in MESSAGE, when PROCESS still runs and nobody stopped it
+first, then call its stop wakers (CALL-WITH-EXEC-STOP-WAKER) -- for a stop
+whose own path ends the evaluation, as SH's waker on its turn's cancel does."
+  ;; Never under the registry lock (a shutdown holds it here): the stop is
+  ;; one slot, set once, so whichever of two stops lands first is the one
+  ;; the card and the model read.
   (let ((wakers nil))
     (bt2:with-lock-held ((exec-process-wakers-lock process))
       (when (and by (null process.stopped) (eq :running process.status))
@@ -567,7 +565,26 @@ swallows the soft interrupt condition forces). BY names who stopped it --
       (when (or process.stopped hard)
         (setf wakers (shiftf (exec-process-wakers process) nil))))
     (dolist (entry wakers)
-      (nlk::run-waker-entry entry)))
+      (nlk::run-waker-entry entry))))
+
+(defun turn-cancel-stop (turn)
+  "TURN's cancel as the stop of an evaluation it cuts, in EXEC-STOP-PROCESS's
+keys: by the operator or by the turn, for the cancel's reason, ending in
+`interrupted by user'."
+  (multiple-value-bind (reason operator-p) (nlk:turn-cancel-cause turn)
+    (list :by (if operator-p :operator :turn) :reason reason
+          :message "interrupted by user")))
+
+(defun exec-stop-process (process &key hard message by reason &aux (thread process.wait-thread))
+  "Abort a background evaluation: by default the BACKGROUND-EVAL-INTERRUPT
+condition injected into its thread; with HARD, thread termination
+(SB-THREAD's abort unwinds past every handler, the guarantee a form that
+swallows the soft interrupt condition forces). BY names who stopped it --
+:OPERATOR from a surface, :TURN when its turn was cancelled for REASON,
+:SHUTDOWN, :MODEL through (eval-interrupt) -- for the card that closes it."
+  ;; MESSAGE, when given, is the value the soft abort exits with in place of
+  ;; the verb's own text.
+  (exec-record-stop process :hard hard :message message :by by :reason reason)
   (if hard
       (when (and thread (bt2:thread-alive-p thread))
         (nlk:terminate-thread-safely thread))
@@ -2111,12 +2128,12 @@ yield-and-background lifecycle."
             ;; row with the cancel's own text. Only this call's
             ;; evaluation: one handed off at an earlier yield window was
             ;; reported to the model as background and stays that way.
+            ;; SH's own waker on the cancel may have ended it first; it
+            ;; records the same stop (SH).
             (when (and ambient-turn
                        (nlk:turn-cancellation-requested-p ambient-turn)
                        (eq :running process.status))
-              (multiple-value-bind (reason operator-p) (nlk:turn-cancel-cause ambient-turn)
-                (exec-stop-process process :message "interrupted by user"
-                                           :by (if operator-p :operator :turn) :reason reason))))))))
+              (apply #'exec-stop-process process (turn-cancel-stop ambient-turn))))))))
 
 (defun ambient-session-directory (&key (turn *current-durable-turn*) present)
   "TURN's session cwd, the evaluating turn's by default; NIL outside a turn or an open store.
@@ -2211,21 +2228,24 @@ with the pid, what tells a process from a later one given its number."
 
 (defun signal-shell-tree (pid &key (grace 0.2))
   "Ask the tree of PID, this image's unreaped (sh ...) child, to exit: SIGTERM
-to each descendant and its group, enumerated before any dies, then to PID and
-its group; after GRACE, SIGKILL to whatever of it is still there. The session
-wrapper (setsid) may fork, and the command then leads a session of its own
-that a signal to PID's group never reaches. A descendant is signalled only
+to PID and its group, then to each descendant and its group, enumerated
+before any dies; after GRACE, SIGKILL to whatever of it is still there. The
+session wrapper (setsid) may fork, and the command then leads a session of
+its own that a signal to PID's group never reaches. PID goes first: `setsid
+-w' that outlives its child reports the death on the command's output
+(`setsid: child N did not exit normally'), which the stopped call's lines
+then carried as the command's own (2026-12-16). A descendant is signalled only
 while its start time is the one enumerated, so a number freed and handed out
 again meanwhile is left alone; PID is unreaped, so its number is still its."
   #+win32 (progn grace (kill-process-tree pid))
   #-(or linux win32)
   (let ((victims (proc-descendants pid)))
     (flet ((hit (signal)
+             (ignore-errors (sb-posix:kill (- pid) signal))
+             (ignore-errors (sb-posix:kill pid signal))
              (dolist (victim victims)
                (ignore-errors (sb-posix:kill (- victim) signal))
-               (ignore-errors (sb-posix:kill victim signal)))
-             (ignore-errors (sb-posix:kill (- pid) signal))
-             (ignore-errors (sb-posix:kill pid signal))))
+               (ignore-errors (sb-posix:kill victim signal)))))
       (hit sb-posix:sigterm)
       (loop with deadline = (+ (get-internal-real-time)
                                (round (* grace internal-time-units-per-second)))
@@ -2240,12 +2260,12 @@ again meanwhile is left alone; PID is unreaped, so its number is still its."
     (labels ((same-p (entry) (eql (cdr entry) (proc-start-ticks (car entry))))
              (running-p (id) (and (pid-live-p id) (not (eql #\Z (proc-state id)))))
              (hit (signal)
+               (ignore-errors (sb-posix:kill (- pid) signal))
+               (ignore-errors (sb-posix:kill pid signal))
                (dolist (entry tree)
                  (when (same-p entry)
                    (ignore-errors (sb-posix:kill (- (car entry)) signal))
-                   (ignore-errors (sb-posix:kill (car entry) signal))))
-               (ignore-errors (sb-posix:kill (- pid) signal))
-               (ignore-errors (sb-posix:kill pid signal))))
+                   (ignore-errors (sb-posix:kill (car entry) signal))))))
       (hit sb-posix:sigterm)
       (loop with deadline = (+ (get-internal-real-time)
                                (round (* grace internal-time-units-per-second)))
@@ -2456,12 +2476,23 @@ after N s] line."
           (when snippet (setf (exec-process-child-pid snippet) pid
                               (exec-process-stalled-ticks snippet) 0))
           (bind (((captured cut)
-                  (let ((kill-tree (lambda () (signal-shell-tree pid))))
+                  (let ((kill-tree (lambda () (signal-shell-tree pid)))
+                        (turn *current-durable-turn*))
                     (nlk::call-with-cancellation-waker
-                     *current-durable-turn*
+                     turn
                      (lambda ()
                        (setf cancelled-by-turn t)
-                       (funcall kill-tree))
+                       ;; In an evaluation the cancel ends it here, before
+                       ;; the cut call's cleanup can stop it, so the stop is
+                       ;; recorded here too: without it the model read a bare
+                       ;; `interrupted by user' for a stopped (sh ...) and its
+                       ;; card no stop, whenever this waker won (one stop in
+                       ;; ten on a loaded box, 2026-12-16). The record calls
+                       ;; the stop waker below, which kills the tree, or that
+                       ;; waker finds the stop on registering and kills it.
+                       (if snippet
+                           (apply #'exec-record-stop snippet (turn-cancel-stop turn))
+                           (funcall kill-tree)))
                      (lambda ()
                        (call-with-exec-stop-waker
                         *current-exec-process*
