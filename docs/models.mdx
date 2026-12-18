@@ -107,7 +107,7 @@ A sign-in never changes your default model. Pick one in `/models`: nodecode, the
 
 | Model | Id | What it is |
 | --- | --- | --- |
-| Cyber v1 | `nodecode-cyber-v1` | The security model. A chat model: 1M context, prompt and output together, and 16K output unless a call asks for more. A session can run on it. |
+| Cyber v1 | `nodecode-cyber-v1` | The security model. A chat model with 1M tokens for prompt and output combined. The output limit defaults to 131,072 tokens. Set `max_tokens` to request less. A session can run on it. |
 | Image v1 | `nodecode-image-v1` | The image model, at `POST /v1/images/generations`. The images come back in the body as `b64_json`, never as URLs. |
 | Decide v1 | `nodecode-decide-v1` | The classifier. It answers named questions about one state as probabilities, never prose. 32K context. |
 
