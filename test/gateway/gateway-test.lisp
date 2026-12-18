@@ -7254,3 +7254,30 @@ scratch runtime directory."
     (is (<= 1 (nle::gateway-pooled-taskmaster-worker-count live-taskmaster) 8) "live gateway grew lazily instead of prestarting 512 workers")
     (is (plusp (nle::gateway-pooled-taskmaster-dispatched live-taskmaster)) "live gateway pooled taskmaster dispatched requests")))
 
+(deftest gateway-pooled-taskmaster-replaces-clack-stock-taskmaster ()
+  ;; Given a gateway configured for 4 workers and 2 queued slots (limits 4/6)
+  ;; When a wrapper around clackup-listening forwards both Clack limits (lower 2/3, then higher 8/12)
+  ;; Then the live gateway still installs GATEWAY-POOLED-TASKMASTER keeping the higher limits
+  (dolist (case '((2 3 4 6)
+                  (8 12 8 12)))
+    (destructuring-bind (clack-t clack-a exp-t exp-a) case
+      (with-gateway-scratch (dir "gw-clack-limits" :store t)
+        (let ((orig #'nle::clackup-listening)
+              (nle::*gateway-max-thread-count* 4)
+              (nle::*gateway-max-accept-headroom* 2))
+          (with-stubbed-fdefinition
+              (nle::clackup-listening (app port &rest args)
+                (apply orig app port :max-thread-count clack-t :max-accept-count clack-a args))
+            (let ((port (nle:start-gateway :port 0 :operator-token "test-token"
+                                           :workspace-captures nil))
+                  (live-taskmaster nle::*gateway-taskmaster*))
+              (is (typep live-taskmaster 'nle::gateway-pooled-taskmaster) "clack-wrapped gateway installed gateway-pooled-taskmaster")
+              (when (typep live-taskmaster 'nle::gateway-pooled-taskmaster)
+                (is (= exp-t (hunchentoot:taskmaster-max-thread-count live-taskmaster)) "gateway kept higher max-thread-count")
+                (is (= exp-a (hunchentoot:taskmaster-max-accept-count live-taskmaster)) "gateway kept higher max-accept-count"))
+              (multiple-value-bind (body status)
+                  (dex:get (format nil "http://127.0.0.1:~d/healthz" port) :keep-alive nil)
+                (declare (ignore body))
+                (is (= 200 status) "clack-wrapped gateway answers /healthz"))
+              (when (typep live-taskmaster 'nle::gateway-pooled-taskmaster)
+                (is (plusp (nle::gateway-pooled-taskmaster-dispatched live-taskmaster)) "pooled taskmaster dispatched live requests")))))))))
