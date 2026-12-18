@@ -123,7 +123,7 @@ Some config keys hold the name of a variable. Nodecode reads the secret from tha
 | `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `PATH`, `HOME` | Copied into the background gateway's unit. |
 | `TMPDIR` | Where an `--ephemeral` store is created. Unset: `/tmp`. Windows: `TEMP`. |
 | `XDG_RUNTIME_DIR` | Linux: how `systemctl --user` finds the user manager. Unset: `/run/user/<uid>`. |
-| `TERM`, `COLORTERM`, `WT_SESSION`, `TERM_PROGRAM` | Colour depth detection. `TERM=dumb` gives no colour. |
+| `TERM`, `COLORTERM`, `WT_SESSION`, `TERM_PROGRAM`, `TERM_PROGRAM_VERSION` | Colour depth detection. `TERM=dumb` gives no colour. |
 | `NO_COLOR` | Any value limits the shell to 16 colours. |
 | `TMUX` | Wraps clipboard sequences for tmux. `TERM=screen...` does the same for screen. |
 | `WAYLAND_DISPLAY`, `DISPLAY` | Linux: a link opens with `xdg-open` only when one is set. |
