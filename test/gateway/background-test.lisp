@@ -1486,3 +1486,99 @@ FAKE-LAUNCHD made from OPTIONS."
       (sb-thread:signal-semaphore hold-out)
       (when t1 (ignore-errors (bt2:join-thread t1)))
       (ignore-errors (hunchentoot:stop acceptor :soft t)))))
+
+(defclass custom-gateway-test-taskmaster (hunchentoot:one-thread-per-connection-taskmaster)
+  ())
+
+(deftest gateway-pooled-taskmaster-merges-stock-limits-with-queue-floor ()
+  ;; Given registered gateway ports and exact stock one-thread-per-connection taskmasters
+  ;; When clack-acceptor is constructed across lower, higher, mixed, and nil-accept stock limits
+  ;; Then each is replaced by gateway-pooled-taskmaster keeping the higher limits with >= 1 queue slot
+  (let ((app (lambda (env)
+               (declare (ignore env))
+               '(200 (:content-type "text/plain") ("ok"))))
+        (prev-tm nle::*gateway-taskmaster*))
+    (unwind-protect
+         (dolist (case '(((4 6) (2 3) (4 6))
+                         ((4 6) (8 12) (8 12))
+                         ((4 6) (2 10) (4 10))
+                         ((4 10) (8 9) (8 10))
+                         ((4 6) (10 nil) (10 11))
+                         ((4 6) (nil nil) (4 6))))
+           (destructuring-bind ((gw-t gw-a) (sup-t sup-a) (exp-t exp-a)) case
+             (let ((port (nle::local-port 0))
+                   (stock (make-instance 'hunchentoot:one-thread-per-connection-taskmaster
+                                         :max-thread-count sup-t
+                                         :max-accept-count sup-a)))
+               (setf nle::*gateway-taskmaster* nil)
+               (nle::register-gateway-pooled-port port gw-t gw-a)
+               (unwind-protect
+                    (let* ((acceptor (make-instance 'clack.handler.hunchentoot::clack-acceptor
+                                                    :app app :address "127.0.0.1" :port port
+                                                    :access-log-destination nil
+                                                    :error-template-directory nil
+                                                    :taskmaster stock))
+                           (installed (hunchentoot::acceptor-taskmaster acceptor)))
+                      (is (typep installed 'nle::gateway-pooled-taskmaster) "exact stock taskmaster on registered port replaced by pool")
+                      (is (eq installed nle::*gateway-taskmaster*) "installed pool recorded in *gateway-taskmaster*")
+                      (is (eq acceptor (hunchentoot:taskmaster-acceptor installed)) "pool acceptor points back to clack-acceptor")
+                      (is (= exp-t (hunchentoot:taskmaster-max-thread-count installed)) "merged max-thread-count keeps the higher limit")
+                      (is (= exp-a (hunchentoot:taskmaster-max-accept-count installed)) "merged max-accept-count keeps higher limit with queue slot"))
+                 (nle::unregister-gateway-pooled-port port)))))
+      (setf nle::*gateway-taskmaster* prev-tm))))
+
+(deftest gateway-pooled-taskmaster-preserves-custom-subclass-and-unrelated-clack ()
+  ;; Given a custom taskmaster subclass on a registered port and unrelated Clack listeners on unregistered ports
+  ;; When acceptors are constructed directly and via clackup-listening with both limits
+  ;; Then custom subclasses and unrelated Clack listeners keep their own taskmasters untouched
+  (let ((app (lambda (env)
+               (declare (ignore env))
+               '(200 (:content-type "text/plain") ("ok"))))
+        (prev-tm nle::*gateway-taskmaster*))
+    (unwind-protect
+         (progn
+           (let ((port (nle::local-port 0))
+                 (custom (make-instance 'custom-gateway-test-taskmaster
+                                        :max-thread-count 2
+                                        :max-accept-count 3)))
+             (setf nle::*gateway-taskmaster* nil)
+             (nle::register-gateway-pooled-port port 4 6)
+             (unwind-protect
+                  (let* ((acceptor (make-instance 'clack.handler.hunchentoot::clack-acceptor
+                                                  :app app :address "127.0.0.1" :port port
+                                                  :access-log-destination nil
+                                                  :error-template-directory nil
+                                                  :taskmaster custom))
+                         (installed (hunchentoot::acceptor-taskmaster acceptor)))
+                    (is (eq installed custom) "custom taskmaster subclass on registered port is left untouched")
+                    (is (null nle::*gateway-taskmaster*) "custom subclass does not populate *gateway-taskmaster*"))
+               (nle::unregister-gateway-pooled-port port)))
+           (let* ((port (nle::local-port 0))
+                  (stock (make-instance 'hunchentoot:one-thread-per-connection-taskmaster
+                                        :max-thread-count 2
+                                        :max-accept-count 3))
+                  (acceptor (make-instance 'clack.handler.hunchentoot::clack-acceptor
+                                           :app app :address "127.0.0.1" :port port
+                                           :access-log-destination nil
+                                           :error-template-directory nil
+                                           :taskmaster stock))
+                  (installed (hunchentoot::acceptor-taskmaster acceptor)))
+             (is (eq installed stock) "unrelated clack-acceptor keeps its stock taskmaster")
+             (is (= 2 (hunchentoot:taskmaster-max-thread-count installed)) "unrelated clack-acceptor keeps max-thread-count")
+             (is (= 3 (hunchentoot:taskmaster-max-accept-count installed)) "unrelated clack-acceptor keeps max-accept-count")
+             (is (null nle::*gateway-taskmaster*) "unrelated clack-acceptor leaves *gateway-taskmaster* untouched"))
+           (let* ((port (nle::local-port 0))
+                  (handler (nle::clackup-listening app port
+                                                   :address "127.0.0.1"
+                                                   :max-thread-count 2
+                                                   :max-accept-count 3)))
+             (unwind-protect
+                  (progn
+                    (is (and (nle::await-listening port)
+                             (nle::await-port port :attempts 200)) "unrelated clackup-listening accepts connections")
+                    (multiple-value-bind (body status)
+                        (dex:get (format nil "http://127.0.0.1:~d/" port) :keep-alive nil)
+                      (is (and (= 200 status) (string= "ok" body)) "unrelated clackup-listening serves requests"))
+                    (is (null nle::*gateway-taskmaster*) "unrelated clackup-listening with both limits leaves *gateway-taskmaster* nil"))
+               (ignore-errors (nle::stop-clack-handler handler)))))
+      (setf nle::*gateway-taskmaster* prev-tm))))

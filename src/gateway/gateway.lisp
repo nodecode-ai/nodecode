@@ -5211,19 +5211,65 @@ organism's log (LOG-SOURCE), never to the *ERROR-OUTPUT* it was made under."
   ;; the gateway's unit.
   (setf (hunchentoot:acceptor-message-log-destination acceptor) sb-sys:*stderr*))
 
+(defun exact-stock-taskmaster-p (taskmaster)
+  "Whether TASKMASTER is an exact HUNCHENTOOT:ONE-THREAD-PER-CONNECTION-TASKMASTER,
+not a subclass."
+  (eq (class-of taskmaster)
+      (find-class 'hunchentoot:one-thread-per-connection-taskmaster)))
+
+(defun replaceable-gateway-taskmaster-p (taskmaster)
+  "Whether TASKMASTER should be replaced by GATEWAY-POOLED-TASKMASTER on a
+registered gateway port: absent (NIL) or an exact stock taskmaster."
+  (or (null taskmaster)
+      (exact-stock-taskmaster-p taskmaster)))
+
+(defun merged-gateway-taskmaster-limits (gateway-limits taskmaster)
+  "Combine GATEWAY-LIMITS (MAX-THREADS . MAX-ACCEPT) with an exact stock
+TASKMASTER's limits, keeping the higher of each with at least one queue slot."
+  (let* ((gw-threads (max 1 (car gateway-limits)))
+         (gw-accept (max (1+ gw-threads) (cdr gateway-limits)))
+         (supplied-threads (and taskmaster
+                                (hunchentoot:taskmaster-max-thread-count taskmaster)))
+         (supplied-accept (and taskmaster
+                               (hunchentoot:taskmaster-max-accept-count taskmaster)))
+         (threads (if (integerp supplied-threads)
+                      (max gw-threads supplied-threads)
+                      gw-threads))
+         (accept (max (1+ threads)
+                      (if (integerp supplied-accept)
+                          (max gw-accept supplied-accept)
+                          gw-accept))))
+    (values threads accept)))
+
+(defun strip-taskmaster-initarg (initargs)
+  "Return INITARGS without any :TASKMASTER keyword pairs."
+  (loop for (key value) on initargs by #'cddr
+        unless (eq key :taskmaster)
+          collect key and collect value))
+
 (defmethod make-instance :around
     ((class (eql (find-class 'clack.handler.hunchentoot::clack-acceptor)))
-     &rest initargs &key port taskmaster &allow-other-keys)
+     &rest initargs &key port (taskmaster nil taskmaster-p) &allow-other-keys)
   "Supply GATEWAY-POOLED-TASKMASTER directly for the gateway's own acceptors so
-Hunchentoot's default-initarg never allocates a discarded stock taskmaster."
-  (let ((limits (and (null taskmaster) (integerp port) (take-gateway-pooled-port port))))
+Hunchentoot's default-initarg never allocates a discarded stock taskmaster, and
+replace an exact stock ONE-THREAD-PER-CONNECTION-TASKMASTER (such as Clack
+constructs when both connection limits are passed) while keeping the higher
+limits and leaving custom subclasses and non-gateway listeners untouched."
+  (let ((limits (and (replaceable-gateway-taskmaster-p taskmaster)
+                     (integerp port)
+                     (take-gateway-pooled-port port))))
     (if limits
-        (let* ((tm (make-gateway-pooled-taskmaster :max-thread-count (car limits)
-                                                   :max-accept-count (cdr limits)))
-               (acceptor (apply #'call-next-method class :taskmaster tm initargs)))
-          (setf (hunchentoot:taskmaster-acceptor tm) acceptor
-                *gateway-taskmaster* tm)
-          acceptor)
+        (multiple-value-bind (max-threads max-accept)
+            (merged-gateway-taskmaster-limits limits taskmaster)
+          (let* ((tm (make-gateway-pooled-taskmaster :max-thread-count max-threads
+                                                     :max-accept-count max-accept))
+                 (forwarded (if taskmaster-p
+                                (strip-taskmaster-initarg initargs)
+                                initargs))
+                 (acceptor (apply #'call-next-method class :taskmaster tm forwarded)))
+            (setf (hunchentoot:taskmaster-acceptor tm) acceptor
+                  *gateway-taskmaster* tm)
+            acceptor))
         (call-next-method))))
 
 (defun drain-request-body (request)
