@@ -457,6 +457,8 @@ repeating `Gateway` when TEXT already starts with the gateway."
               ;; read it, so silence between frames decays into "waiting".
               (let ((verb (getf verdict :activity)))
                 (when (and verb model.turn-in-flight)
+                  (when (and (getf verdict :tool-call) model.active-turn-id)
+                    (note-viewport-hint model :turn model.active-turn-id))
                   (note-turn-activity model verb (getf verdict :kind)))))
             ;; Coalesce live-stream renders onto the frame clock: while
             ;; chrome animates (turn in flight or band rows live) the next

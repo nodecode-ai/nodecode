@@ -758,7 +758,8 @@ other -- beside the mark of what the call does (TOOL-ACTIVITY-VERB's kind)."
   (list :activity (cond ((equal name "eval") "evaluating")
                         ((and (stringp name) (plusp (length name))) (format nil "running ~a" name))
                         (t "running tool"))
-        :kind (nth-value 1 (tool-activity-verb name arguments))))
+        :kind (nth-value 1 (tool-activity-verb name arguments))
+        :tool-call t))
 
 (defun apply-gateway-event (state event)
   "Single replay/live reducer for the sync stream: durable dotted facts and
@@ -772,7 +773,8 @@ so a streamed item and its durable fact are one row, never two."
   ;; :kind KIND) for the frames the live bar names — reasoning deltas think,
   ;; tool fragments and the durable tool-call fact name the running tool, text
   ;; deltas stream, and a tool result returns the bar to waiting on the
-  ;; provider. KIND picks the mark beside the verb (*STATUS-MARKS*).
+  ;; provider. KIND picks the mark beside the verb (*STATUS-MARKS*). Only
+  ;; calls carry :TOOL-CALL, even when their mark is the provider's :WAIT.
   (let* ((st (or state (make-hash-table :test #'equal)))
          (verdict '())
          (event (gateway-event-payload event))

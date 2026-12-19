@@ -21,11 +21,41 @@ verb and its mark read the stamp, (VERB KIND NOW)."
   (show-status model (format nil "Switched to ~:(~a~) viewport" next))
   next)
 
-(defun tool-detail-hint (model)
-  "The live bar's viewport control — `ctrl+o viewport' — under the
-chord MODEL's keymap binds, or NIL when it is unbound."
+(defun tool-detail-key (model)
+  "The first viewport chord in MODEL's keymap, or NIL when unbound."
   (when-let (chord (first (gethash :toggle-viewport (chat-model-keymap model))))
-    (format nil "~(~a~) viewport" (key-chord-label chord))))
+    (string-downcase (key-chord-label chord))))
+
+(defun tool-detail-hint (model)
+  "The verb hover keeps the viewport shortcut after the bar retires it."
+  (when-let (key (tool-detail-key model))
+    (format nil "~a viewport" key)))
+
+(defun note-viewport-hint (model &key turn used)
+  "Offer the shortcut on the profile's first three live tool turns, or
+retire it as soon as the operator uses the chord."
+  ;; Remember turn ids, not calls: reattaching to a turn costs no second
+  ;; hint. Append so another shell cannot overwrite a dismissal.
+  (let ((last (chat-model-viewport-hint-turn model)))
+    (when (and (not (eq last :done))
+               (or used (and turn (not (equal last turn)) (tool-detail-key model))))
+      (let* ((path (home "viewport-hint"))
+             (seen (remove-duplicates (read-json-lines path :test #'stringp) :test #'equal)))
+        (setf (chat-model-viewport-hint-turn model)
+              (cond ((member "used" seen :test #'equal) :done)
+                    (used (ignore-errors (append-json-line path "used")) :done)
+                    ((member turn seen :test #'equal) turn)
+                    ((>= (length seen) 3) :done)
+                    (t (or (ignore-errors (append-json-line path turn)) :done))))))))
+
+(defun viewport-hint-segs (model)
+  "One optional shortcut after Esc, for the live turn that earned it."
+  (let ((turn (chat-model-viewport-hint-turn model)))
+    (when (and (stringp turn) (equal turn (gateway-model-active-turn-id model)))
+      (when-let (key (tool-detail-key model))
+        (list (seg "  ") (seg (format nil " ~a " key) :key-chip)
+              (seg (if (eq :developer (chat-model-tool-detail model))
+                       " less detail" " more detail") :muted))))))
 
 (defun slash-details-op (model args)
   "The /details op: set Developer/Standard viewport mode, or report it."
@@ -239,14 +269,15 @@ attaching to it would paint it."
                                 (list (and status (or (= status 429) (>= status 500))
                                            (list (seg " · " :muted)
                                                  (hover-seg model "/models to switch" (cons :command "models"))))))))))
-           (stop-key (segs)
-             ;; Esc, the fixed stop key, as a filled cap three columns after
-             ;; the bar's own words. Whole or not at all: a bar too narrow
-             ;; for it keeps its own words.
-             (let ((key (list (seg "   ") (seg " esc " :key-chip) (seg " stop" :muted))))
-               (if (<= (+ (segs-display-width segs) (segs-display-width key)) width)
-                   (append segs key)
-                   segs)))
+           (bar-keys (segs)
+             ;; Whole shortcuts only: the bar's words outrank Esc, and Esc
+             ;; outranks the temporary viewport hint.
+             (let* ((stop (list (seg "   ") (seg " esc " :key-chip) (seg " stop" :muted)))
+                    (room (- width (segs-display-width segs) (segs-display-width stop))))
+               (if (minusp room)
+                   segs
+                   (let ((hint (viewport-hint-segs model)))
+                     (append segs stop (and hint (<= (segs-display-width hint) room) hint))))))
            (bar-row (segs)
              ;; Attach ranges to the final string, after clipping/narrowing.
              (let ((painted (clip-segs segs width :mark "…")))
@@ -292,7 +323,7 @@ attaching to it would paint it."
                  ;; Esc stops the turn only while no dialog holds the keys:
                  ;; under one it closes the dialog, and a previewed turn is
                  ;; never this shell's to stop from there.
-                 (funcall (if (or stopping (chat-model-dialog model)) #'identity #'stop-key)
+                 (funcall (if (or stopping (chat-model-dialog model)) #'identity #'bar-keys)
                           (if retry
                               (retry-segs retry verb-seg elapsed-ms elapsed (live-usage-meter-segs model))
                               (bar-segs mark :foreground "" :foreground
