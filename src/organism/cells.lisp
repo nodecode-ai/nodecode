@@ -483,6 +483,10 @@ every definition of NEW-TEXT, BEFORE every definition of OLD-TEXT."
             after
             old)))
 
+;; The default answers 0; a hook (ANNOUNCE-LOADED, the tests) answers the shell
+;; count. Without the declared type SBCL derives the constant 0 from the body
+;; and deletes callers' branches over it.
+(declaim (ftype (function (t t) (values integer &optional)) source-loaded))
 (defun source-loaded (path definitions)
   "This image evaluated DEFINITIONS — ((OPERATOR . LABEL) ...), LABEL a
 DEFINITION-KEY-LABEL — from the Lisp file at PATH, a file of its own trees:
