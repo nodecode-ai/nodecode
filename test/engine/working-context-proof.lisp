@@ -310,6 +310,34 @@ model's reply when given; whatever turn BODY leaves open is finished after it."
       (check (= 1 (count "tool" messages :key (lambda (msg) (gethash "role" msg)) :test #'equal))
              "the call and its result leave together"))))
 
+(defproof chained-proof ("chained" "FIRST ASK")
+  "A second edit keeps the reasoning the first one stripped: byte-identical to the window before it up to its own first change."
+  (answer "FIRST ANSWER" :thinking "EARLY THINKING")
+  (finish)
+  (enter "chained" "SECOND ASK")
+  (pin)
+  (loop for (call text thinking) in '(("big" "BIG DUMP" "THINKING ABOUT BIG") ("small" "SMALL RESULT" "THINKING ABOUT SMALL"))
+        do (answer (format nil "reading ~a" call) :thinking thinking
+                   :call call :args "{\"form\":\"(read)\"}"
+                   :result text))
+  (sync "chained")
+  (let ((big (raw-id "chained" "BIG DUMP"))
+        (small (raw-id "chained" "SMALL RESULT")))
+    (edit-file "chained" (lambda (old) (without-block old (header "chained" big "tool" "eval"))))
+    (sync "chained")
+    (let ((before (wire "chained")))
+      (check (notany (lambda (msg) (search "THINKING ABOUT SMALL" msg)) before)
+             "the first edit's window holds no reasoning from its first change on")
+      (edit-file "chained" (lambda (old) (without-block old (header "chained" small "tool" "eval"))))
+      (sync "chained")
+      (let* ((after (wire "chained"))
+             (messages (nle::compiled-turn-context-messages (view "chained")))
+             (changed (position-if (lambda (json) (search "reading small" json)) before)))
+        (check (= changed (shared-prefix before after))
+               "a second edit is byte-identical up to its own first change")
+        (check (notany (lambda (msg) (equal "THINKING ABOUT BIG" (gethash "reasoning_content" msg))) messages)
+               "reasoning the window before the edit held stripped stays stripped")))))
+
 (defproof by-seq-proof ("by-seq" "FIRST ASK")
   "An edit named by seq: no export read, no file written by hand, the same acceptance a file edit gets."
   (pin)
@@ -492,7 +520,7 @@ model's reply when given; whatever turn BODY leaves open is finished after it."
     (ensure-directories-exist root)
     (nlk:with-cleanup ((uiop:delete-directory-tree root :validate t :if-does-not-exist :ignore))
       (with-database (lambda ()
-                       (edits-proof) (surgical-proof) (by-seq-proof) (relief-proof) (warning-proof) (overflow-proof)
+                       (edits-proof) (surgical-proof) (chained-proof) (by-seq-proof) (relief-proof) (warning-proof) (overflow-proof)
                        (size-and-row-proof) (receipt-failure-proof)))
       (replay-proof (namestring (merge-pathnames "replay.db" root)))
       (list :passed *checks*))))
