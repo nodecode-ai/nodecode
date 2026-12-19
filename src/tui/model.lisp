@@ -121,6 +121,9 @@ for the many bars and rows that paint one run of text in one tone."
    (transcript-preview :initform nil :accessor chat-model-transcript-preview)
    ;; Ctrl+O: Developer or Standard viewport. Live-only, shell-local.
    (tool-detail :initform :standard :accessor chat-model-tool-detail)
+   ;; Turn showing the viewport shortcut, NIL before the first tool, or
+   ;; :DONE once learned or out of hints. Painting never consults the disk.
+   (viewport-hint-turn :initform nil :accessor chat-model-viewport-hint-turn)
    ;; The one clicked-open card, group or thought's expand key, or NIL.
    (expanded-tool-call :initform nil :accessor chat-model-expanded-tool-call)
    ;; The resolved keymap: action keyword -> KEY-CHORD list, defaults

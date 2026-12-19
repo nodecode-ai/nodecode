@@ -187,6 +187,13 @@ is its sequence, its log position and the number its event id carries."
                                      :cursor cursor :admission-state admission
                                      :replay-chunk-index 0 :replay-chunk-final-p t))
 
+(defun feed-turn-event (model turn kind &optional (payload (nlk:json-object)))
+  "Deliver the next live event of TURN to session s, through the shell's consumer."
+  (let* ((seq (1+ (or (nle::gateway-model-last-sequence model) 0)))
+         (frame (fact-frame kind turn :seq seq :payload payload)))
+    (feed-wire model (nlk::encode-projection-event "s" seq "session_stream_event"
+                       (nlk:json-object "frame" frame)))))
+
 (defun subscribe-command (session-ids &key pid)
   "Return a canonical typed subscription command; PID, when given, rides it
 as the shell's process the way SEND-SUBSCRIBE sends it."
@@ -619,6 +626,60 @@ registry however BODY leaves."
                (gethash "turn_id" (gethash "metadata" normalized))))
     (is (equal "exited"
                (nlk:json-value normalized :any "payload" "metadata" "background_shell" "status")))))
+
+(deftest viewport-hint-counts-live-tool-turns-not-calls-or-history ()
+  (with-frame-model (model 100 24 :session-id "s")
+    (let ((call (nlk:json-object "call-id" "c" "tool-name" "eval" "arguments" "(+ 1 2)")))
+      (feed-wire model (resumed-frame (list (fact-frame "turn.started" "past" :seq 1)
+                                            (fact-frame "turn.tool_call_started" "past" :seq 2 :payload call)
+                                            (fact-frame "turn.completed" "past" :seq 3))))
+      (feed-turn-event model "plain" "turn.started")
+      (is (not (search "ctrl+o" (nle::live-status-line model 100))))
+      (feed-turn-event model "plain" "turn.completed")
+      (dolist (turn '("first" "second" "third" "fourth"))
+        (feed-turn-event model turn "turn.started")
+        (is (not (search "ctrl+o" (nle::live-status-line model 100))))
+        (feed-turn-event model turn "turn.tool_call_started" call)
+        (let ((wide (nle::live-status-line model 100))
+              (narrow (nle::live-status-line model 45)))
+          (if (equal turn "fourth")
+              (is-carrying wide (:absent "ctrl+o"))
+              (is-carrying wide " esc  stop   ctrl+o  more detail"))
+          (is-carrying narrow " esc  stop" (:absent "ctrl+o")))
+        (feed-turn-event model turn "turn.tool_result" (nlk:json-object "call-id" "c" "result" "3"))
+        (when (equal turn "third")
+          ;; A second shell joining the third turn still sees the same hint.
+          (setf model (make-frame-model 100 24 :session-id "s"))
+          (feed-wire model (resumed-frame (list (fact-frame "turn.started" turn :seq 1))
+                                          :sequence 1 :admission "active")))
+        (feed-turn-event model turn "turn.tool_call_started" (nlk:json-object "call-id" "d" "tool-name" "eval"))
+        (when (equal turn "third")
+          (is (search "ctrl+o" (nle::live-status-line model 100))))
+        (feed-turn-event model turn "turn.completed")
+        (when (equal turn "second")
+          (setf model (make-frame-model 100 24 :session-id "s")))))
+    (is (search "ctrl+o viewport" (nle::live-status-hint model)))))
+
+(deftest viewport-hint-follows-the-binding-and-retires-on-use ()
+  (with-frame-model (model 100 24 :session-id "s" :tool-detail :developer)
+    (setf (nle::chat-model-keymap model) (nle::resolve-keybinds '((:toggle-viewport . "none"))))
+    (feed-turn-event model "unbound" "turn.started")
+    (feed-turn-event model "unbound" "turn.tool_call_started" (nlk:json-object "call-id" "c" "tool-name" "eval"))
+    (is-carrying (line (nle::live-status-line model 100)) " esc  stop" (:absent "detail"))
+    (feed-turn-event model "unbound" "turn.completed")
+    (setf (nle::chat-model-keymap model) (nle::resolve-keybinds '((:toggle-viewport . "ctrl+g"))))
+    (feed-turn-event model "first" "turn.started")
+    (feed-turn-event model "first" "item_delta"
+                     (nlk:json-object "delta" (nlk:json-object "type" "tool_call" "name" "eval")))
+    (is-carrying (line (nle::live-status-line model 100)) "ctrl+g  less detail" (:absent "ctrl+o"))
+    (press model #\g :mod nlt:+mod-ctrl+)
+    (is (eq :standard (nle::chat-model-tool-detail model)))
+    (is (not (search "ctrl+g" (nle::live-status-line model 100))))
+    (is (search "ctrl+g viewport" (nle::live-status-hint model)))
+    (let ((next (make-frame-model 100 24 :session-id "s")))
+      (feed-turn-event next "next" "turn.started")
+      (feed-turn-event next "next" "turn.tool_call_started" (nlk:json-object "call-id" "c" "tool-name" "eval"))
+      (is (not (search "ctrl+o" (nle::live-status-line next 100)))))))
 
 (deftest gateway-client-replay-arms-esc-cancel-for-adopted-turn (let ((model (detached-shell))
                                                                       (cancels '())))

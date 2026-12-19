@@ -162,6 +162,7 @@ from the ones COLLECT-DURING-WAIT hid inside provider wait."
 
            ;; Switch Developer / Standard viewport (Ctrl+O).
            ((model-key-matches-p model :toggle-viewport key mod)
+            (note-viewport-hint model :used t)
             (toggle-tool-detail model)
             (render-state model))
 
