@@ -7281,3 +7281,103 @@ scratch runtime directory."
                 (is (= 200 status) "clack-wrapped gateway answers /healthz"))
               (when (typep live-taskmaster 'nle::gateway-pooled-taskmaster)
                 (is (plusp (nle::gateway-pooled-taskmaster-dispatched live-taskmaster)) "pooled taskmaster dispatched live requests")))))))))
+
+;;; --- bounded watchdog phases and non-blocking miss diagnostics (#678) ------
+
+(deftest watchdog-bounds-store-lock-wait-and-logs-gc-real-us
+    (with-gateway-scratch (dir "watchdog-lock" :store t))
+  (let* ((beats 0)
+         (held (bt2:make-semaphore))
+         (release (bt2:make-semaphore))
+         (holder (bt2:make-thread
+                  (lambda ()
+                    (bt2:with-recursive-lock-held (nlk::*store-lock*)
+                      (bt2:signal-semaphore held)
+                      (bt2:wait-on-semaphore release :timeout 5)))
+                  :name "test-store-lock-holder")))
+    (unwind-protect
+         (progn
+           (is (bt2:wait-on-semaphore held :timeout 5) "holder acquired *store-lock*")
+           (with-saved-globals ((nle::*gateway-bound-port* 1)
+                                (nle::*gateway-watchdog-progress* (nle::make-watchdog-progress)))
+             (setf (nle::watchdog-progress-completed-at nle::*gateway-watchdog-progress*)
+                   (get-internal-real-time))
+             (with-stubbed-fdefinitions
+                 ((nlk::systemd-watchdog-window () 0.3)
+                  (nlk:http (method url &rest keys)
+                    (declare (ignore method url))
+                    (values (babel:string-to-octets "{\"ok\":true,\"component\":\"gateway\"}")
+                            200 nil nil))
+                  (nlk:systemd-watchdog () (incf beats)))
+               (let* ((started (get-internal-real-time))
+                      (note (with-output-to-string (sb-sys:*stderr*)
+                              (is (null (nle::gateway-watchdog-pulse 0.3)) "held *store-lock* suppresses heartbeat")))
+                      (elapsed (/ (- (get-internal-real-time) started)
+                                  (float internal-time-units-per-second))))
+                 (is (< elapsed 1.0) "lock wait stays bounded by the pulse budget")
+                 (is (= 0 beats) "no heartbeat while *store-lock* is held")
+                 (is (search "gateway-watchdog missed=store-busy " note) "miss line names store-busy")
+                 (is (search "elapsed-us=" note) "miss line records elapsed-us")
+                 (is (search "gc-us=" note) "miss line records gc-us")
+                 (is (search "gc-real-us=" note) "miss line records gc-real-us"))
+               (bt2:signal-semaphore release)
+               (bt2:join-thread holder)
+               (setf holder nil)
+               (setf (nle::watchdog-progress-completed-at nle::*gateway-watchdog-progress*)
+                     (get-internal-real-time))
+               (is (nle::gateway-watchdog-pulse 0.3) "fresh proof succeeds once *store-lock* is released")
+               (is (= 1 beats) "watchdog refreshes on fresh proof"))))
+      (bt2:signal-semaphore release)
+      (when holder (ignore-errors (bt2:join-thread holder))))))
+
+(deftest watchdog-boot-wait-avoids-first-pass-race ()
+  (let* ((progress (nle::make-watchdog-progress))
+         (waker nil))
+    (with-saved-globals ((nle::*gateway-watchdog-progress* progress))
+      (unwind-protect
+           (progn
+             (setf waker (bt2:make-thread
+                          (lambda ()
+                            (sleep 0.02)
+                            (setf (nle::watchdog-progress-completed-at progress)
+                                  (get-internal-real-time))
+                            (bt2:signal-semaphore (nle::watchdog-progress-ready progress)))
+                          :name "test-watchdog-first-pass"))
+             (nle::await-watchdog-first-pass 30)
+             (is (integerp (nle::watchdog-progress-completed-at progress)) "boot wait returns after first pass"))
+        (when waker (ignore-errors (bt2:join-thread waker)))))))
+
+#+linux
+(deftest watchdog-socket-note-never-blocks-full-linux-socket ()
+  (let* ((listener (usocket:socket-listen "127.0.0.1" 0 :element-type '(unsigned-byte 8)))
+         (client (usocket:socket-connect "127.0.0.1" (usocket:get-local-port listener)
+                                         :element-type '(unsigned-byte 8)))
+         (accepted (usocket:socket-accept listener))
+         (socket (usocket:socket accepted))
+         (stream (usocket:socket-stream accepted))
+         (block (make-array 16384 :element-type '(unsigned-byte 8) :initial-element 65))
+         (done (bt2:make-semaphore))
+         (expired nil)
+         (timer nil))
+    (unwind-protect
+         (progn
+           (setf (sb-bsd-sockets:sockopt-receive-buffer (usocket:socket client)) 4096
+                 (sb-bsd-sockets:sockopt-send-buffer socket) 4096
+                 timer (bt2:make-thread
+                        (lambda ()
+                          (unless (bt2:wait-on-semaphore done :timeout 5)
+                            (setf expired t)
+                            (ignore-errors (usocket:socket-close client))))
+                        :name "watchdog-socket-note-guard"))
+           (is (nle::gateway-socket-note stream "hello") "real socket handled")
+           (is (eql 104 (read-byte (usocket:socket-stream client))) "bytes reach a reader")
+           (is (loop repeat 100
+                     thereis (not (plusp (or (ignore-errors
+                                               (sb-bsd-sockets:socket-send socket block nil :dontwait t))
+                                             0)))) "fill the sender without blocking")
+           (dotimes (i 64)
+             (is (nle::gateway-socket-note stream "overflow") "no fallback to blocking stream"))
+           (is (not expired) "diagnostic never waited for a drain"))
+      (bt2:signal-semaphore done)
+      (when timer (ignore-errors (bt2:join-thread timer)))
+      (dolist (s (list client accepted listener)) (ignore-errors (usocket:socket-close s))))))

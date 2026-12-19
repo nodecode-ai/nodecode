@@ -277,7 +277,7 @@ renderer, the program loop.")
    #:note-boot-phase #:note-phase #:await-warm-verification
    ;; Store endpoint publication, and the wait a shell does for it.
    #:collect-during-wait
-   #:gc-run-time #:collection-stats #:with-gc-attribution #:*attribution-label*
+   #:gc-run-time #:gc-real-time #:collection-stats #:with-gc-attribution #:*attribution-label*
    #:gc-attribution-stats #:reset-gc-attribution
    ;; --- around-hooks at named points and around any function (hook.lisp) ---
    #:*hooks* #:hook #:define-hook #:unhook #:call-hooked
