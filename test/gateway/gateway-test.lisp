@@ -4851,6 +4851,34 @@ request."
     (is (equal (first seen) nle::*organism-boot-failure*))
     (is (notany #'nlt:quit-msg-p (nlt::mailbox-drain (nlt::program-mailbox program) :timeout 0)))))
 
+(deftest gateway-client-pre-run-attach (with-temp-directory (dir "early-attach"))
+  ;; The gateway can answer before RUN opens the terminal. Replay alone can
+  ;; mark the shell connected, but only the preceding attach gives it a link.
+  (with-recording-link (link)
+    (let ((shell nil) (released nil))
+      (with-stubbed-fdefinitions
+          ((nle::refresh-session-directory (model) nil)
+           (nle::refresh-gateway-model-facts (model) nil)
+           (nlt:run (program)
+             (setf shell program)
+             (let ((model (nlt::program-model program)))
+               (nle::note-shell-attached program model link
+                                         :build-payload (nlk:json-object "version" (nle::effective-version)))
+               (nle::dispatch-inbound-frame program model (resumed-frame nil :sequence 1)
+                                            :release (lambda () (setf released t)))
+               (is (equal '("set_session_subscriptions") (link-commands link)))
+               (is (null model.ws) "only the loop installs the link")
+               (nle::initialize-chat-model-ui model)
+               (let ((batch (nlt::mailbox-drain (nlt::program-mailbox program) :timeout 0)))
+                 (is (typep (first batch) 'nle::gw-connection-msg))
+                 (is (typep (second batch) 'nle::gw-projection-msg))
+                 (nlt:handle-messages program batch :paint-p nil))
+               (is (nle::gateway-link-open-p model.ws))
+               (is (eql 1 model.last-sequence))
+               (is released))))
+        (nle:run-chat-gateway :session-id "s" :store-path (merge-pathnames "history.db" dir)))
+      (is (null (nlt:send shell (nlt:make-quit-msg))) "no posts after teardown"))))
+
 (deftest a-dead-first-boot-ends-its-shell-through-its-own-quit ()
   ;; The shell's own reconnector ends a shell whose organism died at boot
   ;; before it ever attached, by the quit its loop reads -- what /exit sends
