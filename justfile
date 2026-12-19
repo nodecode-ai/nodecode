@@ -43,7 +43,9 @@ build: cells-pull
 # suite reads the shipped cells' listing, which an empty cells/ fails.
 test: cells-pull
     @set -euo pipefail; {{sbcl}} \
+        --eval '(unless (find-package "QL") (load (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname))))' \
         --eval '(push (truename ".") asdf:*central-registry*)' \
+        --eval '(ql:quickload :nodecode :silent t)' \
         --eval '(asdf:test-system :nodecode)'
 
 # The pages under docs/ that nodecode.ai/docs renders: nav.json names each
@@ -115,7 +117,9 @@ release: cells-pull
     @set -euo pipefail; \
       sbcl --dynamic-space-size 8192 --control-stack-size 8MB --noinform --non-interactive \
         --eval '(require :asdf)' \
+        --eval '(unless (find-package "QL") (load (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname))))' \
         --eval '(push (truename ".") asdf:*central-registry*)' \
+        --eval '(ql:quickload :nodecode :silent t)' \
         --eval '(push (truename "cells/context/") asdf:*central-registry*)' \
         --eval '(asdf:make :nodecode/bin :force (list "nodecode/bin"))'; \
       test -s ./nodecode && test -x ./nodecode || \
