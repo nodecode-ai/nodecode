@@ -186,6 +186,29 @@ them spells the message out."
                            (format nil "docs/~a says ~a environment variables; docs/~a's setup block exports ~a" (file-namestring page) word target (exports target)))))))
       (is (plusp claims) "the docs state a count of environment variables somewhere"))))
 
+(deftest docs-name-the-least-top-up-checkout-takes ()
+  ;; docs/pricing.mdx and docs/models.mdx said a top-up could be 2 after checkout's least became
+  ;; 5 (2026-11-29); nodecode.ai/pricing said 5. Each phrase the docs state a top-up's amount with
+  ;; must name the least checkout at nodecode.ai/account/top-up takes: move this with it.
+  (let ((least 5)
+        (leads '("amount from " "top-up of " "topped up at least "))
+        (claims 0))
+    (dolist (page (uiop:directory-files (asdf:system-relative-pathname "nodecode" "docs/") "*.mdx"))
+      (unless (string= (file-namestring page) "changelog.mdx") ; past releases keep the figure of their day
+        (dolist (line (uiop:split-string (uiop:read-file-string page) :separator '(#\Newline)))
+          (dolist (lead leads)
+            (loop for at = (search lead line) then (search lead line :start2 (1+ at))
+                  while at
+                  do (let* ((from (+ at (length lead)))
+                            (from (if (and (< from (length line)) (find (char line from) "$€")) (1+ from) from))
+                            (end (or (position-if-not #'digit-char-p line :start from) (length line))))
+                       (when (< from end)
+                         (incf claims)
+                         (is (= least (parse-integer line :start from :end end))
+                             (format nil "docs/~a says ~a~a; checkout's least top-up is ~a"
+                                     (file-namestring page) lead (subseq line from end) least)))))))))
+    (is (<= 3 claims) "the docs state the least top-up")))
+
 (deftest help-indexes-verbs-and-topics-and-answers-a-miss-with-the-index ()
   (is-carrying (index (nle:help))
     (dolist (verb nle::*help-verbs*)
