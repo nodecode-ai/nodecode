@@ -1,6 +1,6 @@
 {
   "git": "https://github.com/nodecode-ai/cells",
-  "commit": "f4d1cbf7d2e8377c4cce57a40179509298472fc8",
+  "commit": "ab38ccdbf35543b5636ce6d63d955459c5b2803a",
   "cells": {
     "board": "tools/nodecode-board",
     "channels/discord": "rooms/nodecode-channel-discord",
