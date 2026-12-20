@@ -9,7 +9,7 @@ Nodecode itself is free, under the MIT license, and runs on your own provider ke
 
 ## Topping up
 
-Top up on [Top up](https://nodecode.ai/account/top-up), in euros or dollars, any whole amount from 2. The balance gets the amount you chose. Once your top-ups come to 2 or more, the account can also make a [free key](models.mdx#free-key), which runs Cyber v1 from the Nodecode CLI at no cost.
+Top up on [Top up](https://nodecode.ai/account/top-up), in euros or dollars, any whole amount from 5. The balance gets the amount you chose. Your first top-up also lets the account make a [free key](models.mdx#free-key), which runs Cyber v1 from the Nodecode CLI at no cost.
 
 The amount is before tax. 21% Dutch VAT goes on top when you pay in euros, or when you top up from the European Union in either currency. A business gives its name, and in the EU its VAT number, which the EU's register (VIES) confirms before the checkout opens: a Dutch number pays Dutch VAT on an invoice that names the business, another EU country's number pays none (reverse charge).
 
@@ -39,7 +39,7 @@ A call costs its tokens at the model's price: input the model had cached, the re
 
 These prices hold at every hour, every day.
 
-Cyber v1's context window is 1,048,576 tokens (1M); a longer prompt is refused by the model and costs nothing. A request with more than 262,144 tokens of input pays four times the cached input price for its cached input. A typical call of our own agent, 89K cached and 2.5K new input tokens and 1.3K output, costs about 0.0033 on Cyber v1, so a top-up of 2 pays for about 600 of them.
+Cyber v1's context window is 1,048,576 tokens (1M); a longer prompt is refused by the model and costs nothing. A request with more than 262,144 tokens of input pays four times the cached input price for its cached input. A typical call of our own agent, 89K cached and 2.5K new input tokens and 1.3K output, costs about 0.0033 on Cyber v1, so a top-up of 5 pays for about 1,500 of them.
 
 The cost is taken once the model has answered and shows beside the call under [Usage](https://nodecode.ai/account/usage). The tokens are the model's own count; when the model reports none, they are estimated from the size of the call and its answer, about four bytes a token. A balance held in both currencies is spent in euros first.
 
