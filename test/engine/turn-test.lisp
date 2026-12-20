@@ -119,6 +119,32 @@ them spells the message out."
         ("export CLAUDE_CODE_MAX_CONTEXT_TOKENS=1048576" "and its real window, so no unrecognized-model warning")
         ("export CLAUDE_CODE_AUTO_MODE_SERVER=0" "and asks for no server-side checks, so no held tool call")))))
 
+(deftest every-docs-claude-code-block-names-the-window-and-keeps-the-checks-its-own ()
+  ;; docs/cyber-claude-code.mdx's shell and settings.json blocks lacked the two lines
+  ;; docs/cyber.mdx's block carries, so the page set Claude Code up to stop twice on start.
+  (let ((blocks 0))
+    (dolist (page (uiop:directory-files (asdf:system-relative-pathname "nodecode" "docs/") "*.mdx"))
+      (let ((text (uiop:read-file-string page)) (pos 0))
+        (loop for open = (search "```" text :start2 pos)
+              for close = (and open (search "```" text :start2 (+ open 3)))
+              while close
+              do (let ((code (subseq text open close)))
+                   (setf pos (+ close 3))
+                   (when (search "ANTHROPIC_BASE_URL" code)
+                     (incf blocks)
+                     ;; One line shape for `export K="V"`, `export K=V` and `"K": "V",`.
+                     (let ((lines (mapcar (lambda (line)
+                                            (remove-if (lambda (c) (member c '(#\" #\Space #\,)))
+                                                       (substitute #\= #\: line)))
+                                          (uiop:split-string code :separator '(#\Newline)))))
+                       (dolist (want '("CLAUDE_CODE_MAX_CONTEXT_TOKENS=1048576" "CLAUDE_CODE_AUTO_MODE_SERVER=0"))
+                         (is (find-if (lambda (line)
+                                        (let ((at (search want line :from-end t)))
+                                          (and at (= (+ at (length want)) (length line)))))
+                                      lines)
+                             (format nil "a Claude Code block in docs/~a sets ~a" (file-namestring page) want)))))))))
+    (is (<= 3 blocks) "the Claude Code setup blocks in docs/ are found")))
+
 (deftest docs-pages-name-no-private-source-or-serving-machine ()
   ;; docs/pricing.mdx's source notes, hidden on the site but public in this repository, named
   ;; the private gateway's files, the operators' words and the machine and engine serving Cyber v1.
