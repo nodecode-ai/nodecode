@@ -129,6 +129,37 @@ them spells the message out."
         (dolist (needle '("crates/gate/" "deploy/gate.toml" "web/src/lib/" "web/lib/" "v1se.thom" "peasantry1833" "B200" "--max-model-len"))
           (is (null (search needle text)) (format nil "docs/~a names ~a" (file-namestring page) needle)))))))
 
+(deftest docs-count-of-environment-variables-is-what-the-setup-block-exports ()
+  ;; docs/cyber-claude-code.mdx said five environment variables above a block that exports six,
+  ;; and docs/cyber.mdx's list of agents said five again. A count on a line counts the first
+  ;; shell block of the page that line links to, or of its own page.
+  (let* ((dir (asdf:system-relative-pathname "nodecode" "docs/"))
+         (words '("one" "two" "three" "four" "five" "six" "seven" "eight" "nine" "ten" "eleven" "twelve"))
+         (claims 0))
+    (flet ((exports (page)
+             ;; the first ```sh or ```bash block that exports anything: an install block may come first
+             (let ((lines (mapcar (lambda (line) (string-trim " " line)) (uiop:split-string (uiop:read-file-string (merge-pathnames page dir)) :separator '(#\Newline))))
+                   (inside nil)
+                   (count 0))
+               (dolist (line lines 0)
+                 (cond ((and (not inside) (member line '("```sh" "```bash") :test #'string=)) (setf inside t count 0))
+                       ((and inside (string= line "```")) (if (plusp count) (return count) (setf inside nil)))
+                       ((and inside (uiop:string-prefix-p "export " line)) (incf count)))))))
+      (dolist (page (uiop:directory-files dir "*.mdx"))
+        (dolist (line (uiop:split-string (uiop:read-file-string page) :separator '(#\Newline)))
+          (loop for word in words
+                for n from 1
+                for at = (search (format nil "~a environment variables" word) line :test #'char-equal)
+                when (and at (or (zerop at) (not (alphanumericp (char line (1- at))))))
+                  do (let* ((link (search ".mdx)" line))
+                            (target (if link
+                                        (subseq line (1+ (position #\( line :end link :from-end t)) (+ link 4))
+                                        (file-namestring page))))
+                       (incf claims)
+                       (is (eql n (exports target))
+                           (format nil "docs/~a says ~a environment variables; docs/~a's setup block exports ~a" (file-namestring page) word target (exports target)))))))
+      (is (plusp claims) "the docs state a count of environment variables somewhere"))))
+
 (deftest help-indexes-verbs-and-topics-and-answers-a-miss-with-the-index ()
   (is-carrying (index (nle:help))
     (dolist (verb nle::*help-verbs*)

@@ -1,14 +1,14 @@
 ---
 title: Claude Code with Cyber v1
 rail: Claude Code
-summary: "Running Claude Code natively on Cyber v1 over Anthropic /v1/messages: the five environment variables, prompt cache math, and zero proxy setup."
+summary: "Running Claude Code natively on Cyber v1 over Anthropic /v1/messages: the environment variables, prompt cache math, and zero proxy setup."
 ---
 
 [Claude Code](https://code.claude.com/docs) speaks Anthropic Messages (`/v1/messages`). Cyber v1 implements `/v1/messages` natively at `https://api.nodecode.ai`, so Claude Code calls an [abliterated DeepSeek V4.1 Flash](https://nodecode.ai/abliterated) model directly with no translation proxy, full thinking blocks, and native tool calls.
 
 ## Point Claude Code at Cyber v1
 
-Create an API key on [nodecode.ai/account/keys](https://nodecode.ai/account/keys) and export the five environment variables before launching `claude`:
+Create an API key on [nodecode.ai/account/keys](https://nodecode.ai/account/keys) and export these environment variables before launching `claude`:
 
 ```sh
 export ANTHROPIC_BASE_URL="https://api.nodecode.ai"
