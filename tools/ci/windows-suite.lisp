@@ -159,6 +159,42 @@
               for name = (string-trim (list #\Space #\Tab #\Return #\Newline (code-char #xFEFF)) line)
               when (plusp (length name)) collect (string-upcase name))))))
 
+;;; A test past its timeout is stopped with nothing said of where it stood. So
+;;; before the stop every other live thread is asked, by an interrupt that runs
+;;; in it, for its own backtrace, and the load log keeps them: the test's thread
+;;; shows what it waited on, a gateway worker what held it. A thread that does
+;;; not answer within WAIT seconds is named as such.
+(defun log-thread-backtraces (test &key (wait 3))
+  (let ((lock (sb-thread:make-mutex :name "timeout-backtraces"))
+        (asked '())
+        (traces '()))
+    (dolist (each (sb-thread:list-all-threads))
+      (let ((thread each))
+        (when (and (not (eq thread sb-thread:*current-thread*)) (sb-thread:thread-alive-p thread))
+          (when (ignore-errors
+                 (sb-thread:interrupt-thread
+                  thread
+                  (lambda ()
+                    (let ((text (with-output-to-string (s)
+                                  (let ((*print-length* 8) (*print-level* 4))
+                                    (ignore-errors (sb-debug:print-backtrace :stream s :count 30))))))
+                      (sb-thread:with-mutex (lock) (push (cons thread text) traces)))))
+                 t)
+            (push (cons thread (or (ignore-errors (sb-thread:thread-name thread)) "?")) asked)))))
+    (loop with deadline = (+ (get-internal-real-time) (* wait internal-time-units-per-second))
+          until (or (>= (sb-thread:with-mutex (lock) (length traces)) (length asked))
+                    (> (get-internal-real-time) deadline))
+          do (sleep 0.05))
+    (sb-thread:with-mutex (lock)
+      (lg "TIMEOUT-BACKTRACES ~a: ~d threads, ~d answered" test (length asked) (length traces))
+      (loop for (thread . name) in (reverse asked)
+            for text = (cdr (assoc thread traces))
+            do (if text
+                   (format *load-log* "  thread ~a~%~{    ~a~%~}" name
+                           (uiop:split-string (string-right-trim '(#\Newline) text) :separator '(#\Newline)))
+                   (format *load-log* "  thread ~a: no backtrace within ~ds~%" name wait)))
+      (finish-output *load-log*))))
+
 (let* ((tests (symbol-value (uiop:find-symbol* :*tests* :nodecode.test)))
        (failures (uiop:find-symbol* :*failures* :nodecode.test))
        (slash (position #\/ *shard*))
@@ -199,7 +235,9 @@
                       (sb-thread:join-thread th :timeout timeout :default :timeout)
                       (let ((res (car box))
                             (secs (/ (- (get-internal-real-time) t0) internal-time-units-per-second 1.0)))
-                        (when (eq res :none) (ignore-errors (sb-thread:terminate-thread th)))
+                        (when (eq res :none)
+                          (log-thread-backtraces name)
+                          (ignore-errors (sb-thread:terminate-thread th)))
                         (line name (cond ((eq res :none) "TIMEOUT") (res "FAIL") (t "pass")) secs
                               (if (consp res) (princ-to-string (first res)) "")))))))
     (write-line "SUITE-DONE" out)

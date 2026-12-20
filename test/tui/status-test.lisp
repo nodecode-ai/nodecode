@@ -163,7 +163,14 @@
                ;; Another cell's standing notice may stand on the board too.
                (count "status-board-cell" (nlk:json-array (gethash "payload" board) "notices")
                       :key (lambda (notice) (gethash "key" notice)) :test #'equal)))
-        (is (= 3 (length boards)) "subscribe, quiet change, then clear")
+        (is (= 3 (length boards))
+            ;; A board past the three names what stood on each, so a flake
+            ;; says which notice moved.
+            (format nil "subscribe, quiet change, then clear; got ~d: ~s" (length boards)
+                    (mapcar (lambda (board)
+                              (map 'list (lambda (notice) (gethash "key" notice))
+                                   (nlk:json-array (gethash "payload" board) "notices")))
+                            boards)))
         (is (= 1 (ours (second boards))))
         (is (zerop (ours (third boards)))))
       (is (null (frames-of-type frames "organism.notice")) "no quiet/clear toast"))))
