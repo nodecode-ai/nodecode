@@ -55,6 +55,51 @@
         (is (eq handle inner) "inside a transaction the reader scope keeps the transaction's connection")))))
 
 
+(deftest a-store-reader-closes-once-its-thread-has-ended (with-session-store ("s-reader-ends"))
+  ;; Every provider round keeps its request body through a reader on the
+  ;; turn's own thread (KEEP-REQUEST-BODY). The table held those readers by
+  ;; weak keys: a thread's end dropped the entry and left its connection open,
+  ;; two descriptors a turn, until a gateway up for a day failed its accept
+  ;; with EMFILE and restarted.
+  (let ((closed 0)
+        (opened '()))
+    (flet ((read-on-a-thread ()
+             (let ((reader nil))
+               (sb-thread:join-thread
+                (sb-thread:make-thread
+                 (lambda ()
+                   (nlk::with-store-reader ()
+                     (setf reader nlk::*store-reader*)
+                     (nlk:events :session-id "s-reader-ends" :as :count)))
+                 :name "reader-ends-test"))
+               reader))
+           (store-descriptors ()
+             (let ((name (file-namestring (nlk:store-path nlk::*store*))))
+               (loop for entry in (directory "/proc/self/fd/*" :resolve-symlinks nil)
+                     for link = (ignore-errors (sb-posix:readlink (namestring entry)))
+                     count (and link (search name link))))))
+      (sb-int:encapsulate 'sqlite:disconnect 'reader-ends-test
+                          (lambda (next handle)
+                            (when (member handle opened)
+                              (incf closed))
+                            (funcall next handle)))
+      (nlk:with-cleanup ((sb-int:unencapsulate 'sqlite:disconnect 'reader-ends-test))
+        (let ((before (store-descriptors)))
+          (loop repeat 20
+                do (push (read-on-a-thread) opened))
+          ;; A collection is what let the weak table forget the ended threads.
+          (sb-ext:gc :full t)
+          (let ((last (read-on-a-thread)))
+            (is (= 20 (length (remove-duplicates opened))) "each of the 20 threads read on a connection of its own")
+            (is (= 20 closed)
+                (format nil "the next reader to open closed the 20 of the ended threads: ~d closed" closed))
+            (let ((kept (loop for reader being the hash-values of (nlk::store-readers nlk::*store*) collect reader)))
+              (is (and (member last kept) (notany (lambda (reader) (member reader kept)) opened)) "the table keeps the newest thread's reader and none of the ended ones"))
+            #+linux
+            (is (<= (store-descriptors) (+ before 2))
+                (format nil "the store file holds at most one more connection's descriptors: ~d before, ~d after"
+                        before (store-descriptors)))))))))
+
 (deftest open-store-readonly-reads-alongside-locked-writer (with-session-store ("s-ro"))
   (nlk:record-event "s-ro" "probe" (list :n 42))
   (let* ((writer nlk::*store*)
