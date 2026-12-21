@@ -80,8 +80,16 @@ REQUEST-PAIRS; COMMAND-ID doubles as the correlation id."
 whose request is SESSION_ID plus REQUEST-PAIRS, and return the collected
 frames."
   ;; COMMAND-ID doubles as the correlation id, which is what every navigation
-  ;; here asserts on.
-  (frames-while (ws port :subscribe (list session-id))
+  ;; here asserts on. The result is sent from the worker the navigation runs
+  ;; on, after the head move and any file restore: on a loaded runner that
+  ;; trails the last frame by more than the collect's two-second lull, so
+  ;; the collect waits for that result itself.
+  (frames-while (ws port :subscribe (list session-id)
+                         :until (lambda (frame)
+                                  (and (equal "gateway_turn_command_result" (frame-type frame))
+                                       (equal command-id
+                                              (nlk:json-value frame :string
+                                                              "payload" "result" "command_id")))))
     (send-command ws (apply #'%navigate-command session-id command-id request-pairs))))
 
 (defun %command-result (frames &optional command)
@@ -406,6 +414,22 @@ FRAMES, or of COMMAND's when one is named."
       (is (find-frame frames "session_resync_required"))
       ;; The durable head is the target's parent (edit-and-resubmit shape).
       (is (equal first-turn (nlk:session-head-turn-id "nav"))))))
+
+(deftest checkpoint-navigation-result-outlasts-a-slow-head-move (with-temp-gateway (port))
+  ;; The result is sent from the navigation's worker once the head has moved.
+  ;; A move slower than the collect's two-second lull -- a loaded Windows
+  ;; runner took twelve seconds -- still reaches the client: the collect ended
+  ;; on the lull before the result came, and the test read no result at all.
+  (with-seeded-turns ("nav-slow" '("one" "two") first-turn second-turn)
+    (with-stubbed-fdefinition (nle::move-session-head-durably (&rest args)
+                               (sleep 2.5)
+                               (apply original args))
+      (is-present (result (%command-result (%navigate-frames port "nav-slow" "nav-slow-1"
+                                                             "target_turn_id" second-turn
+                                                             "boundary" "user_message")))
+          "a slow navigation's result still arrives"
+          (is (equal "accepted" (gethash "status" result)))))
+    (is (equal first-turn (nlk:session-head-turn-id "nav-slow")))))
 
 (deftest checkpoint-navigate-refusals (with-temp-gateway (port))
   (seed-user-inputs "nav-r" '("one"))
