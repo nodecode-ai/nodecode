@@ -107,13 +107,16 @@ initializes its terminal widgets."
     (is (null (index)) "nor /index in the catalog")))
 
 (defun ws-collect-frames (url &key (timeout 2) send-commands subscribe pid headers
-                                   (token "test-token") await-subscription)
+                                   (token "test-token") await-subscription until
+                                   (until-seconds 30))
   "Open a WS client to URL, its upgrade carrying HEADERS and its connect TOKEN,
 subscribe it to SUBSCRIBE (SUBSCRIBE-COMMAND's list, PID its pid) and call
 SEND-COMMANDS with it when given -- with AWAIT-SUBSCRIPTION, once the gateway
 holds the subscription -- collect every frame until no frame arrives within
 TIMEOUT seconds, and return the list of parsed JSON hash-tables in arrival
-order."
+order. With UNTIL, a predicate of one frame, no lull ends the collect
+before a frame UNTIL answers true for has arrived, waited for up to
+UNTIL-SECONDS; after it, the TIMEOUT lull ends it as before."
   (let ((inbox (sb-concurrency:make-mailbox :name "frames"))
         (ws (wsd:make-client url :additional-headers headers))
         (commands-sent nil))
@@ -148,23 +151,36 @@ order."
     ;; Start the connection in a thread so we can drive it from here.
     (let* ((conn-thread
              (nlk:spawn "ws-collect-frames" (ignore-errors (wsd:start-connection ws))))
-           ;; Drain frames until TIMEOUT with no new arrival.
-           (frames (loop for frame = (sb-concurrency:receive-message inbox :timeout timeout)
-                         while frame collect frame)))
+           ;; Drain frames until TIMEOUT with no new arrival. With UNTIL, no
+           ;; lull ends the drain before the frame it waits for: an answer a
+           ;; worker thread sends can trail the last frame by more than any
+           ;; lull a loaded runner keeps to.
+           (deadline (+ (get-internal-real-time)
+                        (* until-seconds internal-time-units-per-second)))
+           (frames (loop with awaited = until
+                         for frame = (sb-concurrency:receive-message
+                                      inbox :timeout (if awaited
+                                                         (max 0 (/ (- deadline (get-internal-real-time))
+                                                                   internal-time-units-per-second))
+                                                         timeout))
+                         while frame collect frame
+                         when (and awaited (funcall awaited frame)) do (setf awaited nil))))
       ;; Severed, as a shell hangs up: a close from here waited out the two
       ;; seconds its reader's kill is bounded by, in every test that collects.
       (ignore-errors (nlk:sever-websocket ws :grace-seconds 1))
       (ignore-errors (bt2:join-thread conn-thread))
       (nconc frames (sb-concurrency:receive-pending-messages inbox)))))
 
-(defmacro frames-while ((ws port &key (timeout 2) subscribe pid await-subscription)
+(defmacro frames-while ((ws port &key (timeout 2) subscribe pid await-subscription until)
                         &body body)
   "Every frame one client of PORT's gateway sees while BODY, with WS bound
 to the client, drives it after the handshake — WS-COLLECT-FRAMES with the
 URL and the sender's lambda spelled once. A BODY that publishes in-process
-rather than on WS asks AWAIT-SUBSCRIPTION, or it races the subscribe."
+rather than on WS asks AWAIT-SUBSCRIPTION, or it races the subscribe; one
+whose answer comes from a worker names that answer's frame with UNTIL."
   `(ws-collect-frames (format nil "ws://127.0.0.1:~d/gateway" ,port) :timeout ,timeout
                       :subscribe ,subscribe :pid ,pid :await-subscription ,await-subscription
+                      :until ,until
                       :send-commands (lambda (,ws) (declare (ignorable ,ws)) ,@body)))
 
 (defun feed-wire (model wire)
