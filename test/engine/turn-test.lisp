@@ -222,6 +222,24 @@ them spells the message out."
     (is (and section (search (format nil "adds ~a% of its amount before VAT" match) section))
         (format nil "docs/pricing.mdx's auto top-up section names the ~a% match each charge adds" match))))
 
+(deftest docs-cyber-refusal-figures-name-the-1017-run-they-measured ()
+  ;; Cyber v1 has served DeepSeek V4.1 Flash 1214 since 2026-12-14, but every refusal and drift
+  ;; figure the site publishes was measured on Flash 1017: 1/100 vs 92/100 and KL 0.136 from the
+  ;; 1017 model card, 0/100 vs 94/100 from the paired run of 2026-12-06. A docs line that prints one
+  ;; says so. Move this when a run on the served checkpoint is published.
+  (let ((figures '("1/100" "92/100" "0/100" "94/100" "0.136"))
+        (prints 0))
+    (dolist (page (uiop:directory-files (asdf:system-relative-pathname "nodecode" "docs/") "*.mdx"))
+      (unless (string= (file-namestring page) "changelog.mdx")
+        (loop for line in (uiop:split-string (uiop:read-file-string page) :separator '(#\Newline))
+              for n from 1
+              when (some (lambda (f) (search f line)) figures)
+                do (incf prints)
+                   (is (search "1017" line)
+                       (format nil "docs/~a:~a prints a refusal or drift figure without naming Flash 1017"
+                               (file-namestring page) n)))))
+    (is (<= 1 prints) "the docs print the figures")))
+
 (deftest help-indexes-verbs-and-topics-and-answers-a-miss-with-the-index ()
   (is-carrying (index (nle:help))
     (dolist (verb nle::*help-verbs*)
