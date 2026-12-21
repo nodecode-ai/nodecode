@@ -1275,6 +1275,23 @@ without the wait."
     (sb-thread:join-thread (bt2:thread-native-thread thread)
                            :default :timeout :timeout seconds)))
 
+(defun %join-bounded-past-gc (thread seconds)
+  "THREAD's value, or :TIMEOUT when it is still running after SECONDS of time
+it could run in: a collection stops every thread, so the time one takes is
+added to the bound rather than spent from it."
+  ;; A bound read off the wall clock alone lapses on a thread that was never
+  ;; stuck, only stopped: a loaded runner's full collection can stop the
+  ;; world for most of a second, and the joiner, woken past its deadline
+  ;; when the world starts again, wins the race to run first.
+  (let ((collected sb-ext:*gc-real-time*))
+    (loop
+      (let ((value (%join-bounded thread seconds))
+            (stopped (- sb-ext:*gc-real-time* collected)))
+        (when (or (not (bt2:thread-alive-p thread)) (not (plusp stopped)))
+          (return value))
+        (incf collected stopped)
+        (setf seconds (/ stopped internal-time-units-per-second))))))
+
 (defun %feed (out text)
   "Write TEXT down OUT and close it, so a child reading its stdin to the end
 sees the end; a child that stopped reading first is not an error here."

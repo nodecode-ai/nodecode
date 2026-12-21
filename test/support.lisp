@@ -445,6 +445,14 @@ order is the restore order whatever happens in between."
   (reduce (lambda (stub inner) `(with-stubbed-fdefinition ,stub ,inner)) stubs
           :from-end t :initial-value `(progn ,@body)))
 
+(defun collect-for (seconds)
+  "Collect the whole heap, again and again, until collections have stopped
+every thread for SECONDS in all. => :COLLECTED."
+  (let ((from sb-ext:*gc-real-time*))
+    (loop until (> (- sb-ext:*gc-real-time* from) (* seconds internal-time-units-per-second))
+          do (sb-ext:gc :full t))
+    :collected))
+
 (defun local-noon-unix ()
   "Noon today on this box's own clock, as Unix seconds."
   (multiple-value-bind (second minute hour date month year) (get-decoded-time)
