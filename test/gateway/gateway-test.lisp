@@ -1607,8 +1607,9 @@ it is still open SECONDS later."
 
 (deftest a-socket-link-hung-up-waits-for-a-reader-collections-stopped (with-temp-gateway (port))
   ;; Given a shell's socket to its gateway whose :close handler, on the
-  ;; reader, runs into more than the hang-up's second of collections, which
-  ;; stop every thread and the hang-up's own,
+  ;; reader, runs into more than the hang-up's second of collections once
+  ;; the hang-up waits on it -- they stop every thread, the hang-up's own --
+  ;; and has a little work left after them,
   ;; When another thread hangs it up,
   ;; Then the hang-up still returns once the reader has ended. Its bound read
   ;; off the wall clock lapsed under the collections instead, and the hang-up
@@ -1621,7 +1622,9 @@ it is still open SECONDS later."
                           (declare (ignore message))
                           (bt2:signal-semaphore challenged)))
     (wsd:on :close ws (lambda (&key &allow-other-keys)
+                        (sleep 0.1)
                         (collect-for 1.2)
+                        (sleep 0.2)
                         (setf handled t)))
     (wsd:start-connection ws)
     (is (bt2:wait-on-semaphore challenged :timeout 5) "the gateway challenges the link")

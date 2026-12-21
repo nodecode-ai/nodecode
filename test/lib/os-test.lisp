@@ -1579,14 +1579,14 @@ VMADDR."
 
 (deftest a-join-bounded-past-collections-waits-out-the-time-they-stopped-it ()
   ;; Given a thread whose work is a second of collections, which stop every
-  ;; thread, the joiner too,
-  ;; When it is joined bounded at a quarter second of the time it could run in,
+  ;; thread, the joiner too, and a tenth of a second after them,
+  ;; When it is joined bounded at half a second of the time it could run in,
   ;; Then the join answers its value, the bound grown by every collection,
   ;; while a thread that is simply slow is still cut at its bound. Counted on
   ;; the wall clock, the first join lapsed under the collections and answered
   ;; :TIMEOUT for a thread that was never stuck.
-  (let ((collector (bt2:make-thread (lambda () (collect-for 1)) :name "collector")))
-    (is (eq :collected (nlk::%join-bounded-past-gc collector 0.25)) "a join past collections answers the thread's value")
+  (let ((collector (bt2:make-thread (lambda () (prog1 (collect-for 1) (sleep 0.1))) :name "collector")))
+    (is (eq :collected (nlk::%join-bounded-past-gc collector 0.5)) "a join past collections answers the thread's value")
     (is (not (bt2:thread-alive-p collector)) "and returns once the thread has ended"))
   (let* ((sleeper (bt2:make-thread (lambda () (sleep 3) :slept) :name "sleeper"))
          (began (get-internal-real-time))
