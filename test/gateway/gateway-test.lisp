@@ -7135,6 +7135,7 @@ scratch runtime directory."
            (nle::gateway-health-exchange (port seconds &optional taskmaster)
              (incf http-calls)
              (is (eql 1 port) "health asks the gateway's own bound port")
+             (when (eq mode :deadline) (error 'sb-sys:deadline-timeout :seconds seconds))
              (if (eq mode :error) (error "probe failed")
                  (values (babel:string-to-octets
                           (case mode
@@ -7169,7 +7170,7 @@ scratch runtime directory."
                                          (get-internal-real-time))
                                    0)
           (is (null (nle::gateway-watchdog-pulse .03)) "late store success cannot revive an expired pass"))
-        (dolist (failure '(:status :body :trailing :malformed :clipped :error))
+        (dolist (failure '(:status :body :trailing :malformed :clipped :error :deadline))
           (setf mode failure (nle::watchdog-progress-http-failed nle::*gateway-watchdog-progress*) nil)
           (is (null (nle::gateway-watchdog-pulse)) "failed HTTP suppresses the beat")
           (is (nle::watchdog-progress-http-failed nle::*gateway-watchdog-progress*) "failure is latched")
@@ -7178,6 +7179,25 @@ scratch runtime directory."
             (is (null (nle::gateway-watchdog-pulse)) "a later call cannot revive this listener")
             (is (= before http-calls) "no accumulating requests after a failed probe")))
         (is (= 2 beats) "only the two newly completed healthy passes refreshed the watchdog")))))
+
+;; A parked socket read on Windows does not observe SBCL's fd deadline.
+#-win32
+(deftest a-silent-listener-costs-the-serving-watchdog-a-beat-not-its-thread ()
+  ;; Given a listener whose backlog takes the connection but never answers,
+  ;; when the health exchange reaches its deadline,
+  ;; then the pulse latches failure without beating or unwinding its caller.
+  (multiple-value-bind (listener port) (silent-listener)
+    (unwind-protect
+         (let ((beats 0) (progress (nle::make-watchdog-progress :completed-at (get-internal-real-time))))
+           (with-saved-globals ((nle::*gateway-bound-port* port)
+                                (nle::*gateway-taskmaster* nil)
+                                (nle::*gateway-watchdog-progress* progress))
+             (with-stubbed-fdefinition (nlk:systemd-watchdog () (incf beats))
+               (is (null (handler-case (nle::gateway-watchdog-pulse 0.45)
+                           (sb-sys:deadline-timeout () :escaped))) "the deadline does not escape the pulse")
+               (is (nle::watchdog-progress-http-failed progress) "the failed exchange is latched")
+               (is (zerop beats) "a silent listener does not refresh the watchdog"))))
+      (usocket:socket-close listener))))
 
 ;;; 2026-12-05 and 2026-12-10: shells returning to a restarted gateway
 ;;; held every connection worker. The watchdog's own /healthz went through the
@@ -7194,6 +7214,12 @@ scratch runtime directory."
         (with-stubbed-fdefinition (nlk:systemd-watchdog () (incf beats))
           (unwind-protect
                (progn
+                 ;; The boot probe also uses the one worker. Let it finish first.
+                 (when nle::*gateway-acceptance-probe*
+                   (is (not (eq :timeout (nlk::%join-bounded nle::*gateway-acceptance-probe* 5))) "the boot probe finishes"))
+                 (is (await (:tries 50)
+                            (and (zerop (nle::gateway-pooled-taskmaster-active taskmaster))
+                                 (zerop (nle::gateway-pooled-taskmaster-queued taskmaster)))) "the pool is idle before the clients connect")
                  ;; A client that connects and says nothing holds its worker for the read timeout.
                  (push (usocket:socket-connect "127.0.0.1" port) held)
                  (is (await (:tries 50) (= 1 (nle::gateway-pooled-taskmaster-active taskmaster))) "one client holds the only worker")

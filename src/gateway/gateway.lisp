@@ -1873,7 +1873,8 @@ watcher pass prove live. A native store wait is bounded by the external watchdog
         ;; exchange itself (GATEWAY-HEALTH-EXCHANGE), so clients that hold every
         ;; worker cannot make a serving gateway look dead.
         ;; One failed request latches unhealthy: do not pile up stuck workers.
-        (unless (ignore-errors
+        ;; The exchange's deadline signals a SERIOUS-CONDITION, not an ERROR.
+        (unless (with-handlers (((or error sb-sys:deadline-timeout) () nil))
                   (multiple-value-bind (body status headers clipped)
                       (gateway-health-exchange *gateway-bound-port* budget)
                     (declare (ignore headers))
