@@ -209,6 +209,19 @@ them spells the message out."
                                      (file-namestring page) lead (subseq line from end) least)))))))))
     (is (<= 3 claims) "the docs state the least top-up")))
 
+(deftest docs-auto-top-up-names-the-match-each-charge-adds ()
+  ;; Since 2026-12-09 every charge auto top-up makes adds a 5% match before VAT (nodecode.ai's
+  ;; terms, version 2026-12-09; the Top up room says it), but docs/pricing.mdx's auto top-up
+  ;; section, written 2026-11-09, never said so. Move this with the match.
+  (let* ((match 5)
+         (page (uiop:read-file-string (asdf:system-relative-pathname "nodecode" "docs/pricing.mdx")))
+         (from (search "## Auto top-up" page))
+         (end (and from (search (format nil "~%## ") page :start2 (1+ from))))
+         (section (and from (subseq page from end))))
+    (is section "docs/pricing.mdx has an auto top-up section")
+    (is (and section (search (format nil "adds ~a% of its amount before VAT" match) section))
+        (format nil "docs/pricing.mdx's auto top-up section names the ~a% match each charge adds" match))))
+
 (deftest help-indexes-verbs-and-topics-and-answers-a-miss-with-the-index ()
   (is-carrying (index (nle:help))
     (dolist (verb nle::*help-verbs*)
