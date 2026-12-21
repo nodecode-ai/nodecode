@@ -1605,6 +1605,35 @@ it is still open SECONDS later."
       (is handled "the link's :close handler ran to its end before the hang-up returned")
       (is (not (bt2:thread-alive-p reader)) "the link's reader ended before the hang-up returned"))))
 
+(deftest a-socket-link-hung-up-waits-for-a-reader-collections-stopped (with-temp-gateway (port))
+  ;; Given a shell's socket to its gateway whose :close handler, on the
+  ;; reader, runs into more than the hang-up's second of collections once
+  ;; the hang-up waits on it -- they stop every thread, the hang-up's own --
+  ;; and has a little work left after them,
+  ;; When another thread hangs it up,
+  ;; Then the hang-up still returns once the reader has ended. Its bound read
+  ;; off the wall clock lapsed under the collections instead, and the hang-up
+  ;; returned with the reader alive: on a loaded Windows runner a full
+  ;; collection did that to the test above, one run in a hundred.
+  (let ((ws (nle::gateway-client port "test-token"))
+        (challenged (bt2:make-semaphore :name "challenged"))
+        (handled nil))
+    (wsd:on :message ws (lambda (message)
+                          (declare (ignore message))
+                          (bt2:signal-semaphore challenged)))
+    (wsd:on :close ws (lambda (&key &allow-other-keys)
+                        (sleep 0.1)
+                        (collect-for 1.2)
+                        (sleep 0.2)
+                        (setf handled t)))
+    (wsd:start-connection ws)
+    (is (bt2:wait-on-semaphore challenged :timeout 5) "the gateway challenges the link")
+    (let ((reader (websocket-driver.ws.client::read-thread ws)))
+      (sleep 0.05)
+      (nle::gateway-link-close ws)
+      (is handled "the link's :close handler ran to its end before the hang-up returned")
+      (is (not (bt2:thread-alive-p reader)) "the link's reader ended before the hang-up returned"))))
+
 (deftest a-route-answers-its-path-and-the-gateways-own-routes-win (with-temp-gateway (port))
   (flet ((text (path)
            (multiple-value-bind (body status) (nlk:http :get (format nil "http://127.0.0.1:~d~a" port path))
