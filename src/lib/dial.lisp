@@ -158,6 +158,28 @@ when the handshake does not answer -- an error, a deadline, an interrupt."
 (when-let (backend (find-package "DEXADOR.BACKEND.USOCKET"))
   (encapsulate-afresh (find-symbol "MAKE-SSL-STREAM" backend) 'close-unless-secured #'close-unless-secured))
 
+;;; --- a TLS close that fails still lets its socket go ---------------------------
+;;; cl+ssl's CLOSE flushes, sends close_notify (SSL_shutdown), and only then
+;;; frees the session and closes the socket under it. When the flush or the
+;;; shutdown signalled, the free and the socket's close never ran: the socket
+;;; stayed open with nothing referring to it, a descriptor until exit, and no
+;;; collection closes it. Every severed wss took that path: SEVER-WEBSOCKET
+;;; shuts the socket down, the reader's close then fails its SSL_shutdown
+;;; (`shutdown while in init'), and websocket-driver ignores the error: a
+;;; channel's platform socket at each reconnect, a provider's line. The
+;;; long-running gateways on one box held 8 to 169 such sockets each
+;;; (2026-12-22).
+(defmethod close :around ((stream cl+ssl::ssl-stream) &key abort)
+  "CL+SSL's CLOSE of STREAM, with its session freed and its socket closed
+even when the polite close -- the flush, the close_notify -- signals or is cut
+short; what it signalled still reaches the caller."
+  (if abort
+      (call-next-method)
+      (let ((released nil))
+        (unwind-protect (multiple-value-prog1 (call-next-method) (setf released t))
+          (unless released
+            (ignore-errors (call-next-method stream :abort t)))))))
+
 ;;; --- one client TLS context ---------------------------------------------------
 ;;; dexador makes a context for every HTTPS connection it opens, and a
 ;;; context's :DEFAULT verify location is the system's whole CA bundle parsed
