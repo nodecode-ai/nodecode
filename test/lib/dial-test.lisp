@@ -340,6 +340,55 @@ reset within 5 s, :STILL-OPEN when not; the client."
     (is (eq :failed outcome) "TLS fails against a peer that speaks plain HTTP")
     (is (eq :closed peer) "the client's socket closed with its handshake")))
 
+(defun serve-one-wss-upgrade (listener done)
+  "Take one TLS connection on LISTENER, answer its WebSocket upgrade, then
+hold the connection open until DONE is signalled."
+  (let ((peer (usocket:socket-accept listener :element-type '(unsigned-byte 8))))
+    (nlk:with-cleanup ((usocket:socket-close peer))
+      (let* ((tls (cl+ssl:make-ssl-server-stream
+                   (usocket:socket-stream peer)
+                   :certificate (uiop:native-namestring (asdf:system-relative-pathname :nodecode "test/engine/loopback-ca.pem"))
+                   :key (uiop:native-namestring (asdf:system-relative-pathname :nodecode "test/engine/loopback-ca-key.pem"))))
+             (head (with-output-to-string (out)
+                     (loop with tail = 0 for octet = (read-byte tls nil)
+                           while octet
+                           do (write-char (code-char octet) out)
+                              (setf tail (logand #xFFFFFFFF (logior (ash tail 8) octet)))
+                           until (= tail #x0D0A0D0A))))
+             (key (nth-value 1 (ppcre:scan-to-strings "(?im)^sec-websocket-key:\\s*(\\S+)" head))))
+        (write-sequence (sb-ext:string-to-octets
+                         (crlf-lines "HTTP/1.1 101 Switching Protocols" "Upgrade: websocket" "Connection: Upgrade"
+                                     (format nil "Sec-WebSocket-Accept: ~a" (websocket-driver.util::generate-accept (aref key 0))) "")
+                         :external-format :latin-1)
+                        tls)
+        (finish-output tls)
+        (bt2:wait-on-semaphore done :timeout 10)))))
+
+(deftest a-severed-wss-client-closes-its-socket ()
+  ;; SEVER-WEBSOCKET shuts the socket down under the parked reader, and the
+  ;; reader's own close then fails its TLS close_notify. cl+ssl freed the
+  ;; session and closed the socket only after that shutdown answered, so the
+  ;; socket stayed open with nothing referring to it: a gateway lost one
+  ;; descriptor per Discord reconnect until its 1,024 ran out (2026-12-22).
+  (let* ((listener (usocket:socket-listen "127.0.0.1" 0 :reuse-address t :element-type '(unsigned-byte 8)))
+         (done (bt2:make-semaphore :name "wss peer may go"))
+         (peer (nlk:spawn "a wss peer that holds"
+                 (nlk:with-handlers ((error () nil))
+                   (serve-one-wss-upgrade listener done)))))
+    (nlk:with-cleanup ((bt2:signal-semaphore done)
+                       (bt2:join-thread peer)
+                       (usocket:socket-close listener))
+      (let ((ws (wsd:make-client (format nil "wss://127.0.0.1:~d/" (usocket:get-local-port listener)))))
+        (wsd:start-connection ws :verify nil)
+        (let* ((stream (wsd:socket ws))
+               (socket (cl+ssl::ssl-stream-socket stream)))
+          (nlk:with-cleanup ((ignore-errors (close socket :abort t)))
+            (is (eq :open (wsd:ready-state ws)) "the handshake opens the connection")
+            (nlk:sever-websocket ws :grace-seconds 3)
+            (is (eq :closed (wsd:ready-state ws)) "the reader closed the connection on itself")
+            (is (null (cl+ssl::ssl-stream-handle stream)) "its TLS session is freed")
+            (is (not (open-stream-p socket)) "and the socket under it is closed, not left open")))))))
+
 ;;; A peer that holds its listening socket and answers nothing -- a frozen
 ;;; gateway -- still has the kernel complete the connect, so a handshake
 ;;; with no bound of its own read for ever (2026-12-02).
