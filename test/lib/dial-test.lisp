@@ -295,6 +295,51 @@ LISTEN-HOST took, both closed on the way out."
         (bt2:join-thread peer)
         (is (eq :unspecified cl+ssl::*ssl-check-verify-p*) "and cl+ssl's check flag is as it was")))))
 
+;;; A handshake that fails after its connect -- an answer that is no upgrade,
+;;; a TLS failure -- left its socket open: websocket-driver's close, for a
+;;; client still :CONNECTING, closes nothing, and no collection does either.
+
+(defun handshake-against-a-refusing-peer (scheme answer)
+  "Dial a fresh loopback peer as SCHEME (\"ws\" or \"wss\"), the peer writing
+ANSWER and then reading until the client lets go. => the handshake's outcome
+(:CONNECTED or :FAILED); :CLOSED when the peer read the client's close or a
+reset within 5 s, :STILL-OPEN when not; the client."
+  (let ((listener (usocket:socket-listen "127.0.0.1" 0 :reuse-address t :element-type '(unsigned-byte 8))))
+    (nlk:with-cleanup ((usocket:socket-close listener))
+      (let* ((client (wsd:make-client (format nil "~a://127.0.0.1:~d/" scheme (usocket:get-local-port listener))))
+             (outcome (list :waiting))
+             (dialer (bt2:make-thread (lambda () (setf (car outcome) (handler-case (progn (wsd:start-connection client) :connected) (error () :failed))))
+                                      :name "handshake to a refusing peer"))
+             (peer (usocket:socket-accept listener :element-type '(unsigned-byte 8))))
+        (nlk:with-cleanup ((usocket:socket-close peer))
+          (let ((stream (usocket:socket-stream peer)))
+            (write-sequence (sb-ext:string-to-octets answer) stream)
+            (finish-output stream)
+            (bt2:join-thread dialer)
+            (values (car outcome)
+                    (handler-case (sb-sys:with-deadline (:seconds 5) (loop while (read-byte stream nil nil)) :closed)
+                      (sb-sys:deadline-timeout () :still-open)
+                      (stream-error () :closed))
+                    client)))))))
+
+(defparameter *a-plain-200*
+  (format nil "HTTP/1.1 200 OK~C~CContent-Length: 2~C~C~C~Cok" #\Return #\Newline #\Return #\Newline #\Return #\Newline)
+  "An answer to an upgrade that is no upgrade, as wss://discord.com/ gives one.")
+
+(deftest a-websocket-handshake-answered-200-closes-its-socket ()
+  (multiple-value-bind (outcome peer client) (handshake-against-a-refusing-peer "ws" *a-plain-200*)
+    (is (eq :failed outcome) "the handshake fails on the 200")
+    (is (eq :closed peer) "the client's socket closed with its handshake")
+    (nlk:sever-websocket client)
+    (is (eq :closed (wsd:ready-state client)) "and a sever after it still marks the client closed")))
+
+(deftest a-wss-handshake-whose-tls-fails-closes-its-socket ()
+  ;; The TLS failure comes before websocket-driver stores the socket on the
+  ;; client, so only the TLS handshake's own failure can close it.
+  (multiple-value-bind (outcome peer) (handshake-against-a-refusing-peer "wss" *a-plain-200*)
+    (is (eq :failed outcome) "TLS fails against a peer that speaks plain HTTP")
+    (is (eq :closed peer) "the client's socket closed with its handshake")))
+
 (defun serve-one-wss-upgrade (listener done)
   "Take one TLS connection on LISTENER, answer its WebSocket upgrade, then
 hold the connection open until DONE is signalled."
