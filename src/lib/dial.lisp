@@ -624,7 +624,9 @@ keeps the stream alive."
   ;;
   ;; With no live reader (never connected, reader already self-closed, or
   ;; called ON the reader) no concurrent stream user exists, so the plain
-  ;; WSD:CLOSE-CONNECTION is safe and reclaims whatever the handshake opened.
+  ;; WSD:CLOSE-CONNECTION is safe. For a client whose handshake failed it
+  ;; only marks it closed: the failed handshake closed its own socket
+  ;; (WSD:START-CONNECTION's :AROUND).
   (when ws
     (let ((reader (ignore-errors
                     (websocket-driver.ws.client::read-thread ws))))
@@ -744,7 +746,27 @@ form's, and passes through."
 (defmethod wsd:start-connection :around ((client websocket-driver.ws.client:client)
                                          &key &allow-other-keys)
   "The handshake with cl+ssl's check flag bound for it alone -- what
-websocket-driver sets there ends with the handshake -- and bounded in
-time (CALL-WITH-HANDSHAKE-BOUND)."
-  (let ((cl+ssl::*ssl-check-verify-p* cl+ssl::*ssl-check-verify-p*))
-    (call-with-handshake-bound client #'call-next-method)))
+websocket-driver sets there ends with the handshake -- bounded in
+time (CALL-WITH-HANDSHAKE-BOUND), and its socket closed when it fails."
+  (let ((cl+ssl::*ssl-check-verify-p* cl+ssl::*ssl-check-verify-p*)
+        (ended nil))
+    (unwind-protect
+         (multiple-value-prog1 (call-with-handshake-bound client #'call-next-method)
+           (setf ended t))
+      (unless (or ended (not (eq (wsd:ready-state client) :connecting)))
+        (ignore-errors (close (wsd:socket client) :abort t))))))
+
+;;; --- a handshake that fails closes its socket ------------------------------------
+;;; A client whose handshake signals after its connect -- an answer that is
+;;; no upgrade (`Unexpected response code: 200'), a TLS failure, a reset --
+;;; is still :CONNECTING, and websocket-driver's CLOSE-CONNECTION, for a
+;;; client in that state, only marks it closed: the method that closes the
+;;; socket never runs, and no collection closes it either. Each such client
+;;; kept its connection ESTABLISHED, then CLOSE_WAIT once the peer gave up,
+;;; a descriptor until exit -- a gateway that reconnects to its channels for
+;;; days held one per refused upgrade. The handshake's own thread closes what
+;;; it opened as the error leaves it (the :AROUND above); a TLS handshake that
+;;; fails had not yet stored its socket on the client, so cl+ssl's closes the
+;;; socket it was handed, as dexador's does (CLOSE-UNLESS-SECURED).
+
+(encapsulate-afresh 'cl+ssl:make-ssl-client-stream 'close-unless-secured #'close-unless-secured)
