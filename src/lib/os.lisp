@@ -1077,6 +1077,39 @@ read into a UTF-8 character stream's buffer made C0."
   (sb-int:encapsulate 'sb-impl::refill-input-buffer 'utf-8-leads-past-unicode
                       '%refill-refusing-leads-past-unicode))
 
+;;; --- an fd-stream's buffers go back to SBCL's pool once ----------------------
+;;; SBCL's RELEASE-FD-STREAM-RESOURCES, the end of every fd-stream's CLOSE,
+;;; takes the descriptor with a CAS but reads each buffer slot, clears it and
+;;; pushes the buffer on the process-wide pool (SB-IMPL::*AVAILABLE-BUFFERS*)
+;;; with nothing between the read and the clear. Two threads closing one
+;;; stream at once can both read a slot and push its buffer twice; the next
+;;; two streams made then share that buffer, and one reads what the other
+;;; wrote. A test's client socket and the gateway's end of that same
+;;; connection got one that way (Windows suite, 2026-12-23): the client read
+;;; its own request line back as the answer. So the releases of one stream run
+;;; one after the other: a release after another finds every slot cleared and
+;;; the descriptor taken, and does nothing. Streams apart do not wait on each
+;;; other, so a close(2) that blocks holds up only its own stream.
+
+(defvar *fd-stream-release-locks*
+  (make-hash-table :test 'eq :weakness :key :synchronized t)
+  "Each fd-stream a release has begun on => the mutex its releases share.")
+
+(defun %release-fd-stream-resources-once (release stream)
+  "RELEASE, SBCL's RELEASE-FD-STREAM-RESOURCES, on STREAM, after any other
+release of STREAM has ended, so no buffer goes back to the pool twice."
+  (let ((lock (sb-ext:with-locked-hash-table (*fd-stream-release-locks*)
+                (or (gethash stream *fd-stream-release-locks*)
+                    (setf (gethash stream *fd-stream-release-locks*)
+                          (sb-thread:make-mutex :name "fd-stream release"))))))
+    ;; Recursive: a close an interrupt runs on a thread already in here.
+    (sb-thread:with-recursive-lock (lock)
+      (funcall release stream))))
+
+(sb-ext:without-package-locks
+  (sb-int:encapsulate 'sb-impl::release-fd-stream-resources 'released-once
+                      '%release-fd-stream-resources-once))
+
 #-win32
 (defun %spawn-posix (argv directory environment output errors input)
   "ARGV started through posix_spawn, its stdout as OUTPUT says -- :STREAM, a
