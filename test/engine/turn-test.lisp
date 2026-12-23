@@ -222,6 +222,23 @@ them spells the message out."
     (is (and section (search (format nil "adds ~a% of its amount before VAT" match) section))
         (format nil "docs/pricing.mdx's auto top-up section names the ~a% match each charge adds" match))))
 
+(deftest docs-cyber-cached-price-names-its-long-context-price ()
+  ;; Above 262,144 input tokens in one request, Cyber v1 bills all of its cached input at 4x the
+  ;; cached price, $0.036 per 1M (docs/pricing.mdx, the gateway's long-context line). A docs line
+  ;; that prints the $0.009 cached price in prose names that price and its line too. A bare 0.009,
+  ;; with no dollar sign, is a value for a harness's single price field and is not read here.
+  (let ((prints 0))
+    (dolist (page (uiop:directory-files (asdf:system-relative-pathname "nodecode" "docs/") "*.mdx"))
+      (unless (string= (file-namestring page) "changelog.mdx")
+        (loop for line in (uiop:split-string (uiop:read-file-string page) :separator '(#\Newline))
+              for n from 1
+              when (search "$0.009" line)
+                do (incf prints)
+                   (is (and (search "262,144" line) (search "$0.036" line))
+                       (format nil "docs/~a:~a prints the $0.009 cached price without $0.036 above 262,144 input tokens"
+                               (file-namestring page) n)))))
+    (is (<= 3 prints) "the docs print the cached price")))
+
 (deftest docs-cyber-refusal-figures-name-the-1017-run-they-measured ()
   ;; Cyber v1 has served DeepSeek V4.1 Flash 1214 since 2026-12-14, but every refusal and drift
   ;; figure the site publishes was measured on Flash 1017: 1/100 vs 92/100 and KL 0.136 from the
