@@ -58,7 +58,7 @@ claude
 
 No `/v1` on this base URL: the client adds it. [API keys](https://nodecode.ai/account/keys) shows the same lines. For a 45-request prompt-cache cost breakdown across Opus 5.5, Sonnet 5.5, DeepSeek direct and Cyber v1, see [Claude Code + DeepSeek](https://nodecode.ai/research/claude-code-deepseek).
 
-The last two lines keep Claude Code 2.1.323 from stopping to warn. It does not know `nodecode-cyber-v1`, so without the first it opens with "Model isn't recognized · context assumed to be 1m tokens". Auto mode's server-side checks run only on Anthropic's own API, so without the second the first tool call waits on a notice about [classifier billing](https://code.claude.com/docs/en/auto-mode-classifier-billing) until you press Enter. Auto mode works the same either way: Claude Code makes its own checks.
+The last two lines keep Claude Code 2.1.323 from stopping to warn. It does not know `nodecode-cyber-v1`, so without the first it opens with "Model isn't recognized · context assumed to be 1m tokens". Auto mode's server-side checks run only on Anthropic's own API, so without the second the first tool call waits on a notice about [classifier billing](https://code.claude.com/docs/en/auto-mode-classifier-billing) until you press Enter. From February 16, 2027 auto mode needs [those server-side checks](https://code.claude.com/docs/en/auto-mode-classifier-billing#when-the-fallback-ends), which Cyber v1 does not offer: press `Shift+Tab` and use manual or accept edits mode instead.
 
 ### Codex CLI
 
