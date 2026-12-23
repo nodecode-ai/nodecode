@@ -240,6 +240,21 @@ them spells the message out."
                                (file-namestring page) n)))))
     (is (<= 1 prints) "the docs print the figures")))
 
+(deftest docs-claude-code-page-names-cyber-v1s-long-context-cached-price ()
+  ;; Above 262,144 input tokens in one request, Cyber v1 bills all of its cached input at 4x the
+  ;; cached price, $0.036 per 1M (docs/pricing.mdx, the gateway's long-context line). The Claude Code
+  ;; page prints the $0.009 cached price beside the 1M window a long session fills: a line there that
+  ;; prints it names the line and its price.
+  (let ((page (asdf:system-relative-pathname "nodecode" "docs/cyber-claude-code.mdx"))
+        (prints 0))
+    (loop for line in (uiop:split-string (uiop:read-file-string page) :separator '(#\Newline))
+          for n from 1
+          when (search "$0.009" line)
+            do (incf prints)
+               (is (and (search "262,144" line) (search "$0.036" line))
+                   (format nil "docs/cyber-claude-code.mdx:~a prints the $0.009 cached price without $0.036 above 262,144 input tokens" n)))
+    (is (<= 1 prints) "the Claude Code page prints the cached price")))
+
 (deftest help-indexes-verbs-and-topics-and-answers-a-miss-with-the-index ()
   (is-carrying (index (nle:help))
     (dolist (verb nle::*help-verbs*)
