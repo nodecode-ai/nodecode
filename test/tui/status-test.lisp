@@ -143,26 +143,33 @@
 
 (deftest status-standing-board-pushes-quiet-updates-and-clears-without-toasts ()
   (with-gateway-session (port "status-board")
-    ;; A peer an earlier test left behind may have had its board long ago:
-    ;; the wait is for this connection's.
-    (let* ((others (sb-ext:with-locked-hash-table (nle::*gateway-peer-states*)
-                     (loop for state being the hash-values of nle::*gateway-peer-states*
-                           collect state)))
-           (frames (frames-while (ws port :subscribe '("status-board"))
-                     (is-eventually
-                      (sb-ext:with-locked-hash-table (nle::*gateway-peer-states*)
-                        (loop for state being the hash-values of nle::*gateway-peer-states*
-                              thereis (and (not (member state others))
-                                           (nle::gw-peer-state-board-sent-p state)))) "subscription has sent its board")
-                     (bt2:with-lock-held (nle::*standing-notice-publication-lock*) nil)
-                     (nle:notice "quiet connected" :key "status-board-cell" :level :quiet)
-                     (nle:notice "quiet connected" :key "status-board-cell" :level :quiet)
-                     (nle:notice nil :key "status-board-cell")))
-           (boards (frames-of-type frames "organism.notices")))
-      (flet ((ours (board)
-               ;; Another cell's standing notice may stand on the board too.
-               (count "status-board-cell" (nlk:json-array (gethash "payload" board) "notices")
-                      :key (lambda (notice) (gethash "key" notice)) :test #'equal)))
+    (flet ((ours (board)
+             ;; Another cell's standing notice may stand on the board too.
+             (count "status-board-cell" (nlk:json-array (gethash "payload" board) "notices")
+                    :key (lambda (notice) (gethash "key" notice)) :test #'equal)))
+      ;; A peer an earlier test left behind may have had its board long ago:
+      ;; the wait is for this connection's.
+      (let* ((others (sb-ext:with-locked-hash-table (nle::*gateway-peer-states*)
+                       (loop for state being the hash-values of nle::*gateway-peer-states*
+                             collect state)))
+             (stood nil)
+             ;; The collect ends at the board that clears ours, not at a lull:
+             ;; a runner that stalled past the two-second lull mid-subscribe
+             ;; ended it before any board came (got 0).
+             (frames (frames-while (ws port :subscribe '("status-board")
+                                            :until (lambda (frame)
+                                                     (when (equal "organism.notices" (frame-type frame))
+                                                       (if (plusp (ours frame)) (not (setf stood t)) stood))))
+                       (is-eventually
+                        (sb-ext:with-locked-hash-table (nle::*gateway-peer-states*)
+                          (loop for state being the hash-values of nle::*gateway-peer-states*
+                                thereis (and (not (member state others))
+                                             (nle::gw-peer-state-board-sent-p state)))) "subscription has sent its board")
+                       (bt2:with-lock-held (nle::*standing-notice-publication-lock*) nil)
+                       (nle:notice "quiet connected" :key "status-board-cell" :level :quiet)
+                       (nle:notice "quiet connected" :key "status-board-cell" :level :quiet)
+                       (nle:notice nil :key "status-board-cell")))
+             (boards (frames-of-type frames "organism.notices")))
         (is (= 3 (length boards))
             ;; A board past the three names what stood on each, so a flake
             ;; says which notice moved.
@@ -172,8 +179,8 @@
                                    (nlk:json-array (gethash "payload" board) "notices")))
                             boards)))
         (is (= 1 (ours (second boards))))
-        (is (zerop (ours (third boards)))))
-      (is (null (frames-of-type frames "organism.notice")) "no quiet/clear toast"))))
+        (is (zerop (ours (third boards))))
+        (is (null (frames-of-type frames "organism.notice")) "no quiet/clear toast")))))
 
 (deftest status-sections-have-single-nonselectable-gaps-in-panel-and-text ()
   (let* ((snapshot (status-fixture))

@@ -1595,3 +1595,40 @@ VMADDR."
     (is (eq :timeout value) "a thread slow on its own is still cut at the bound")
     (is (< seconds 2) (format nil "and the join returns near it (~,2f s)" seconds))
     (bt2:join-thread sleeper)))
+
+(deftest an-fd-stream-closed-on-two-threads-at-once-pools-its-buffers-once ()
+  ;; Each round holds both closes of one stream inside SBCL's release (its
+  ;; CANCEL-FINALIZATION, before the buffers go back) for 50 ms: unguarded,
+  ;; the two are in there together every round, and a buffer reaches the
+  ;; pool twice in about one round of fifty.
+  (with-temp-file (path :type "bin")
+    (let ((overlapped 0) (twice 0) (held nil) (inside 0) (most 0)
+          (lock (bt2:make-lock :name "two closes")))
+      (sb-int:encapsulate 'sb-ext:cancel-finalization 'two-closes
+                          (lambda (next object &rest args)
+                            (when (eq object held)
+                              (bt2:with-lock-held (lock) (setf most (max most (incf inside))))
+                              (sleep 0.05)
+                              (bt2:with-lock-held (lock) (decf inside)))
+                            (apply next object args)))
+      (unwind-protect
+           (dotimes (round 4)
+             (let* ((stream (open path :direction :io :if-exists :supersede
+                                       :element-type '(unsigned-byte 8)))
+                    (buffers (remove nil (list (sb-impl::fd-stream-ibuf stream)
+                                               (sb-impl::fd-stream-obuf stream)))))
+               (setf held stream most 0)
+               (mapc #'bt2:join-thread
+                     (loop repeat 2 collect (bt2:make-thread (lambda () (close stream)))))
+               (when (> most 1) (incf overlapped))
+               (when (some (lambda (buffer)
+                             (> (count buffer sb-impl::*available-buffers*) 1))
+                           buffers)
+                 (incf twice)
+                 ;; Not left for the next stream made to share.
+                 (setf sb-impl::*available-buffers*
+                       (remove-duplicates sb-impl::*available-buffers*)))))
+        (sb-int:unencapsulate 'sb-ext:cancel-finalization 'two-closes))
+      (is (zerop overlapped)
+          (format nil "two closes of one stream release it one after the other (~d of 4 together)" overlapped))
+      (is (zerop twice) "no buffer reaches the pool twice"))))
