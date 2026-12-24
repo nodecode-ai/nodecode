@@ -30,6 +30,7 @@
         "cyber-cline",
         "cyber-opencode",
         "cyber-litellm",
+        "cyber-cherry-studio",
         "cyber-langchain"
       ]
     },
