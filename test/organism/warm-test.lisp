@@ -299,12 +299,11 @@ that matches DUMPS is there."))
   (let* ((dumps (make-pathname :name "nodecode" :type :wild
                                :defaults (nlk::warm-key-directory key)))
          (log (make-instance 'full-disk-log :dumps dumps)))
-    (with-temp-file (child :type "sh" :contents "#!/bin/sh
-echo partial > \"$2\"
-echo 'error writing to core file' >&2
-exit 1
-")
-      (let ((nlk::*organism-command* (list "/bin/sh" child))
+    ;; The child is played here, not by a shell, so Windows runs this too.
+    (with-stubbed-fdefinition (nlk:run-bounded (argv &rest options)
+                               (write-temp-file (alexandria:lastcar argv) "partial")
+                               (values "" (format nil "error writing to core file~%") 1))
+      (let ((nlk::*organism-command* '("nodecode"))
             (*standard-output* log))
         (nlk::run-warm-supervisor)))
     (is (null (directory dumps)) "the partial dump is gone")
