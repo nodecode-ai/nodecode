@@ -1,0 +1,57 @@
+---
+title: AI Provider Privacy, a connector for Claude
+rail: Provider privacy
+summary: "Ask Claude what an AI provider does with your prompts: training, retention, zero data retention and location, each with a quote from the provider's own page."
+---
+
+This connector lets Claude look up what an AI model provider says it does with the prompts you send to its API. It covers OpenAI, Anthropic, Google, Mistral and dozens more.
+
+It is free, needs no account and only reads.
+
+## Add it
+
+In Claude, open **Settings**, then **Connectors**, choose **Add custom connector** and paste:
+
+```text
+https://nodecode.ai/mcp/providers
+```
+
+In Claude Code:
+
+```sh
+claude mcp add --transport http provider-privacy https://nodecode.ai/mcp/providers
+```
+
+Any other MCP client can use the same address. It speaks Streamable HTTP.
+
+## Ask
+
+- Does OpenAI train on what I send to its API?
+- Which providers based in the EU offer zero data retention?
+- How long do Anthropic, Google and Mistral keep API prompts?
+
+## What it answers
+
+| Topic | What you get |
+| --- | --- |
+| Training | Whether API prompts are used to train models: no, yes, only if you opt in, or unless you opt out |
+| Retention | How long prompts and answers are kept |
+| Zero data retention | Whether it is the default, a setting, on request, or not offered |
+| Location | Where prompts are processed |
+
+Each fact comes with a quote from the provider's own page, a link to it and the day we read it. If a provider's pages don't answer a question clearly, the connector says so instead of guessing.
+
+These are the providers' own words, not an audit, and pages change. Check the source before you rely on it.
+
+## Tools
+
+| Tool | What it does |
+| --- | --- |
+| `find_providers` | Lists providers, optionally only those that don't train on prompts, offer zero data retention or are based in one country |
+| `get_provider_privacy` | Everything on one provider, by name or API host |
+
+## Your privacy
+
+Claude sends the connector only the provider's name or the filters it looks up. We don't store or log them. Our [privacy policy](https://nodecode.ai/privacy) covers the rest.
+
+Nodecode runs this connector and is one of the providers in it. Found a mistake? Write to [hi@nodecode.ai](mailto:hi@nodecode.ai).
