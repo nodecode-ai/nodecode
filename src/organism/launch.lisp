@@ -1267,11 +1267,15 @@ say so on stdout — the builder's log is the story, its exit is always 0."
       (fail "the dump child left no whole image"))
     ;; The strongest gate: boot the image itself and ask it for its own
     ;; key. A wrong answer, a crash, or a hang is a scoreless outcome, and
-    ;; nothing scoreless publishes.
+    ;; nothing scoreless publishes. An image that cannot start signals, as on
+    ;; a noexec mount: unanswered, it would leave its dump and no marker, and
+    ;; the keeper would ask for another.
     (multiple-value-bind (score detail)
-        (ask-child (list (namestring tmp) "trial")
-                   (format nil "(if (equal nodecode.kernel::*image-folder-key* ~s) 1 0)" key)
-                   30.0)
+        (with-handlers ((error (condition)
+                          (fail (format nil "verify: ~a" condition))))
+          (ask-child (list (namestring tmp) "trial")
+                     (format nil "(if (equal nodecode.kernel::*image-folder-key* ~s) 1 0)" key)
+                     30.0))
       (unless (eql 1 score)
         (fail (format nil "verify: ~a" detail))))
     (with-open-file (in tmp :element-type '(unsigned-byte 8))
