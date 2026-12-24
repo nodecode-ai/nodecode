@@ -294,6 +294,38 @@ exit 0~%" ,inner ,(if startable "+x" "-x")))
                             :name "nodecode" :type :wild
                             :defaults (nlk::warm-key-directory key))))))))
 
+(defclass full-disk-log (nodecode.evolved::line-output-stream)
+  ((dumps :initarg :dumps :reader full-disk-log-dumps)
+   (lines :initform '() :accessor full-disk-log-lines))
+  (:documentation
+   "The builder's log on the disk its dump fills: no line fits while a file
+that matches DUMPS is there."))
+
+(defmethod nodecode.evolved::line-output ((log full-disk-log) text)
+  (when (directory (full-disk-log-dumps log))
+    (error "No space left on device"))
+  (push (string-right-trim '(#\Newline) text) (full-disk-log-lines log)))
+
+(deftest warm-supervisor-clears-a-dump-that-filled-its-disk (with-warm-fixture (key root cache))
+  ;; The dump child runs out of room, and the log lies on the same disk: a
+  ;; refusal that printed first would die there, its dump and no marker left.
+  (let* ((dumps (make-pathname :name "nodecode" :type :wild
+                               :defaults (nlk::warm-key-directory key)))
+         (log (make-instance 'full-disk-log :dumps dumps)))
+    ;; The child is played here, not by a shell, so Windows runs this too.
+    (with-stubbed-fdefinition (nlk:run-bounded (argv &rest options)
+                               (write-temp-file (alexandria:lastcar argv) "partial")
+                               (values "" (format nil "error writing to core file~%") 1))
+      (let ((nlk::*organism-command* '("nodecode"))
+            (*standard-output* log))
+        (nlk::run-warm-supervisor)))
+    (is (null (directory dumps)) "the partial dump is gone")
+    (is (search "child exited 1" (uiop:read-file-line (nlk::warm-failed-path key))) "the marker says why")
+    (is (null (probe-file (nlk::warm-sentinel-path key))) "the claim is given back")
+    ;; What the child said last, then the reason.
+    (is (equal '("error writing to core file" "warm: the dump child exited 1")
+               (reverse (full-disk-log-lines log))))))
+
 (deftest warm-prune-keeps-the-newest-two-images-across-stamps (with-warm-fixture (key root cache))
   (flet ((publish (stamp key age &aux (nlk::*image-stamp* stamp))
            (backdate (write-temp-file (nlk::warm-image-path key) "core") age)))

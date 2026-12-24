@@ -1249,10 +1249,13 @@ say so on stdout — the builder's log is the story, its exit is always 0."
     (when (and (uiop:string-prefix-p "tmp-" (or (pathname-type path) ""))
                (> (- (get-universal-time) (or (ignore-errors (file-write-date path)) 0)) 3600))
       (ignore-errors (delete-file path))))
-  (flet ((fail (reason)
-           (format t "~&warm: ~a~%" reason)
-           (mark-warm-failed key reason)
+  (flet ((fail (reason &optional said)
+           ;; The dump goes first: on a disk it filled, neither the marker nor
+           ;; the log has room until it is gone. The log comes last, and one
+           ;; that takes no line stops nothing. SAID is what the child said last.
            (ignore-errors (delete-file tmp))
+           (mark-warm-failed key reason)
+           (ignore-errors (format t "~&~{~a~%~}warm: ~a~%" said reason))
            (return-from build-warm-image nil)))
     (bind (((_ errors status)
             (with-handlers ((error (condition)
@@ -1261,8 +1264,7 @@ say so on stdout — the builder's log is the story, its exit is always 0."
       (when (eq status :timeout) (fail "the dump child ran over its deadline"))
       (unless (eql status 0)
         ;; what the child said last names what an exit status cannot: the log's
-        (dolist (line (last (lines errors) 12)) (format t "~&~a~%" line))
-        (fail (format nil "the dump child exited ~a" status))))
+        (fail (format nil "the dump child exited ~a" status) (last (lines errors) 12))))
     (unless (and (probe-file tmp) (image-complete-p tmp))
       (fail "the dump child left no whole image"))
     ;; The strongest gate: boot the image itself and ask it for its own
