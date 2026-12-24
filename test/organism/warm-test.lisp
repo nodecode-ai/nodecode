@@ -273,6 +273,8 @@ exit 0~%" ,inner ,(if startable "+x" "-x")))
     (is (null (probe-file (nlk::warm-sentinel-path key))))
     (is (null (probe-file (nlk::warm-failed-path key))))))
 
+;; Windows keeps no launch images, and no shell plays the dump child there.
+#-win32
 (deftest warm-supervisor-refuses-an-image-that-cannot-start (with-warm-fixture (key root cache))
   ;; A cache on a noexec mount takes the dump and refuses to run it. Unmarked,
   ;; every look of the keeper would dump another image beside the last.
