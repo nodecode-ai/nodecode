@@ -29,7 +29,8 @@
         "cyber-claude-code",
         "cyber-cline",
         "cyber-opencode",
-        "cyber-litellm"
+        "cyber-litellm",
+        "cyber-langchain"
       ]
     },
     {

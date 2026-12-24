@@ -1,0 +1,71 @@
+---
+title: LangChain with Cyber v1, an uncensored DeepSeek API
+rail: LangChain
+summary: "Cyber v1 as a LangChain chat model: install langchain-nodecode, then ask, stream, call tools and get structured output."
+---
+
+[langchain-nodecode](https://pypi.org/project/langchain-nodecode/) is the Python package that gives [LangChain](https://docs.langchain.com/oss/python/langchain/overview) a chat model for Cyber v1.
+
+## Install
+
+```sh
+pip install -U langchain langchain-nodecode
+export NODECODE_API_KEY="sk-nc-..."
+```
+
+Create the key at [nodecode.ai/account/keys](https://nodecode.ai/account/keys).
+
+## Ask
+
+```python
+from langchain_nodecode import ChatNodecode
+
+model = ChatNodecode(max_tokens=4096)
+
+answer = model.invoke("22/tcp and 8080/tcp are open. What next, in order?")
+print(answer.text)
+```
+
+Cyber v1 thinks before it answers, and `max_tokens` covers both. The reasoning is in `answer.content_blocks`, beside the text. `ChatOpenAI` works with `https://api.nodecode.ai/v1` too, but it drops the reasoning.
+
+## Stream
+
+```python
+for chunk in model.stream("Explain SSRF in two sentences."):
+    print(chunk.text, end="", flush=True)
+```
+
+## Give an agent tools
+
+```python
+from langchain.agents import create_agent
+
+
+def open_ports(host: str) -> str:
+    """List the open ports of a host."""
+    return "22/tcp ssh, 8080/tcp http-proxy"
+
+
+agent = create_agent(model, tools=[open_ports])
+result = agent.invoke({"messages": [("user", "What is open on 10.0.0.5?")]})
+print(result["messages"][-1].text)
+```
+
+## Get structured output
+
+```python
+from pydantic import BaseModel
+
+
+class Finding(BaseModel):
+    title: str
+    severity: str
+
+
+finding = model.with_structured_output(Finding).invoke(
+    "A public S3 bucket holds database backups."
+)
+print(finding)
+```
+
+[Pricing](pricing.mdx#what-a-call-costs) has the price per token, and [Cyber v1](cyber.mdx) the full API reference.
