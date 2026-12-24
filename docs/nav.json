@@ -89,7 +89,8 @@
       "pages": [
         "context-reference",
         "cells-reference",
-        "cell-api"
+        "cell-api",
+        "provider-privacy"
       ]
     }
   ]
