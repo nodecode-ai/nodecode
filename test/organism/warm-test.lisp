@@ -232,10 +232,11 @@ core's offset, then the magic the core opens with -- cut to LENGTH octets."
       (is (find "nl-warm" (nlk:boot-cells :spawn nil) :key #'nlk:cell-name :test #'equal))
       (is (zerop walks) "a child walks no key"))))
 
-(defmacro with-warm-supervisor-run ((score) &body body)
+(defmacro with-warm-supervisor-run ((score &key (startable t)) &body body)
   "Run the warm supervisor with its two children played by the shell
 fixtures answering SCORE and the image taken as complete, then BODY; the
-fixtures are deleted on unwind."
+fixtures are deleted on unwind. STARTABLE NIL leaves the image one the
+kernel refuses to start, as on a noexec mount."
   (let ((outer (gensym "OUTER")) (inner (gensym "INNER")))
     ;; OUTER plays the dump child installing INNER, the image the verify leg execs.
     `(with-temp-file (,inner :type "sh" :contents (format nil "#!/bin/sh
@@ -245,9 +246,9 @@ esac
 exit 0~%" ,score))
        (with-temp-file (,outer :type "sh" :contents (format nil "#!/bin/sh
 case \"$1\" in
-  warm-dump) cp ~a \"$2\" && chmod +x \"$2\" ;;
+  warm-dump) cp ~a \"$2\" && chmod ~a \"$2\" ;;
 esac
-exit 0~%" ,inner))
+exit 0~%" ,inner ,(if startable "+x" "-x")))
          (with-stubbed-fdefinition (nlk::image-complete-p (image) t)
            (let ((nlk::*organism-command* (list "/bin/sh" ,outer)))
              (nlk::run-warm-supervisor)))
@@ -271,6 +272,18 @@ exit 0~%" ,inner))
     (is (probe-file (nlk::warm-image-path key)))
     (is (null (probe-file (nlk::warm-sentinel-path key))))
     (is (null (probe-file (nlk::warm-failed-path key))))))
+
+;; Windows keeps no launch images, and no shell plays the dump child there.
+#-win32
+(deftest warm-supervisor-refuses-an-image-that-cannot-start (with-warm-fixture (key root cache))
+  ;; A cache on a noexec mount takes the dump and refuses to run it. Unmarked,
+  ;; every look of the keeper would dump another image beside the last.
+  (with-warm-supervisor-run (1 :startable nil)
+    (is (null (probe-file (nlk::warm-image-path key))))
+    (is (null (directory (make-pathname
+                          :name "nodecode" :type :wild
+                          :defaults (nlk::warm-key-directory key)))) "no dump is left behind")
+    (is (search "verify: " (uiop:read-file-line (nlk::warm-failed-path key))) "the marker says why")))
 
 (deftest warm-supervisor-refuses-an-image-that-answers-the-wrong-key ()
   (with-warm-fixture (key root cache)
