@@ -378,6 +378,43 @@ the unit folder: what another naming of the same home left there."
                                        (list :scope "g-job-300.scope" :pids '(300) :command "sleep" :kept nil :why "no bus")))) "the restart's line names what it kept and what it could not")
   (is (null (nlk::kept-jobs-text '())) "no line when a shell left nothing"))
 
+(deftest gateway-unit-text-sets-oom-policy-continue ()
+  (let ((nlk::*service-manager* :systemd)
+        (text (nlk::gateway-unit-text :program "/usr/local/bin/nodecode"
+                                      :home #P"/tmp/nodecode-home/"
+                                      :working-directory #P"/tmp/")))
+    (is (search "KillMode=mixed" text) "systemd unit keeps KillMode=mixed")
+    (is (search "OOMPolicy=continue" text) "systemd unit sets OOMPolicy=continue so a child OOM does not stop the gateway")))
+
+(deftest keep-shell-jobs-resolves-unit-root-from-delegated-subgroup ()
+  (let ((root "/user.slice/user-1000.slice/user@1000.service/app.slice/nodecode-gateway-main.service"))
+    (is (equal root (nlk::systemd-unit-root-cgroup root)) "unit root passes through unchanged")
+    (is (equal root (nlk::systemd-unit-root-cgroup (concatenate 'string root "/gateway"))) "delegated gateway leaf resolves to unit root")
+    (is (equal root (nlk::systemd-unit-root-cgroup (concatenate 'string root "/tools/call-42"))) "nested tools leaf resolves to unit root")
+    (is (equal "/user.slice/app.slice/run-123.scope" (nlk::systemd-unit-root-cgroup "/user.slice/app.slice/run-123.scope")) "scope stays unchanged")
+    (is (equal "/user.slice/user-1000.slice/user@1000.service/app.slice/app-demo.scope" (nlk::systemd-unit-root-cgroup "/user.slice/user-1000.slice/user@1000.service/app.slice/app-demo.scope")) "user-session scope never climbs to user@1000.service")
+    (let ((nlk::*service-manager* :systemd)
+          (scanned nil)
+          (scope-args nil))
+      (with-stubbed-fdefinitions
+          ((nlk::group-processes (group)
+             (setf scanned group)
+             '((100 . 1) (101 . 100) (200 . 1) (201 . 200)))
+           (nlk::process-command (pid) (if (= pid 200) "sleep" "nodecode"))
+           (nlk::process-cgroup (&optional pid)
+             (declare (ignore pid))
+             "/user.slice/user-1000.slice/user@1000.service/app.slice/nodecode-gateway-main-job-200.scope")
+           (nlk::start-scope (name pids &key slice description)
+             (setf scope-args (list name pids slice description))
+             (values "" "" 0)))
+        (let ((jobs (nlk::keep-shell-jobs :group (concatenate 'string root "/gateway") :main 100)))
+          (is (equal root scanned) "scans from the unit root, not the gateway subgroup leaf")
+          (is (= 1 (length jobs)) "rescues the detached tree while skipping main's own child")
+          (is (equal "nodecode-gateway-main-job-200.scope" (first scope-args)) "derives scope name from the unit")
+          (is (equal '(200 201) (second scope-args)) "moves the detached tree")
+          (is (equal "app.slice" (third scope-args)) "preserves the unit's enclosing slice")
+          (is (getf (first jobs) :kept) "marks the job kept once it leaves the unit root"))))))
+
 #+linux
 (deftest a-restart-asks-the-user-manager-for-a-scope-for-a-detached-job (with-scripted-systemd (fake))
   ;; A real job detached the way an agent does, in this process's own group:
