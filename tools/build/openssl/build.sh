@@ -52,16 +52,76 @@ export MACOSX_DEPLOYMENT_TARGET
 
 mkdir -p "$work"
 tarball="$work/openssl-$version.tar.gz"
-curl -fsSL --retry 3 -o "$tarball" \
+echo "$sha256  $tarball" | shasum -a 256 -c - >/dev/null 2>&1 || curl -fsSL --retry 3 -o "$tarball" \
   "https://github.com/openssl/openssl/releases/download/openssl-$version/openssl-$version.tar.gz"
 echo "$sha256  $tarball" | shasum -a 256 -c -
 bundle="$work/cacert-$roots.pem"
-curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/cacert-$roots.pem"
+echo "$roots_sha256  $bundle" | shasum -a 256 -c - >/dev/null 2>&1 || curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/cacert-$roots.pem"
 echo "$roots_sha256  $bundle" | shasum -a 256 -c -
 
 rm -rf "$work/openssl-$version"
 tar -xzf "$tarball" -C "$work"
 cd "$work/openssl-$version"
+# Under concurrent SBCL GC, Darwin workers have stalled inside OpenSSL's
+# pthread rwlock path. Use OpenSSL's existing mutex fallback on Apple.
+patch -p1 <<'EOF'
+--- a/crypto/threads_pthread.c
++++ b/crypto/threads_pthread.c
+@@ -67,6 +67,6 @@
+  * Likewise is there a problem with the glibc implementation on riscv.
+  */
+ #if defined(PTHREAD_RWLOCK_INITIALIZER) && !defined(_KLT_MODEL_) \
+-    && !defined(__riscv)
++    && !defined(__riscv) && !defined(__APPLE__)
+ #define USE_RWLOCK
+ #endif
+EOF
+# The collector signals threads in sequence. A worker stopped in key_delete
+# can prevent the next pthread_kill from taking Darwin's thread list lock.
+patch -p1 <<'EOF'
+--- a/crypto/threads_pthread.c
++++ b/crypto/threads_pthread.c
+@@ -734,8 +734,25 @@
++#include <signal.h>
++
++/* Darwin pthread_kill needs the thread list lock taken by pthread_key_delete.
++ * Never park a thread for SBCL GC while it owns that lock. Only mask the
++ * stop signal around key bookkeeping, never around callbacks or EVP work. */
++static int nodecode_key_change(CRYPTO_THREAD_LOCAL *key,
++                               void (*cleanup)(void *), int create)
++{
++    sigset_t block, previous;
++    int result;
++
++    sigemptyset(&block);
++    sigaddset(&block, SIGUSR2);
++    if (pthread_sigmask(SIG_BLOCK, &block, &previous) != 0)
++        return 0;
++    result = create ? pthread_key_create(key, cleanup) : pthread_key_delete(*key);
++    if (pthread_sigmask(SIG_SETMASK, &previous, NULL) != 0)
++        OPENSSL_die("could not restore GC signal mask", __FILE__, __LINE__);
++    return result == 0;
++}
++
+ int ossl_thread_init_local(CRYPTO_THREAD_LOCAL *key, void (*cleanup)(void *))
+ {
+-
+-    if (pthread_key_create(key, cleanup) != 0)
+-        return 0;
+-
+-    return 1;
++    return nodecode_key_change(key, cleanup, 1);
+ }
+@@ -756,7 +773,4 @@
+ int CRYPTO_THREAD_cleanup_local(CRYPTO_THREAD_LOCAL *key)
+ {
+-    if (pthread_key_delete(*key) != 0)
+-        return 0;
+-
+-    return 1;
++    return nodecode_key_change(key, NULL, 0);
+ }
+EOF
 ./Configure "$target" --prefix="$prefix" --libdir=lib --openssldir=/private/etc/ssl \
   shared no-tests
 make -j "$(sysctl -n hw.ncpu)" >"$work/make.log" 2>&1 || { tail -n 40 "$work/make.log" >&2; exit 1; }
@@ -79,6 +139,10 @@ install_name_tool -id @loader_path/libssl.3.dylib \
 codesign --force --sign - libcrypto.3.dylib libssl.3.dylib
 if otool -L libcrypto.3.dylib libssl.3.dylib | tail -n +2 | grep -F "$prefix"; then
   echo "openssl: a library still names $prefix" >&2
+  exit 1
+fi
+if nm -u libcrypto.3.dylib libssl.3.dylib | grep -E 'pthread_rwlock_'; then
+  echo "openssl: a library still imports pthread_rwlock_* (unsafe under Darwin GC signals)" >&2
   exit 1
 fi
 cp "$bundle" "$prefix/cert.pem"
