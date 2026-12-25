@@ -1107,6 +1107,11 @@ each with the *ATTRIBUTION-LABEL* of the span that set it (:GC-WORST-LABEL,
   ;; caller to compare a converted number against a raw one.
   sb-ext:*gc-run-time*)
 
+(defun gc-real-time ()
+  "Total microseconds of wall time this image has spent collecting, from SB-EXT:*GC-REAL-TIME*."
+  #+sbcl sb-ext:*gc-real-time*
+  #-sbcl 0)
+
 (defun collection-stats ()
   "A plist of what the organism knows about its own collection behaviour:
 (:gc-run-time :last-pause :forced-collections :idle-collections
