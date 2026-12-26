@@ -70,7 +70,7 @@ words group, and no background process of it ran on past it."
   "Whether ROW opened a reflection's recap: the input row of a recorded pair
 whose completion named its recorder `reflection'."
   ;; The name lands on the input row with the completion (INGEST-TURN-TERMINAL);
-  ;; until then the row is a recorded pair's like any other.
+  ;; until then the pair's rows are not shown at all (TRANSCRIPT-ROWS).
   (and (transcript-row-p row) (equal "reflection" row.recorded) row.turn-id t))
 
 (defun row-mutation-path (row &aux (summary (row-notice-summary row))

@@ -135,11 +135,23 @@ the in-place append buffer streaming rows carry as their text."
     (replace buf seed)
     buf))
 
+(defun landing-exchange-p (state turn-id)
+  "Whether TURN-ID is a recorded exchange STATE has not folded to its end."
+  (and turn-id (equal turn-id (gethash "turn_recorded" state))))
+
 (defun transcript-rows (state)
-  "All rows in display order: promoted history first, then the live tail."
+  "All rows in display order: promoted history first, then the live tail. A
+recorded exchange still landing is not among them."
+  ;; The pair is written whole (NLK:RECORD-EXCHANGE-TURN) but reaches a client
+  ;; as four facts, and only the last names its recorder. Without this, a frame
+  ;; painted between them would show a reflection's recap as a prompt and its
+  ;; answer, then take them away: a flicker behind every turn it reflects on.
   (when (hash-table-p state)
-    (append (gethash "history_rows" state '())
-            (gethash "tail_rows" state '()))))
+    (let ((rows (append (gethash "history_rows" state '())
+                        (gethash "tail_rows" state '()))))
+      (if (gethash "turn_recorded" state)
+          (remove-if (lambda (row) (landing-exchange-p state row.turn-id)) rows)
+          rows))))
 
 (defun find-transcript-row (predicate state)
   "The first row in display order PREDICATE answers, or NIL: TRANSCRIPT-ROWS

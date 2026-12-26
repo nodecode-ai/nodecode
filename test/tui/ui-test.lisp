@@ -5779,6 +5779,34 @@ and the DELIVERY its handler declares."
       (is (null model.expanded-tool-call))
       (is (member "Reflection recap · Recap: the title was fixed. Nothing to carry forward." (rows) :test #'equal) "the restored Developer recap still closes"))))
 
+(deftest a-recap-landing-moves-no-frame ()
+  ;; A recap is written whole but reaches a shell as four facts, and only the
+  ;; last names its recorder. A frame can be painted after any of them: none
+  ;; may show the pair as a prompt and an answer, or a turn at work.
+  (dolist (detail '(:standard :developer))
+    (with-frame-model (model 100 40 :session-id "s" :tool-detail detail)
+      (paint-model model
+        (exchange "fix the title" "Fixed it." :turn-id "t1")
+        (nle::ingest-turn-terminal "completed" :turn-id "t1"))
+      (flet ((frame ()
+               (nle:update model (nlt:make-tick-msg))
+               (nle::compose-frame model)))
+        (let ((before (frame)))
+          (loop for (kind . payload) in
+                `(("turn.input_committed" "role" "user" "message" "[experience] recap of the turn above"
+                                          "disposition" "recorded")
+                  ("turn.started")
+                  ("turn.assistant_message_completed"
+                   "message" ,(nlk:json-object "role" "assistant" "content" "Recap: the title was fixed.")))
+                do (feed-turn-event model "t2" kind (apply #'nlk:make-json-object payload))
+                   (is (equal before (frame)) (format nil "~(~a~): ~a paints nothing" detail kind))
+                   (is (not model.turn-in-flight) (format nil "~(~a~): ~a starts no turn here" detail kind)))
+          (feed-turn-event model "t2" "turn.completed" (nlk:json-object "recorder" "reflection"))
+          (let ((after (frame)))
+            (if (eq detail :standard)
+                (is (equal before after) "Standard never shows that a recap landed")
+                (is (rows-carry-p "Reflection recap" after) "Developer shows its one line, whole"))))))))
+
 (deftest ctrl-c-stops-a-running-turn-and-quits-only-an-idle-shell ()
   ;; Without this, Ctrl+C would quit the shell mid-turn and lose the turn.
   ;; It clears a composer that holds text first, then stops a running turn

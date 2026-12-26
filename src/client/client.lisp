@@ -773,8 +773,10 @@ so a streamed item and its durable fact are one row, never two."
   ;; :kind KIND) for the frames the live bar names — reasoning deltas think,
   ;; tool fragments and the durable tool-call fact name the running tool, text
   ;; deltas stream, and a tool result returns the bar to waiting on the
-  ;; provider. KIND picks the mark beside the verb (*STATUS-MARKS*). Only
-  ;; calls carry :TOOL-CALL, even when their mark is the provider's :WAIT.
+  ;; provider. KIND picks the mark beside the verb (*STATUS-MARKS*). A recorded
+  ;; exchange (NLK:RECORD-EXCHANGE-TURN) ran no turn, so its start and its end
+  ;; answer no lifecycle: neither lights the bar nor settles a turn just sent.
+  ;; Only calls carry :TOOL-CALL, even when their mark is the provider's :WAIT.
   (let* ((st (or state (make-hash-table :test #'equal)))
          (verdict '())
          (event (gateway-event-payload event))
@@ -982,8 +984,9 @@ so a streamed item and its durable fact are one row, never two."
                    (ingest-stream-body st :text text :turn-id turn-id)
                    st))))))
        ((string= kind "turn.started")
-        (setf (gethash "turn_id" st) turn-id
-              verdict (list :lifecycle :started :turn-id turn-id))
+        (setf (gethash "turn_id" st) turn-id)
+        (unless (landing-exchange-p st turn-id)
+          (setf verdict (list :lifecycle :started :turn-id turn-id)))
         ;; The durable start time seeds the finish divider's elapsed; the
         ;; previous turn's resting summary and usage accumulator retire; a
         ;; turn an exit woke opens on the line that says so.
@@ -996,9 +999,10 @@ so a streamed item and its durable fact are one row, never two."
         ;; The kind's own word past `turn.': :COMPLETED, :FAILED or :CANCELLED,
         ;; and whether the completion rests on `steered' -- a parked steer cut
         ;; it short, so the promoted text starts the next turn.
-        (setf verdict (list :lifecycle (intern (string-upcase (subseq kind 5)) :keyword)
-                            :steered (and (equal kind "turn.completed")
-                                          (json-value payload :boolean "steered"))))
+        (unless (landing-exchange-p st turn-id)
+          (setf verdict (list :lifecycle (intern (string-upcase (subseq kind 5)) :keyword)
+                              :steered (and (equal kind "turn.completed")
+                                            (json-value payload :boolean "steered")))))
         ;; The declared fold settles the turn (tui/transcript/ingest.lisp INGEST-TURN-TERMINAL): a
         ;; completion a parked steer cut short rests on `steered' while the
         ;; lifecycle verdict stays completed.
