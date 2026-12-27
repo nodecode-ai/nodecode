@@ -386,3 +386,128 @@ grep -q 'kept 3333333: something runs from it' "$root/output-prune" || pfail 'th
 grep -q 'kept 4444444: something runs from it' "$root/output-prune" || pfail 'the held release was not said'
 [ ! -e "$prune/.install-lock" ] || pfail 'the install lock was left behind'
 printf '%s\n' 'install-test: a link removes older releases but the way back, a fresh one and any in use'
+
+# --- PATH persistence in shell profiles --------------------------------------
+# Default macOS zsh (and Linux profiles that do not add ~/.local/bin) left
+# `nodecode' missing in new shells because install.sh only printed an echo line
+# without writing to ~/.zprofile. Unless --no-modify-path is passed or a fresh
+# login shell already sees ~/.local/bin, install.sh appends the PATH export
+# idempotently to the login profile (and ~/.zshrc / ~/.bashrc if present),
+# preserving existing files without a trailing newline, and prints an immediate
+# command for the open shell.
+path_rel="$root/path-release"
+mkdir -p "$path_rel/nodecode-test-x86_64-linux/src" "$path_rel/nodecode-test-arm64-darwin/src"
+for plat in x86_64-linux arm64-darwin; do
+  printf '%s\n' '#!/bin/sh' 'case "${1:-}" in' '  --help) printf "%s\n" "usage: nodecode" ;;' '  *) exit 1 ;;' 'esac' > "$path_rel/nodecode-test-$plat/nodecode"
+  chmod +x "$path_rel/nodecode-test-$plat/nodecode"
+  tar -czf "$path_rel/nodecode-test-$plat.tar.gz" -C "$path_rel" "nodecode-test-$plat"
+  sha256sum "$path_rel/nodecode-test-$plat.tar.gz" > "$path_rel/nodecode-test-$plat.tar.gz.sha256"
+done
+mac_shim="$root/path-mac-shim"; mkdir -p "$mac_shim"
+# shellcheck disable=SC2016 # the fakes' own $1
+printf '#!/bin/sh\ncase "$1" in -s) echo Darwin ;; -m) echo arm64 ;; *) exit 1 ;; esac\n' > "$mac_shim/uname"
+# shellcheck disable=SC2016 # the fake's own $1
+printf '#!/bin/sh\n[ "$1" = -productVersion ] && echo 15.0\n' > "$mac_shim/sw_vers"
+chmod +x "$mac_shim/uname" "$mac_shim/sw_vers"
+zfail() { printf 'install-test: %s\n' "$1" >&2; cat "$root/output-path-$2" >&2; exit 1; }
+zsh_bin="$(command -v zsh 2>/dev/null || printf '/bin/zsh')"
+bash_bin="$(command -v bash 2>/dev/null || printf '/bin/bash')"
+path_line='export PATH="$HOME/.local/bin:$PATH"'
+
+# 1. Fresh macOS zsh home (no .zprofile, no .zshrc): writes .zprofile, skips .zshrc,
+# prints immediate command, and is idempotent on a second run in the same shell.
+h_mac="$root/home-mac-fresh"; mkdir -p "$h_mac"
+PATH="$mac_shim:$PATH" HOME="$h_mac" SHELL="$zsh_bin" NODECODE_HOME="$h_mac/.local/share/nodecode" \
+  NODECODE_VERSION=test NODECODE_BASE_URL="file://$path_rel" \
+  sh "$(dirname "$0")/install.sh" > "$root/output-path-mac1" 2>&1 || zfail 'fresh macOS install failed' mac1
+grep -qF "added $h_mac/.local/bin to $h_mac/.zprofile" "$root/output-path-mac1" || zfail 'macOS install did not report updating .zprofile' mac1
+grep -qF 'open a new shell, then run' "$root/output-path-mac1" || zfail 'macOS install did not tell user to open a new shell' mac1
+grep -qF 'export PATH="$HOME/.local/bin:$PATH" && nodecode' "$root/output-path-mac1" || zfail 'macOS install did not print immediate run line' mac1
+grep -qxF "$path_line" "$h_mac/.zprofile" || zfail '.zprofile is missing the PATH export' mac1
+[ ! -e "$h_mac/.zshrc" ] || zfail 'fresh macOS install unexpectedly created .zshrc' mac1
+if [ -x "$zsh_bin" ]; then
+  found_zsh="$(env -i HOME="$h_mac" "$zsh_bin" -lc 'command -v nodecode' </dev/null 2>/dev/null || true)"
+  [ "$found_zsh" = "$h_mac/.local/bin/nodecode" ] || zfail "fresh login zsh did not resolve nodecode (got: $found_zsh)" mac1
+fi
+PATH="$mac_shim:$PATH" HOME="$h_mac" SHELL="$zsh_bin" NODECODE_HOME="$h_mac/.local/share/nodecode" \
+  NODECODE_VERSION=test NODECODE_BASE_URL="file://$path_rel" \
+  sh "$(dirname "$0")/install.sh" > "$root/output-path-mac2" 2>&1 || zfail 'second macOS install failed' mac2
+[ "$(grep -cF "$path_line" "$h_mac/.zprofile")" -eq 1 ] || zfail 'second macOS install duplicated .zprofile line' mac2
+grep -qF 'added ' "$root/output-path-mac2" && zfail 'second macOS install reported adding PATH again' mac2
+
+# 2. macOS zsh with pre-existing .zshrc lacking trailing newline (and commented-out PATH):
+# updates both .zprofile and .zshrc without corrupting the last line, and stays idempotent.
+h_mac_rc="$root/home-mac-zshrc"; mkdir -p "$h_mac_rc"
+printf '# export PATH="$HOME/.local/bin:$PATH"\nalias ll="ls -la"' > "$h_mac_rc/.zshrc"
+PATH="$mac_shim:$PATH" HOME="$h_mac_rc" SHELL="$zsh_bin" NODECODE_HOME="$h_mac_rc/.local/share/nodecode" \
+  NODECODE_VERSION=test NODECODE_BASE_URL="file://$path_rel" \
+  sh "$(dirname "$0")/install.sh" > "$root/output-path-macrc" 2>&1 || zfail 'macOS .zshrc install failed' macrc
+grep -qF "added $h_mac_rc/.local/bin to $h_mac_rc/.zprofile and $h_mac_rc/.zshrc" "$root/output-path-macrc" \
+  || zfail 'macOS install did not report updating .zprofile and .zshrc' macrc
+[ "$(sed -n '2p' "$h_mac_rc/.zshrc")" = 'alias ll="ls -la"' ] || zfail '.zshrc existing line was corrupted' macrc
+[ "$(sed -n '3p' "$h_mac_rc/.zshrc")" = "$path_line" ] || zfail '.zshrc did not get PATH line on its own line' macrc
+PATH="$mac_shim:$PATH" HOME="$h_mac_rc" SHELL=/nonexistent/zsh NODECODE_HOME="$h_mac_rc/.local/share/nodecode" \
+  NODECODE_VERSION=test NODECODE_BASE_URL="file://$path_rel" \
+  sh "$(dirname "$0")/install.sh" > "$root/output-path-macrc2" 2>&1 || zfail 'repeat macOS .zshrc install failed' macrc2
+[ "$(grep -cxF "$path_line" "$h_mac_rc/.zprofile")" -eq 1 ] || zfail '.zprofile duplicated without login probe' macrc2
+[ "$(grep -cxF "$path_line" "$h_mac_rc/.zshrc")" -eq 1 ] || zfail '.zshrc duplicated without login probe' macrc2
+
+# 3. Linux bash whose ~/.profile already adds ~/.local/bin (Ubuntu/Debian default):
+# leaves ~/.profile untouched.
+h_ubu="$root/home-ubuntu"; mkdir -p "$h_ubu"
+printf 'if [ -d "$HOME/.local/bin" ]; then\n  PATH="$HOME/.local/bin:$PATH"\nfi\n' > "$h_ubu/.profile"
+cp "$h_ubu/.profile" "$root/ubuntu-profile.before"
+PATH="$fake_bin:$PATH" HOME="$h_ubu" SHELL="$bash_bin" NODECODE_HOME="$h_ubu/.local/share/nodecode" \
+  NODECODE_VERSION=test NODECODE_BASE_URL="file://$path_rel" \
+  sh "$(dirname "$0")/install.sh" > "$root/output-path-ubu" 2>&1 || zfail 'Ubuntu-style Linux install failed' ubu
+cmp -s "$h_ubu/.profile" "$root/ubuntu-profile.before" || zfail 'install modified a ~/.profile that already adds ~/.local/bin' ubu
+grep -qF 'added ' "$root/output-path-ubu" && zfail 'Ubuntu-style install claimed to edit a profile' ubu
+grep -qF 'export PATH="$HOME/.local/bin:$PATH" && nodecode' "$root/output-path-ubu" || zfail 'Ubuntu-style install missed immediate run line' ubu
+
+# 4. Linux bash with ~/.bash_profile shadowing ~/.profile and existing ~/.bashrc:
+# updates ~/.bash_profile and ~/.bashrc, leaves ~/.profile untouched.
+h_bp="$root/home-bash-profile"; mkdir -p "$h_bp"
+printf '# custom bash_profile\n' > "$h_bp/.bash_profile"
+printf '# custom bashrc\n' > "$h_bp/.bashrc"
+PATH="$fake_bin:$PATH" HOME="$h_bp" SHELL="$bash_bin" NODECODE_HOME="$h_bp/.local/share/nodecode" \
+  NODECODE_VERSION=test NODECODE_BASE_URL="file://$path_rel" \
+  sh "$(dirname "$0")/install.sh" > "$root/output-path-bp" 2>&1 || zfail 'bash_profile install failed' bp
+grep -qxF "$path_line" "$h_bp/.bash_profile" || zfail '.bash_profile did not get PATH line' bp
+grep -qxF "$path_line" "$h_bp/.bashrc" || zfail '.bashrc did not get PATH line' bp
+[ ! -e "$h_bp/.profile" ] || zfail 'created ~/.profile even though ~/.bash_profile exists' bp
+
+# 5. Read-only ~/.zprofile: does not fail the install; falls back to manual echo line.
+if [ "$(id -u)" -ne 0 ]; then
+  h_ro="$root/home-ro"; mkdir -p "$h_ro"
+  printf '# managed by nix\n' > "$h_ro/.zprofile"
+  chmod 444 "$h_ro/.zprofile"
+  PATH="$mac_shim:$PATH" HOME="$h_ro" SHELL="$zsh_bin" NODECODE_HOME="$h_ro/.local/share/nodecode" \
+    NODECODE_VERSION=test NODECODE_BASE_URL="file://$path_rel" \
+    sh "$(dirname "$0")/install.sh" > "$root/output-path-ro" 2>&1 || { chmod 644 "$h_ro/.zprofile"; zfail 'read-only .zprofile broke install' ro; }
+  chmod 644 "$h_ro/.zprofile"
+  grep -qF "add $h_ro/.local/bin to your PATH:" "$root/output-path-ro" || zfail 'read-only .zprofile did not fall back to manual instruction' ro
+  grep -qF 'export PATH="$HOME/.local/bin:$PATH" && nodecode' "$root/output-path-ro" || zfail 'read-only .zprofile missed immediate run line' ro
+fi
+
+# 6. --no-modify-path and already-on-PATH leave shell profiles untouched.
+h_nomod="$root/home-nomod"; mkdir -p "$h_nomod"
+PATH="$mac_shim:$PATH" HOME="$h_nomod" SHELL="$zsh_bin" NODECODE_HOME="$h_nomod/.local/share/nodecode" \
+  NODECODE_VERSION=test NODECODE_BASE_URL="file://$path_rel" \
+  sh "$(dirname "$0")/install.sh" --no-modify-path > "$root/output-path-nomod" 2>&1 || zfail '--no-modify-path macOS install failed' nomod
+[ ! -e "$h_nomod/.zprofile" ] && [ ! -e "$h_nomod/.local/bin/nodecode" ] || zfail '--no-modify-path touched .zprofile or .local/bin' nomod
+
+h_onpath="$root/home-onpath"; mkdir -p "$h_onpath/.local/bin"
+PATH="$mac_shim:$h_onpath/.local/bin:$PATH" HOME="$h_onpath" SHELL="$zsh_bin" NODECODE_HOME="$h_onpath/.local/share/nodecode" \
+  NODECODE_VERSION=test NODECODE_BASE_URL="file://$path_rel" \
+  sh "$(dirname "$0")/install.sh" > "$root/output-path-onpath" 2>&1 || zfail 'already-on-PATH install failed' onpath
+[ ! -e "$h_onpath/.zprofile" ] || zfail 'already-on-PATH install created .zprofile' onpath
+grep -qF 'or run it now' "$root/output-path-onpath" && zfail 'already-on-PATH printed immediate run hint' onpath
+
+# 7. Fish shell writes fish_add_path into conf.d/nodecode.fish and prints fish syntax.
+h_fish="$root/home-fish"; mkdir -p "$h_fish"
+PATH="$fake_bin:$PATH" HOME="$h_fish" SHELL=/nonexistent/fish NODECODE_HOME="$h_fish/.local/share/nodecode" \
+  NODECODE_VERSION=test NODECODE_BASE_URL="file://$path_rel" \
+  sh "$(dirname "$0")/install.sh" > "$root/output-path-fish" 2>&1 || zfail 'fish install failed' fish
+grep -qxF 'fish_add_path "$HOME/.local/bin"' "$h_fish/.config/fish/conf.d/nodecode.fish" || zfail 'fish conf.d file missing fish_add_path' fish
+grep -qF 'fish_add_path "$HOME/.local/bin"; and nodecode' "$root/output-path-fish" || zfail 'fish install missed fish immediate run line' fish
+printf '%s\n' 'install-test: shell profiles are updated idempotently for zsh, bash and fish, with safe fallbacks'

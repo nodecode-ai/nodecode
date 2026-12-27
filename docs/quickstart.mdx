@@ -28,6 +28,8 @@ nodecode: current is 9608b582e
 nodecode: linked /home/you/.local/bin/nodecode
 nodecode: the executable runs
 nodecode: open a new shell, then run 'nodecode' to start; the first launch opens the setup wizard
+nodecode: or run it now in this shell:
+  export PATH="$HOME/.local/bin:$PATH" && nodecode
 ```
 
 </For>
@@ -48,10 +50,11 @@ nodecode: sha256 verified
 nodecode: laid out 9608b582e at /Users/you/.local/share/nodecode/9608b582e
 nodecode: current is 9608b582e
 nodecode: linked /Users/you/.local/bin/nodecode
+nodecode: added /Users/you/.local/bin to /Users/you/.zprofile
 nodecode: the executable runs
-nodecode: add /Users/you/.local/bin to your PATH:
-  echo 'export PATH="$HOME/.local/bin:$PATH"' >> /Users/you/.zprofile
-then open a new shell and run 'nodecode' to start; the first launch opens the setup wizard
+nodecode: open a new shell, then run 'nodecode' to start; the first launch opens the setup wizard
+nodecode: or run it now in this shell:
+  export PATH="$HOME/.local/bin:$PATH" && nodecode
 ```
 
 </For>
@@ -88,8 +91,8 @@ Requirements and flags: [Install](install.mdx).
 </Mistake>
 <Mistake os="linux macos">
 <What>Installing again after `nodecode: command not found`</What>
-<Why>`~/.local/bin` is not on your PATH yet. A second install changes nothing.</Why>
-<Instead>Add the line the installer printed to <Only os="linux">`~/.profile`</Only><Only os="macos">`~/.zprofile`</Only>. Open a new shell.</Instead>
+<Why>The shell you installed from keeps the PATH it started with. A second install changes nothing.</Why>
+<Instead>Open a new shell, or run `export PATH="$HOME/.local/bin:$PATH" && nodecode` in the current one.</Instead>
 </Mistake>
 <Mistake os="linux macos">
 <What>Keeping an older `nodecode` first on PATH</What>
