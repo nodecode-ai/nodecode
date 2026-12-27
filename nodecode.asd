@@ -681,6 +681,7 @@ of stacking."
      (:file "tui/own-models-test")
      (:file "tui/profile-delete-test")
      (:file "tui/composer-test")
+     (:file "tui/composer-file-completion-test")
      (:file "tui/composer-sigils-test")
      (:file "tui/composer-lanes-test")
      (:file "tui/composer-highlight-test")

@@ -622,6 +622,7 @@ click of a double-click — the same cell within 400ms."
 the selection anchor and its drag flag."
   (setf (chat-model-pressed-tool-row model) nil
         (chat-model-pressed-link model) nil
+        (chat-model-armed-suggestion model) nil
         (chat-model-pressed-stop model) nil
         (chat-model-pressed-exec model) nil
         (chat-model-selection-anchor model) nil
@@ -675,7 +676,13 @@ the transcript's lane or the draft's text can lay a mark."
     (cond
       (target
        (setf (chat-model-pressed-link model) target
-             (chat-model-selection-anchor model) cell))
+             (chat-model-selection-anchor model) cell)
+       (when (and (consp target) (eq :suggestion (car target)))
+         (let* ((rows (composer-suggestions-for model))
+                (idx (cdr target))
+                (row (and (< -1 idx (length rows)) (nth idx rows))))
+           (setf (chat-model-armed-suggestion model)
+                 (and row (composer-suggestion-text row))))))
       ((composer-press model cell))
       (t
        (setf (chat-model-selection-anchor model) cell)
@@ -1457,14 +1464,22 @@ its notice said in the status; a click never hands the program a command."
                     ((and group (not (eq group item))) group.key)))
         (render-disclosure-at-cursor model item line y))))
 
-(defun release-frame-target (model uri)
+(defun release-frame-target (model uri &optional armed-suggestion)
   "Activate a target still under the release on the composed frame."
   (case (and (consp uri) (car uri))
     (:dialog-tab (picker-tab-pick model (cdr uri)))
     (:key (hint-key-press (cdr uri)))
     (:suggestion
-     (setf (chat-model-slash-selection model) (cdr uri))
-     (nlt:make-key-press-msg :code :enter))
+     (let* ((index (cdr uri))
+            (rows (composer-suggestions-for model))
+            (at (and (< -1 index (length rows)) (nth index rows)))
+            (chosen (cond ((null armed-suggestion) (and at index))
+                          ((and at (string= armed-suggestion (composer-suggestion-text at))) index)
+                          (t (position armed-suggestion rows
+                                       :key #'composer-suggestion-text :test #'string=)))))
+       (when chosen
+         (setf (chat-model-slash-selection model) chosen)
+         (nlt:make-key-press-msg :code :enter))))
     (:command
      (let* ((dialog (chat-model-dialog model))
             (kind (and (picker-dialog-p dialog) (picker-dialog-kind dialog))))
@@ -1475,7 +1490,7 @@ its notice said in the status; a click never hands the program a command."
        (render-state model)))
     (t (open-target-or-say model uri))))
 
-(defun release-pointer-link (model uri x y line column)
+(defun release-pointer-link (model uri x y line column &optional armed-suggestion)
   "Release the pressed link only over the same target; status hints only hover."
   (when (eq uri :status-hint) (return-from release-pointer-link nil))
   (flet ((same-link-p () (and line (equal uri (link-at-position model line column)))))
@@ -1492,7 +1507,8 @@ its notice said in the status; a click never hands the program a command."
          (setf (chat-model-expanded-tool-call model)
                (if (and run (not (tool-group-open-p group current))) (list :fold key) key))
          (render-disclosure-at-cursor model row line y)))
-      ((equal uri (frame-target-at-position model x y)) (release-frame-target model uri))
+      ((equal uri (frame-target-at-position model x y))
+       (release-frame-target model uri armed-suggestion))
       ((and (consp uri) (eq :home (car uri)) (equal uri (home-command-at-position model line column)))
        (if (eq :mark (cdr uri))
            (click-mark model)
@@ -1501,24 +1517,25 @@ its notice said in the status; a click never hands the program a command."
 
 (defun release-armed-click (model x y item stop exec link)
   "After capture, confirm only the pressed object under the release cell."
-  (disarm-pointer model)
-  (multiple-value-bind (line column) (frame-transcript-position model x y)
-    (cond
-      (item
-       (when (and line (eq item (transcript-item-at-line model line)))
-         (toggle-clicked-item model item line y)))
-      (stop
-       (when (and line (eql stop (band-stop-at model line column)))
-         (interrupt-band-exec model stop)
-         (render-status-frame model)))
-      (exec
-       (when-let (row (and line (band-exec-row-at model line)))
-         (when (eql exec (bg-band-row-shell-session-id row))
-           (let ((key (band-row-expand-key row)))
-             (setf (chat-model-expanded-tool-call model)
-                   (unless (equal key (chat-model-expanded-tool-call model)) key)))
-           (render-disclosure-at-cursor model row line y))))
-      (link (release-pointer-link model link x y line column)))))
+  (let ((armed (chat-model-armed-suggestion model)))
+    (disarm-pointer model)
+    (multiple-value-bind (line column) (frame-transcript-position model x y)
+      (cond
+        (item
+         (when (and line (eq item (transcript-item-at-line model line)))
+           (toggle-clicked-item model item line y)))
+        (stop
+         (when (and line (eql stop (band-stop-at model line column)))
+           (interrupt-band-exec model stop)
+           (render-status-frame model)))
+        (exec
+         (when-let (row (and line (band-exec-row-at model line)))
+           (when (eql exec (bg-band-row-shell-session-id row))
+             (let ((key (band-row-expand-key row)))
+               (setf (chat-model-expanded-tool-call model)
+                     (unless (equal key (chat-model-expanded-tool-call model)) key)))
+             (render-disclosure-at-cursor model row line y))))
+        (link (release-pointer-link model link x y line column armed))))))
 
 (defun handle-mouse-release (model msg &aux (x msg.x) (y msg.y) (dialog (chat-model-dialog model))
                                             (left (eq :left (nlt:mouse-event-button msg)))
