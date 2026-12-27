@@ -183,6 +183,8 @@ Nodecode is free, under the MIT license. It runs on your own provider key and th
 
 Any provider that speaks one of four wire dialects: `openai-completions`, `openai-responses`, `anthropic` or `google`. `/models` connects a provider from the [models.dev](https://models.dev) catalog, saves its key in `~/.nodecode/auth.json` and picks its model; a local server works through `base_url`. Its Backup tab lists the models a failing turn moves on to. See [Models and providers](https://nodecode.ai/docs/models).
 
+For security work, open `/models` and pick `nodecode` → [Cyber v1](https://nodecode.ai/cyber), an abliterated version of DeepSeek V4.1 Flash.
+
 </details>
 
 <details>
