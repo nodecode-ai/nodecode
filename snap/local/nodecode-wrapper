@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+
+export LD_LIBRARY_PATH="$SNAP/usr/lib/x86_64-linux-gnu:$SNAP/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export PATH="$SNAP/usr/bin:$PATH"
+export GIT_EXEC_PATH="$SNAP/usr/lib/git-core"
+export GIT_TEMPLATE_DIR="$SNAP/usr/share/git-core/templates"
+
+if [ ! -f /etc/ssl/certs/ca-certificates.crt ] && [ -f "$SNAP/etc/ssl/certs/ca-certificates.crt" ]; then
+  export SSL_CERT_FILE="$SNAP/etc/ssl/certs/ca-certificates.crt"
+  export GIT_SSL_CAINFO="$SNAP/etc/ssl/certs/ca-certificates.crt"
+fi
+
+if [ -z "${NODECODE_HOME:-}" ] && [ -n "${SNAP_USER_COMMON:-}" ]; then
+  export NODECODE_HOME="$SNAP_USER_COMMON"
+fi
+
+exec "$SNAP/opt/nodecode/nodecode" "$@"

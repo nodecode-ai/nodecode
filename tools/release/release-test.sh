@@ -236,6 +236,40 @@ for script in tools/ci/ci-macos.sh tools/ci/ci-macos-intel.sh tools/release/pack
 done
 say 'every script a workflow or another script runs by path is executable in git'
 
+# --- snap: one Linux archive, and no channel for a rehearsal -------------------
+(
+  mkdir "$root/snap"
+  cd "$root/snap"
+  name="nodecode-$label-x86_64-linux"
+  mkdir -p "$name/src/cells"
+  touch "$name/src/nodecode.asd" "$name/README.txt" "$name/install.sh"
+  printf 'binary with appended core\n' > "$name/nodecode"
+  chmod +x "$name/nodecode"
+  tar -czf "$name.tar.gz" "$name"
+  sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+  stage() { "$here/snap-stage.sh" "$1" 1.2.3 "$label" . "$1"; }
+  for snap_mode in publish nightly rehearse; do
+    case $snap_mode in
+      publish)  channel=stable; version=1.2.3 ;;
+      nightly)  channel=edge;   version=1.2.3+$label ;;
+      rehearse) channel='';     version=1.2.3 ;;
+    esac
+    stage "$snap_mode" > actual
+    printf 'channel=%s\nversion=%s\n' "$channel" "$version" | cmp - actual
+    grep -Fxq "version: \"$version\"" "$snap_mode/snap/snapcraft.yaml"
+    grep -Fxq 'confinement: strict' "$snap_mode/snap/snapcraft.yaml"
+    test -x "$snap_mode/snap/local/nodecode-wrapper"
+    cmp "$name/nodecode" "$snap_mode/payload/nodecode"
+    test ! -e "$snap_mode/payload/install.sh"
+  done
+  if stage unknown 2>/dev/null; then fail 'unknown snap mode accepted'; fi
+  echo changed >> "$name.tar.gz"
+  if "$here/snap-stage.sh" publish 1.2.3 "$label" . corrupt >/dev/null 2>&1; then
+    fail 'snap staged from a corrupt archive'
+  fi
+)
+say 'snap uses the checked Linux tarball, stable for tags, edge for nightlies and no upload for rehearsals'
+
 # --- release-check.sh -----------------------------------------------------------
 # No real host is ever read: a pointer read goes to the .invalid host, or to
 # the stub curl the later checks put on PATH.
@@ -456,7 +490,9 @@ nightly() {
 tree_of() { git -C "$work" rev-parse "$1^{tree}"; }
 nightly NODECODE_RELEASE_GREEN_TREES="$(tree_of "$first")" || fail "the nightly check failed: $(cat "$root/check-out")"
 grep -qx "commit=$first" "$root/gh-output" || fail "the nightly did not pick the newest green commit: $(cat "$root/gh-output")"
-grep -qx 'mode=nightly' "$root/gh-output" && grep -qx 'skip=false' "$root/gh-output" || fail "a green commit was skipped: $(cat "$root/gh-output")"
+if ! grep -qx 'mode=nightly' "$root/gh-output" || ! grep -qx 'skip=false' "$root/gh-output"; then
+  fail "a green commit was skipped: $(cat "$root/gh-output")"
+fi
 nightly NODECODE_RELEASE_GREEN_TREES="$(printf '%s\n' "$(tree_of "$first")" "$(tree_of "$second")")" || fail 'the nightly check failed'
 grep -qx "commit=$second" "$root/gh-output" || fail "the nightly did not take main's head when it is green: $(cat "$root/gh-output")"
 say "a nightly builds main's newest green commit"
