@@ -64,6 +64,8 @@ nodecode: current is 9608b582e
 nodecode: linked /home/you/.local/bin/nodecode
 nodecode: the executable runs
 nodecode: open a new shell, then run 'nodecode' to start; the first launch opens the setup wizard
+nodecode: or run it now in this shell:
+  export PATH="$HOME/.local/bin:$PATH" && nodecode
 ```
 
 </Run>
@@ -82,10 +84,11 @@ nodecode: sha256 verified
 nodecode: laid out 9608b582e at /Users/you/.local/share/nodecode/9608b582e
 nodecode: current is 9608b582e
 nodecode: linked /Users/you/.local/bin/nodecode
+nodecode: added /Users/you/.local/bin to /Users/you/.zprofile
 nodecode: the executable runs
-nodecode: add /Users/you/.local/bin to your PATH:
-  echo 'export PATH="$HOME/.local/bin:$PATH"' >> /Users/you/.zprofile
-then open a new shell and run 'nodecode' to start; the first launch opens the setup wizard
+nodecode: open a new shell, then run 'nodecode' to start; the first launch opens the setup wizard
+nodecode: or run it now in this shell:
+  export PATH="$HOME/.local/bin:$PATH" && nodecode
 ```
 
 </Run>
@@ -111,7 +114,7 @@ nodecode: the executable runs
 
 </For>
 
-<Only os="linux macos">Open a new shell.</Only><Only os="windows">The window you pasted into runs it now; so does a new one.</Only> Then:
+<Only os="linux macos">Open a new shell (or run the `export PATH=...` line it printed).</Only><Only os="windows">The window you pasted into runs it now; so does a new one.</Only> Then:
 
 ```sh
 nodecode --version
@@ -154,7 +157,7 @@ Run `nodecode` to start. Next: [Quickstart](quickstart.mdx).
 <Mistake os="linux macos">
 <What>Installing again after `nodecode: command not found`</What>
 <Why>The shell you installed from keeps the PATH it started with. A second install changes nothing.</Why>
-<Instead>Open a new shell. If the run ended with `add … to your PATH`, run the `echo` line it printed first.</Instead>
+<Instead>Open a new shell, or run the `export PATH=... && nodecode` line the installer printed. If your profile was read-only and it printed `add … to your PATH`, run that `echo` line first.</Instead>
 </Mistake>
 <Mistake os="windows">
 <What>Pasting the line into Command Prompt</What>
@@ -308,9 +311,9 @@ Your data lives in the home, <Only os="linux macos">`~/.nodecode/`</Only><Only o
 
 <Mistakes>
 <Mistake os="linux macos">
-<What>Waiting for the installer to edit your profile</What>
-<Why>It never writes to <Only os="linux">`~/.profile`</Only><Only os="macos">`~/.zprofile`</Only>. It prints the line to add and stops there.</Why>
-<Instead>Run the `echo` line it printed, then open a new shell.</Instead>
+<What>Running `nodecode` in the same shell right after installing</What>
+<Why>A piped installer runs in a child `sh` and cannot change the open shell's `PATH`, even after adding `~/.local/bin` to <Only os="linux">`~/.profile`</Only><Only os="macos">`~/.zprofile`</Only>.</Why>
+<Instead>Open a new shell, or run `export PATH="$HOME/.local/bin:$PATH" && nodecode` in the current one.</Instead>
 </Mistake>
 <Mistake os="linux macos">
 <What>Keeping an older `nodecode` first on PATH</What>
@@ -347,7 +350,7 @@ curl -fsSL https://nodecode.ai/install.sh | NODECODE_CHANNEL=stable sh -s -- --s
 
 | Flag | Does |
 | --- | --- |
-| `--no-modify-path` | No link in `~/.local/bin`. It prints the path to run. |
+| `--no-modify-path` | No link in `~/.local/bin` and no shell profile edits. It prints the path to run. |
 | `--stage` | Lays the version out and probes it. `current` stays. Nothing restarts. |
 | `--link` | Points `current` at a version laid out earlier. No download. Needs `NODECODE_VERSION`. |
 | `--force` | Downloads and lays the version out again, even when it is already laid out and answers. |

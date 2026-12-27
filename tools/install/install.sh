@@ -34,7 +34,7 @@
 #                      or a folder as file://
 #   NODECODE_HOME      install here instead of ~/.local/share/nodecode
 #   NODECODE_STAGE     full (the default), stage or link -- see below
-#   --no-modify-path   leave ~/.local/bin alone and print what to add
+#   --no-modify-path   leave ~/.local/bin and shell profiles alone and print what to run
 #   --stage            lay the version out beside the others and stop:
 #                      `current' does not move, nothing restarts. What a
 #                      running organism does before it classifies an
@@ -393,26 +393,138 @@ ln -sfn "$VERSION" "$HOME_DIR/current"
 say "current is $VERSION"
 
 path_step=''
+now_step=''
 if [ "$MODIFY_PATH" -eq 1 ]; then
   mkdir -p "$BIN_DIR"
   ln -sfn "$HOME_DIR/current/nodecode" "$BIN_DIR/nodecode"
   say "linked $BIN_DIR/nodecode"
-  # zsh is the Mac's login shell, and reads ~/.zprofile, never ~/.profile.
-  [ "$platform" = darwin ] && profile=~/.zprofile || profile=~/.profile
-  # One PATH step, said once at the end: a new shell alone when its profile
-  # already adds ~/.local/bin once the folder exists (Debian's and Ubuntu's
-  # do), the line to add first when it does not. A login shell with a bare
-  # environment is what a new terminal reads; `timeout' keeps a profile that
-  # waits from holding it.
+  # One PATH step, said once at the end. When $BIN_DIR is not on the current
+  # PATH, first probe a fresh login shell: Debian and Ubuntu's ~/.profile
+  # already add ~/.local/bin once the folder exists, so nothing needs writing
+  # there. When a login shell still misses it (default macOS zsh, or Linux
+  # profiles without ~/.local/bin), append the PATH line to the shell's profile
+  # idempotently (and ~/.zshrc / ~/.bashrc when already present, for non-login
+  # terminals), falling back to printing the echo line if the file cannot be
+  # written. `timeout' keeps a slow profile from holding the probe.
   case ":$PATH:" in
     *":$BIN_DIR:"*) ;;
-    *) limit=''; have timeout && limit='timeout 5'
-       case "$($limit env -i HOME="$HOME" "${SHELL:-/bin/sh}" -lc 'printf ":%s:" "$PATH"' </dev/null 2>/dev/null || true)" in
-         *":$BIN_DIR:"*) path_step='open a new shell, then' ;;
-         *) path_step="add $BIN_DIR to your PATH:
-  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> $profile
-then open a new shell and" ;;
-       esac ;;
+    *)
+      shell_path="${SHELL:-}"
+      if [ -z "$shell_path" ] && [ "$platform" = darwin ] && [ -x /bin/zsh ]; then
+        shell_path=/bin/zsh
+      fi
+      shell_name="${shell_path##*/}"
+      if [ -z "$shell_name" ]; then
+        [ "$platform" = darwin ] && shell_name=zsh || shell_name='sh'
+      fi
+      login_shell="${shell_path:-/bin/sh}"
+      run_with_timeout() {
+        if have timeout; then timeout 5 "$@"; else "$@"; fi
+      }
+      login_path=''
+      if [ -x "$login_shell" ]; then
+        if [ "$shell_name" = fish ]; then
+          if [ -n "${XDG_CONFIG_HOME:-}" ]; then
+            login_path="$(run_with_timeout env -i HOME="$HOME" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" "$login_shell" -lc 'printf ":%s:" (string join : $PATH)' </dev/null 2>/dev/null || true)"
+          else
+            login_path="$(run_with_timeout env -i HOME="$HOME" "$login_shell" -lc 'printf ":%s:" (string join : $PATH)' </dev/null 2>/dev/null || true)"
+          fi
+        elif [ -n "${ZDOTDIR:-}" ] && [ "$shell_name" = zsh ]; then
+          login_path="$(run_with_timeout env -i HOME="$HOME" ZDOTDIR="$ZDOTDIR" "$login_shell" -lc 'printf ":%s:" "$PATH"' </dev/null 2>/dev/null || true)"
+        else
+          login_path="$(run_with_timeout env -i HOME="$HOME" "$login_shell" -lc 'printf ":%s:" "$PATH"' </dev/null 2>/dev/null || true)"
+        fi
+      fi
+      path_line='export PATH="$HOME/.local/bin:$PATH"'
+      now_step='export PATH="$HOME/.local/bin:$PATH" && nodecode'
+      if [ "$shell_name" = fish ]; then
+        path_line='fish_add_path "$HOME/.local/bin"'
+        now_step='fish_add_path "$HOME/.local/bin"; and nodecode'
+      fi
+      case "$login_path" in
+        *":$BIN_DIR:"*)
+          path_step='open a new shell, then'
+          ;;
+        *)
+          file_has_bin() {
+            [ -f "$1" ] || return 1
+            awk -v b="$BIN_DIR" '
+              /^[[:space:]]*#/ { next }
+              (index($0, "PATH") || index($0, "path")) &&
+                (index($0, "$HOME/.local/bin") || index($0, "${HOME}/.local/bin") || index($0, "~/.local/bin") || index($0, b)) {
+                  found=1; exit
+              }
+              END { exit !found }
+            ' "$1" 2>/dev/null
+          }
+          append_path_line() {
+            file_has_bin "$1" && return 2
+            (
+              dir="$(dirname "$1")"
+              [ -d "$dir" ] || mkdir -p "$dir"
+              if [ -s "$1" ] && [ -n "$(tail -c 1 "$1" 2>/dev/null)" ]; then
+                printf '\n' >> "$1"
+              fi
+              printf '%s\n' "$path_line" >> "$1"
+            ) 2>/dev/null
+          }
+          primary=''
+          secondary=''
+          case "$shell_name" in
+            zsh)
+              zdot="${ZDOTDIR:-$HOME}"
+              primary="$zdot/.zprofile"
+              [ -f "$zdot/.zshrc" ] && secondary="$zdot/.zshrc"
+              ;;
+            bash)
+              if [ -f "$HOME/.bash_profile" ]; then
+                primary="$HOME/.bash_profile"
+              elif [ -f "$HOME/.bash_login" ]; then
+                primary="$HOME/.bash_login"
+              elif [ "$platform" = darwin ]; then
+                primary="$HOME/.bash_profile"
+              else
+                primary="$HOME/.profile"
+              fi
+              [ -f "$HOME/.bashrc" ] && secondary="$HOME/.bashrc"
+              ;;
+            fish)
+              primary="${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/nodecode.fish"
+              ;;
+            *)
+              [ "$platform" = darwin ] && primary="$HOME/.zprofile" || primary="$HOME/.profile"
+              ;;
+          esac
+          updated=''
+          primary_ok=0
+          rc=0
+          append_path_line "$primary" || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            updated="$primary"
+            primary_ok=1
+          elif [ "$rc" -eq 2 ]; then
+            primary_ok=1
+          fi
+          if [ -n "$secondary" ]; then
+            rc=0
+            append_path_line "$secondary" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              updated="${updated:+$updated and }$secondary"
+            fi
+          fi
+          if [ -n "$updated" ]; then
+            say "added $BIN_DIR to $updated"
+          fi
+          if [ "$primary_ok" -eq 1 ]; then
+            path_step='open a new shell, then'
+          else
+            path_step="add $BIN_DIR to your PATH:
+  echo '$path_line' >> $primary
+then open a new shell and"
+          fi
+          ;;
+      esac
+      ;;
   esac
 else
   say "run it at $HOME_DIR/current/nodecode"
@@ -675,3 +787,7 @@ if [ -d "$cells" ]; then
 fi
 
 say "${path_step:+$path_step }run 'nodecode' to start; the first launch opens the setup wizard"
+if [ -n "$now_step" ]; then
+  say "or run it now in this shell:
+  $now_step"
+fi
