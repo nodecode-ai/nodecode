@@ -576,7 +576,7 @@ UNPAINTED also lets a dialog without a panel capture a press."
   (bind (((rows _ count) (composer-dropdown-geometry model))
          (height (frame-height model))
          (first (and rows (1+ (- height (if (shell-footer-p height) 3 2) rows)))))
-    (when (and rows (<= first y (+ first (1- rows))))
+    (when (and rows (plusp count) (<= first y (+ first (1- rows))))
       (setf (chat-model-slash-selection model)
             (alexandria:clamp (+ (min (chat-model-slash-selection model) (1- count)) delta)
                               0 (1- count)))
@@ -1469,6 +1469,9 @@ its notice said in the status; a click never hands the program a command."
   (case (and (consp uri) (car uri))
     (:dialog-tab (picker-tab-pick model (cdr uri)))
     (:key (hint-key-press (cdr uri)))
+    (:cancel-deep-search
+     (cancel-composer-deep-search model (cdr uri))
+     nil)
     (:suggestion
      (let* ((index (cdr uri))
             (rows (composer-suggestions-for model))

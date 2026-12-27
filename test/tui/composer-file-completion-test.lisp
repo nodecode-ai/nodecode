@@ -403,3 +403,128 @@ and shallow decoys."
                                      (lambda () (null (nle::chat-model-deep-search-in-flight model)))) "worker error retires in-flight flag")
                      (is (getf (nle::chat-model-deep-search-result model) :error-p) "worker error lands terminal :error-p result")))
               (setf (nlt:program-running program) nil))))))))
+
+;;; --- (F) Incomplete-index chrome, Shift+Tab UX, Esc & cancel click safety --
+
+(defun press-shift-tab (model)
+  "Deliver Shift+Tab (CSI Z / Mod-Shift Tab) to MODEL."
+  (nle:update model (nlt:make-key-press-msg :code :tab :mod nlt:+mod-shift+)))
+
+(deftest deep-search-ui-chrome-shift-tab-and-honest-incomplete-states ()
+  (with-temp-workspace (dir)
+    (populate-oversized-tree dir)
+    (with-saved-globals ((nle::*composer-catalog-cache-path* nil))
+      (uiop:with-current-directory (dir)
+        (with-frame-model (model 100 24 :session-id "deep-ui")
+          (let ((program (nlt:make-program model)))
+            (setf (nlt:program-running program) t model.program program)
+            (flet ((frame-text ()
+                     (format nil "~{~a~%~}" (mapcar #'nle::plain-frame-row (nle::compose-frame model))))
+                   (texts ()
+                     (mapcar #'nle::composer-suggestion-text (nle::composer-suggestions-for model))))
+              (unwind-protect
+                   (progn
+                     ;; Walk catalog first so model knows workspace is truncated.
+                     (type-keys model "check @only-deep-unique")
+                     (is (land-until model program (lambda () (nle::chat-model-file-catalog-loaded model))))
+                     (is (nle::chat-model-file-catalog-truncated model))
+                     (is (null (texts)) "uncatalogued target is absent before deep search")
+                     ;; Chrome shows honest capped status and Shift+Tab affordance even with 0 rows.
+                     (let ((rendered (frame-text)))
+                       (is (search "index capped (2048 files)" rendered) "truncated index chrome is visible")
+                       (is (search "shift+tab" rendered) "Shift+Tab affordance is visible"))
+                     ;; Mouse wheel over a 0-row chrome-only dropdown does not error.
+                     (let* ((rows (nle::compose-frame model))
+                            (y (1+ (or (position-if (lambda (r) (search "index capped" (nle::plain-frame-row r))) rows) 0))))
+                       (nle:update model (nlt:make-mouse-wheel-msg :x 5 :y y :direction :down :count 1))
+                       (is (= 0 (nle::chat-model-slash-selection model)) "wheel on chrome-only dropdown keeps selection at 0"))
+                     ;; Shift+Tab starts bounded deep search and renders generation-scoped cancel link.
+                     (press-shift-tab model)
+                     (let* ((inflight (nle::chat-model-deep-search-in-flight model))
+                            (gen (getf inflight :gen))
+                            (rendered (frame-text)))
+                       (is inflight "Shift+Tab starts deep search")
+                       (is (search "searching workspace deeper" rendered) "in-flight chrome renders")
+                       (multiple-value-bind (x y) (frame-cell-of model "cancel")
+                         (is (equal (cons :cancel-deep-search gen)
+                                    (nle::frame-target-at-position model (1+ x) y)) "cancel link uses generation-specific target, never generic (:key . \"esc\")")))
+                     ;; Landing reveals the uncatalogued match and Tab accepts it retaining prose.
+                     (is (land-until model program
+                                     (lambda () (member "packages/core-kernel/docs/guides/only-deep-unique.md"
+                                                        (texts) :test #'string=))) "deep search lands uncatalogued target")
+                     (press model :tab)
+                     (is-composer model "check @packages/core-kernel/docs/guides/only-deep-unique.md " "Tab accepts deep result retaining prose")
+                     ;; Honest incomplete states: exhausted entry bound, error dirs, results cap, folder cap.
+                     (nle::editor-reset (nle::chat-model-editor model))
+                     (type-keys model "@missing-thing")
+                     (let ((root (nlk:native-folder-path dir)))
+                       (setf (nle::chat-model-deep-search-result model)
+                             (list :gen (nle::chat-model-deep-search-generation model)
+                                   :root root :query "missing-thing" :paths nil
+                                   :truncated-p t :reason :entries :unreadable-dirs 0 :error-dirs 0))
+                       (is (search "search incomplete: 40000 entries reached" (frame-text)) "exhausted entry bound names exact limit")
+                       (setf (nle::chat-model-deep-search-result model)
+                             (list :gen (nle::chat-model-deep-search-generation model)
+                                   :root root :query "missing-thing" :paths nil
+                                   :truncated-p nil :reason nil :unreadable-dirs 0 :error-dirs 1))
+                       (let ((rendered (frame-text)))
+                         (is (search "search incomplete" rendered) "errored dirs never claim complete")
+                         (is (null (search "no deeper matches found" rendered)) "errored dirs never say no matches found"))
+                       (setf (nle::chat-model-deep-search-result model)
+                             (list :gen (nle::chat-model-deep-search-generation model)
+                                   :root root :query "missing-thing" :paths '("a.txt")
+                                   :truncated-p nil :results-capped-p t :unreadable-dirs 0 :error-dirs 0))
+                       (is (search "showing top 64 deeper matches" (frame-text)) "results-capped state renders distinctly")
+                       ;; Capped relative folder listing shows honest folder-capped chrome.
+                       (nle::editor-reset (nle::chat-model-editor model))
+                       (type-keys model "@packages/")
+                       (setf (nle::chat-model-path-listings model)
+                             (list (cons (cons root "packages/")
+                                         (nle::make-path-listing-entry '(("arch-decoy.md" . nil))
+                                                                       :truncated-p t :status :ok)))
+                             (nle::chat-model-merged-file-rows-memo model) nil)
+                       (is (search "folder capped (4096 entries)" (frame-text)) "capped folder listing names exact limit")))
+                (setf (nlt:program-running program) nil)))))))))
+
+(deftest deep-search-esc-and-cancel-click-protect-running-turn ()
+  (with-temp-workspace (dir "a.txt")
+    (with-saved-globals ((nle::*composer-catalog-cache-path* nil))
+      (uiop:with-current-directory (dir)
+        (let ((model (make-instance 'nle:gateway-chat-model :ws nil :session-id "deep-esc"))
+              (interrupted nil))
+          (nle::initialize-chat-model-ui model)
+          (setf (nle::chat-model-state model) (nle::initial-chat-state)
+                (nle::chat-model-term-width model) 100
+                (nle::chat-model-term-height model) 24
+                (nle::chat-model-turn-in-flight model) t
+                (nle::chat-model-file-catalog-loaded model) t
+                (nle::chat-model-file-catalog-truncated model) t)
+          (type-keys model "@something")
+          (let ((root (nlk:native-folder-path dir)))
+            ;; Simulate an active deep search while a turn is running.
+            (setf (nle::chat-model-deep-search-generation model) 7
+                  (nle::chat-model-deep-search-in-flight model)
+                  (list :gen 7 :root root :query "something"))
+            (with-stubbed-fdefinition (nle::interrupt-turn (m)
+                                        (declare (ignore m))
+                                        (setf interrupted t))
+              ;; Esc cancels deep search WITHOUT interrupting the running turn.
+              (press model :escape)
+              (is (null (nle::chat-model-deep-search-in-flight model)) "Esc cancels in-flight deep search")
+              (is (null interrupted) "Esc during deep search does not interrupt running turn")
+              ;; Stale cancel click after search already settled is a no-op and never interrupts turn.
+              (setf (nle::chat-model-deep-search-generation model) 9
+                    (nle::chat-model-deep-search-in-flight model)
+                    (list :gen 9 :root root :query "something"))
+              (nle::compose-frame model)
+              (multiple-value-bind (x y) (frame-cell-of model "cancel")
+                (nle:update model (nlt:make-mouse-click-msg :x (1+ x) :y y :button :left))
+                ;; Search settles before mouse release.
+                (setf (nle::chat-model-deep-search-in-flight model) nil)
+                (nle:update model (nlt:make-mouse-release-msg :x (1+ x) :y y :button :left))
+                (is (null interrupted) "stale cancel release never triggers interrupt-turn"))
+              ;; Typing invalidates a settled deep result immediately.
+              (setf (nle::chat-model-deep-search-result model)
+                    (list :gen 9 :root root :query "something" :paths '("a.txt")))
+              (type-keys model "x")
+              (is (null (nle::chat-model-deep-search-result model)) "typing invalidates settled deep result"))))))))
