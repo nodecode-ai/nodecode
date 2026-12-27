@@ -207,6 +207,9 @@ names too (PAINT-KEYS)."
     (:submit-turn-queue "Submit turn-queue message" ("tab"))
     (:insert-newline "Insert newline" ("shift+enter" "alt+enter" "ctrl+j"))
     (:accept-suggestion "Accept suggestion" ("tab"))
+    ;; Shift+Tab in the composer's file lane triggers a bounded deeper
+    ;; workspace search on demand when the shallow catalog is truncated.
+    (:search-files-deeper "Search workspace files deeper" ("shift+tab"))
     (:history-previous "Previous prompt / suggestion" ("up"))
     (:history-next "Next prompt / suggestion" ("down"))
     ;; Up/Down walk the prompt ring one entry at a time; this opens the whole
@@ -522,6 +525,179 @@ STATUS), with ENTRIES NIL when FOLDER cannot be read."
                           (t nil))))
           (push (cons name folderp) entries)))
       (values (sort entries #'string-lessp :key #'car) truncated :ok))))
+
+;;; --- bounded on-demand deep workspace search -------------------------------
+
+(defparameter *deep-search-max-results* 64
+  "Maximum ranked matches retained by one on-demand deep workspace search.")
+
+(defparameter *deep-search-max-entries* 40000
+  "Maximum filesystem entries inspected by one on-demand deep search.")
+
+(defparameter *deep-search-max-dirs* 4096
+  "Maximum directories entered by one on-demand deep search.")
+
+(defparameter *deep-search-max-depth* 16
+  "Maximum directory depth descended by one on-demand deep search.")
+
+(defparameter *deep-search-max-seconds* 1.5
+  "Wall-clock budget in seconds for one on-demand deep workspace search.")
+
+(defun deep-search-start-dir (root-native query &key (windows (uiop:os-windows-p)) cancel-p)
+  "Longest existing non-symlink directory prefix of QUERY under ROOT-NATIVE =>
+(values NATIVE-DIR RELATIVE-PREFIX CANCELLED-P). Falls back to (values ROOT-NATIVE NIL NIL)."
+  (let ((last-sep (position-if (lambda (ch) (or (char= ch #\/) (and windows (char= ch #\\))))
+                               query :from-end t)))
+    (if (null last-sep)
+        (values root-native nil nil)
+        (let* ((head (subseq query 0 last-sep))
+               (parts (remove-if (lambda (s) (zerop (length s)))
+                                 (uiop:split-string head :separator (if windows "/\\" "/"))))
+               (dir root-native)
+               (rel nil))
+          (dolist (part parts (values dir rel nil))
+            (when (and cancel-p (funcall cancel-p))
+              (return (values dir rel t)))
+            (when (or (string= part ".") (string= part ".."))
+              (return (values dir rel nil)))
+            (let ((candidate (nlk:join-native-path dir part)))
+              (if (eq :directory (nlk::lstat-kind candidate))
+                  (setf dir candidate
+                        rel (if rel (concatenate 'string rel "/" part) part))
+                  (return (values dir rel nil)))))))))
+
+(defun deep-search-sort-hits (hits)
+  "Order (SCORE . PATH) hits: best score first, shorter path next, then name."
+  (sort hits (lambda (a b)
+               (or (> (car a) (car b))
+                   (and (= (car a) (car b))
+                        (let ((la (length (cdr a))) (lb (length (cdr b))))
+                          (or (< la lb)
+                              (and (= la lb) (string-lessp (cdr a) (cdr b))))))))))
+
+(defun workspace-deep-search (root query
+                              &key (max-results *deep-search-max-results*)
+                              (max-entries *deep-search-max-entries*)
+                              (max-dirs *deep-search-max-dirs*)
+                              (max-depth *deep-search-max-depth*)
+                              (max-seconds *deep-search-max-seconds*)
+                              cancel-p)
+  "Bounded breadth-first search under ROOT for files matching QUERY through
+SEARCH-SCORE-PREPARED. Never descends into directory symlinks or skipped
+hidden/vendor folders. Returns a plist (:PATHS :TRUNCATED-P :REASON
+:RESULTS-CAPPED-P :CANCELLED-P :VISITED-ENTRIES :VISITED-DIRS :UNREADABLE-DIRS
+:ERROR-DIRS)."
+  (let* ((root-native (nlk:native-folder-path root))
+         (prepared (prepare-search-query (or query "")))
+         (deadline (+ (get-internal-real-time)
+                      (round (* (max 0 max-seconds) internal-time-units-per-second))))
+         (hits '())
+         (hit-count 0)
+         (total-hits 0)
+         (visited-entries 0)
+         (visited-dirs 0)
+         (unreadable-dirs 0)
+         (error-dirs 0)
+         (truncated nil)
+         (reason nil)
+         (depth-cut nil))
+    (flet ((cancelled-p () (and cancel-p (funcall cancel-p)))
+           (expired-p () (>= (get-internal-real-time) deadline))
+           (finish (&key cancelled)
+             (when (and (not cancelled) depth-cut (not truncated))
+               (setf truncated t reason :depth))
+             (let* ((sorted (deep-search-sort-hits hits))
+                    (trimmed (if (> (length sorted) max-results)
+                                 (subseq sorted 0 max-results)
+                                 sorted)))
+               (return-from workspace-deep-search
+                 (list :paths (mapcar #'cdr trimmed)
+                       :truncated-p truncated
+                       :reason reason
+                       :results-capped-p (> total-hits max-results)
+                       :cancelled-p cancelled
+                       :visited-entries visited-entries
+                       :visited-dirs visited-dirs
+                       :unreadable-dirs unreadable-dirs
+                       :error-dirs error-dirs)))))
+      (when (or (null prepared) (cancelled-p))
+        (finish :cancelled (and (cancelled-p) t)))
+      (multiple-value-bind (start-dir start-rel prefix-cancelled)
+          (deep-search-start-dir root-native query :cancel-p cancel-p)
+        (when prefix-cancelled
+          (finish :cancelled t))
+        (loop with level = (list (cons start-dir start-rel))
+              for depth from 0 to max-depth
+              while level
+              do (let ((next '()))
+                   (loop for (dir . relative) in level
+                         do (when (cancelled-p) (finish :cancelled t))
+                            (when (>= visited-dirs max-dirs)
+                              (setf truncated t reason :dirs)
+                              (finish))
+                            (when (expired-p)
+                              (setf truncated t reason :time)
+                              (finish))
+                            (incf visited-dirs)
+                            (let ((remaining (max 1 (- max-entries visited-entries))))
+                              (multiple-value-bind (raw dir-truncated status)
+                                  (nlk:read-directory-entries
+                                   dir
+                                   :max-entries remaining
+                                   :cancel-p (lambda () (or (cancelled-p) (expired-p))))
+                                (cond
+                                  ((eq status :cancelled)
+                                   (if (cancelled-p)
+                                       (finish :cancelled t)
+                                       (progn (setf truncated t reason :time) (finish))))
+                                  ((eq status :unreadable) (incf unreadable-dirs))
+                                  ((eq status :error) (incf error-dirs))
+                                  ((eq status :ok)
+                                   (let ((sorted (sort raw #'string-lessp :key #'car))
+                                         (subdirs '()))
+                                     (dolist (pair sorted)
+                                       (when (and (zerop (logand visited-entries 255))
+                                                  (plusp visited-entries))
+                                         (when (cancelled-p) (finish :cancelled t))
+                                         (when (expired-p)
+                                           (setf truncated t reason :time)
+                                           (finish)))
+                                       (when (>= visited-entries max-entries)
+                                         (setf truncated t reason :entries)
+                                         (finish))
+                                       (incf visited-entries)
+                                       (let ((name (car pair)))
+                                         (unless (file-catalog-skip-name-p name)
+                                           (case (catalog-entry-kind dir name (cdr pair))
+                                             (:file
+                                              (let* ((rel (if relative
+                                                              (concatenate 'string relative "/" name)
+                                                              name))
+                                                     (score (search-score-prepared prepared
+                                                                                   (list name rel))))
+                                                (when score
+                                                  (incf total-hits)
+                                                  (push (cons score rel) hits)
+                                                  (incf hit-count)
+                                                  (when (>= hit-count (* 2 max-results))
+                                                    (setf hits (subseq (deep-search-sort-hits hits)
+                                                                       0 max-results)
+                                                          hit-count max-results)))))
+                                             (:directory
+                                              (push name subdirs))))))
+                                     (when dir-truncated
+                                       (setf truncated t reason :entries)
+                                       (finish))
+                                     (dolist (name (nreverse subdirs))
+                                       (if (< depth max-depth)
+                                           (push (cons (nlk:join-native-path dir name)
+                                                       (if relative
+                                                           (concatenate 'string relative "/" name)
+                                                           name))
+                                                 next)
+                                           (setf depth-cut t)))))))))
+                   (setf level (nreverse next))))
+        (finish)))))
 
 ;;; --- SKILL.md frontmatter --------------------------------------------------
 ;;; The import cell reads another harness's SKILL.md name and description

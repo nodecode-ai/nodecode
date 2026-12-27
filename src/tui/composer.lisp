@@ -437,6 +437,17 @@ one whose sigil sits nearest the end. => (values LANE TOKEN), or NIL."
           do (setf best lane best-token token)
         finally (return (values best best-token))))
 
+(defun composer-live-file-filter (model)
+  "The active :FILE lane filter at the end of MODEL's composer draft, or NIL."
+  (when-let (editor (and (null (chat-model-dialog model))
+                         (null (chat-model-composer-ask model))
+                         (chat-model-editor model)))
+    (let ((text (editor-value editor)))
+      (unless (or (slash-input-p text)
+                  (not (composer-cursor-at-end-p editor)))
+        (multiple-value-bind (lane token) (composer-active-lane text)
+          (when (eq lane :file) token))))))
+
 (defun cached-path-listing (model root head)
   "Cached PATH-LISTING-ENTRY for (ROOT . HEAD) in MODEL, or NIL."
   (cdr (assoc (cons root head) (chat-model-path-listings model) :test #'equal)))

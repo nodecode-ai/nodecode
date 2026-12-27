@@ -143,6 +143,7 @@ for the many bars and rows that paint one run of text in one tone."
    ;; walk again rather than waiting on it.
    (file-catalog :initform nil :accessor chat-model-file-catalog)
    (file-catalog-loaded :initform nil :accessor chat-model-file-catalog-loaded)
+   (file-catalog-truncated :initform nil :accessor chat-model-file-catalog-truncated)
    ;; Where the @ token that last asked for a fresh walk starts in the
    ;; composer text, NIL once no token is typed: every new @ reads the
    ;; workspace again, so a file written since the last walk -- by the agent,
@@ -174,6 +175,11 @@ for the many bars and rows that paint one run of text in one tone."
    (path-listing-generation :initform 0 :type fixnum :accessor chat-model-path-listing-generation)
    (merged-file-rows-memo :initform nil :accessor chat-model-merged-file-rows-memo)
    (armed-suggestion :initform nil :accessor chat-model-armed-suggestion)
+   ;; Bounded on-demand deep search state: monotonic generation for cancellation
+   ;; and stale-result fencing, active search descriptor, and settled result plist.
+   (deep-search-generation :initform 0 :type fixnum :accessor chat-model-deep-search-generation)
+   (deep-search-in-flight :initform nil :accessor chat-model-deep-search-in-flight)
+   (deep-search-result :initform nil :accessor chat-model-deep-search-result)
    ;; Mouse state: the transcript line table (parallel painted/plain/row
    ;; vectors stamped by RENDER-STATE), hover row, drag-selection state,
    ;; the armed scrollbar drag, the armed tool-block press, and the armed   ;; link press (its URL).
@@ -891,6 +897,22 @@ bounded."
         path (write-to-string (subseq entries 0 (min (length entries) *composer-catalog-cache-workspaces*))
                               :escape t :length nil :level nil :circle nil :pretty nil :readably nil))))))
 
+(defstruct (completion-queue (:constructor make-completion-queue (name &key key-test)))
+  "One completion source. Per model, retain the newest ask, one running
+worker, and answered rows for the next tick. KEY-TEST replaces pending
+answers with the same key; NIL collects every answer."
+  name key-test
+  (lock (bt2:make-lock :name "composer-completion"))
+  (asks (make-hash-table :test #'eq))
+  (workers (make-hash-table :test #'eq))
+  (results (make-hash-table :test #'eq)))
+
+(defvar *path-completions* (make-completion-queue "nodecode-composer-paths")
+  "Folders answered by the local @ path lane.")
+
+(defvar *deep-search-completions* (make-completion-queue "nodecode-composer-deep-search")
+  "Bounded on-demand deep workspace search answers.")
+
 (defstruct (path-listing-entry (:constructor make-path-listing-entry (entries &key truncated-p (status :ok))))
   "One cached folder listing: ENTRIES ((NAME . FOLDERP) ...), TRUNCATED-P when
 capped at *PATH-LISTING-MAX-ENTRIES*, and STATUS (:OK, :UNREADABLE, :ABSENT, :ERROR)."
@@ -900,11 +922,22 @@ capped at *PATH-LISTING-MAX-ENTRIES*, and STATUS (:OK, :UNREADABLE, :ABSENT, :ER
   "Canonical native path string for the current working directory."
   (nlk:native-folder-path (uiop:getcwd)))
 
+(defun invalidate-active-deep-search (model)
+  "Fast-path invalidation on edits: no-op when no deep search is active or
+settled, avoiding work on ordinary keystrokes."
+  (when (or (chat-model-deep-search-in-flight model)
+            (chat-model-deep-search-result model))
+    (incf (chat-model-deep-search-generation model))
+    (setf (chat-model-deep-search-in-flight model) nil
+          (chat-model-deep-search-result model) nil
+          (chat-model-merged-file-rows-memo model) nil)))
+
 (defun reset-composer-file-completions (model &key (workspace nil workspace-p) drop-catalog)
-  "Invalidate cached listings, memos, and in-flight path listings on MODEL
+  "Invalidate cached listings, memos, and in-flight path/deep searches on MODEL
 when switching sessions or workspace roots."
   (incf (chat-model-completion-generation model))
   (incf (chat-model-path-listing-generation model))
+  (incf (chat-model-deep-search-generation model))
   (when workspace-p
     (setf (chat-model-completion-workspace model) workspace))
   (setf (chat-model-file-catalog-asked model) nil
@@ -912,16 +945,20 @@ when switching sessions or workspace roots."
         (chat-model-merged-file-rows-memo model) nil
         (chat-model-path-listings model) nil
         (chat-model-path-listing-asked model) nil
-        (chat-model-armed-suggestion model) nil)
+        (chat-model-armed-suggestion model) nil
+        (chat-model-deep-search-in-flight model) nil
+        (chat-model-deep-search-result model) nil)
   (when drop-catalog
     (setf (chat-model-file-catalog model) nil
-          (chat-model-file-catalog-loaded model) nil))
+          (chat-model-file-catalog-loaded model) nil
+          (chat-model-file-catalog-truncated model) nil))
   (drain-completions *path-completions* model)
+  (drain-completions *deep-search-completions* model)
   nil)
 
 (defun ensure-completion-workspace (model)
   "Ensure MODEL's file completion state matches CURRENT-COMPLETION-WORKSPACE;
-when the workspace root changed, discard cached catalog and listings."
+when the workspace root changed, discard cached catalog, listings, and searches."
   (let ((root (current-completion-workspace))
         (known (chat-model-completion-workspace model)))
     (cond ((null known)
@@ -931,20 +968,25 @@ when the workspace root changed, discard cached catalog and listings."
     root))
 
 (defun install-composer-catalogs (model result)
-  "Install a walk's RESULT — its plist — into MODEL: an answer takes its list
-and its LOADED flag (an empty answer is an answer), a failed walk keeps the
-flag NIL so the next trigger retries it. A stale walk from another workspace
-root is ignored."
+  "Install a walk's RESULT — its plist — into MODEL: an answer takes its list,
+its LOADED flag (an empty answer is an answer), and its TRUNCATED flag (falling
+back to length >= *FILE-CATALOG-MAX-ENTRIES* for legacy caches lacking the key).
+A stale walk from another workspace root is ignored."
   ;; Answers whether anything moved.
   (when (getf result :files-loaded)
     (let ((root (ensure-completion-workspace model))
           (result-root (getf result :workspace)))
       (when (or (null result-root) (string= result-root root))
-        (setf (chat-model-file-catalog model) (getf result :files)
-              (chat-model-file-catalog-loaded model) t
-              (chat-model-file-rows-memo model) nil
-              (chat-model-merged-file-rows-memo model) nil)
-        t))))
+        (let* ((files (getf result :files))
+               (truncated (if (member :files-truncated result)
+                              (and (getf result :files-truncated) t)
+                              (>= (length files) *file-catalog-max-entries*))))
+          (setf (chat-model-file-catalog model) files
+                (chat-model-file-catalog-loaded model) t
+                (chat-model-file-catalog-truncated model) truncated
+                (chat-model-file-rows-memo model) nil
+                (chat-model-merged-file-rows-memo model) nil)
+          t)))))
 
 ;;; A trigger may ask on any keystroke; the walk still runs one at a time per
 ;;; model.
@@ -953,7 +995,7 @@ root is ignored."
 
 (defvar *composer-catalog-results* (make-hash-table :test #'eq)
   "The walks that finished and have not landed yet: MODEL -> a plist of
-:FILES :FILES-LOADED :WORKSPACE :FAILURES, written by the walk
+:FILES :FILES-LOADED :FILES-TRUNCATED :WORKSPACE :FAILURES, written by the walk
 thread and drained by the loop's tick branch.")
 
 (defvar *composer-catalog-walks-lock*
@@ -967,9 +1009,9 @@ thread and drained by the loop's tick branch.")
   ;; process, which is what a dropdown nothing can explain looks like.
   (handler-case
       (multiple-value-bind (files truncated) (workspace-file-catalog workspace)
-        (declare (ignore truncated))
         (list :files files
               :files-loaded t
+              :files-truncated (and truncated t)
               :workspace (nlk:native-folder-path workspace)))
     (error (e)
       (list :files-loaded nil
@@ -1033,9 +1075,11 @@ attach was for is on screen."
   "Install the composer catalogs a walk landed since the last frame, on the
 loop thread, and put each failure up as an error toast (INSTALL-COMPOSER-
 CATALOGS owns what an answered lane and a failed one each take); the folder
-listings @ path tokens asked for land with them (LAND-PATH-LISTINGS)."
-  (let ((listed (let ((lanes (land-lane-rows model)))
-                  (or (land-path-listings model) lanes))))
+listings and deep search results asked for land with them."
+  (let* ((lanes (land-lane-rows model))
+         (paths (land-path-listings model))
+         (deep (land-deep-search-results model))
+         (listed (or deep paths lanes)))
     (or (when-let (result (bt2:with-lock-held (*composer-catalog-walks-lock*)
                             (prog1 (gethash model *composer-catalog-results*)
                               (remhash model *composer-catalog-results*))))
@@ -1057,16 +1101,6 @@ listings @ path tokens asked for land with them (LAND-PATH-LISTINGS)."
 ;;; landing on the tick. A model has one lister at most, and it lists
 ;;; whichever folder the token named last, so typing through a long path
 ;;; never queues a listing per keystroke.
-
-(defstruct (completion-queue (:constructor make-completion-queue (name &key key-test)))
-  "One completion source. Per model, retain the newest ask, one running
-worker, and answered rows for the next tick. KEY-TEST replaces pending
-answers with the same key; NIL collects every answer."
-  name key-test
-  (lock (bt2:make-lock :name "composer-completion"))
-  (asks (make-hash-table :test #'eq))
-  (workers (make-hash-table :test #'eq))
-  (results (make-hash-table :test #'eq)))
 
 (defun queue-completion (queue model ask fetch &aux (program (chat-model-program model))
                                                     (lock (completion-queue-lock queue))
@@ -1102,9 +1136,6 @@ starts. A running worker takes the latest ask, never one per keystroke."
   (bt2:with-lock-held ((completion-queue-lock queue))
     (let ((results (completion-queue-results queue)))
       (prog1 (gethash model results) (remhash model results)))))
-
-(defvar *path-completions* (make-completion-queue "nodecode-composer-paths")
-  "Folders answered by the local @ path lane.")
 
 (defparameter *path-listings-kept* 8
   "How many folders' listings a model keeps, so stepping back up a path
@@ -1162,6 +1193,69 @@ discarding stale answers from an older workspace root or session generation."
                                       :key #'car :test #'equal))))
               (setf (chat-model-path-listings model)
                     (subseq kept 0 (min (length kept) *path-listings-kept*))
+                    (chat-model-merged-file-rows-memo model) nil
+                    moved t))))))))
+
+(defun start-composer-deep-search (model filter &aux (queue *deep-search-completions*))
+  "Start a bounded off-loop deep workspace search for FILTER on MODEL.
+Coalesces onto a single worker thread and fences results by workspace root,
+query, and monotonic generation."
+  (when (and (chat-model-program model) (stringp filter) (plusp (length filter)))
+    (let* ((root (ensure-completion-workspace model))
+           (gen (incf (chat-model-deep-search-generation model))))
+      (setf (chat-model-deep-search-in-flight model) (list :gen gen :root root :query filter)
+            (chat-model-deep-search-result model) nil
+            (chat-model-merged-file-rows-memo model) nil)
+      (queue-completion
+       queue model (list :gen gen :root root :query filter)
+       (lambda (model ask program)
+         (let* ((ask-gen (getf ask :gen))
+                (ask-root (getf ask :root))
+                (ask-query (getf ask :query))
+                (cancel (lambda ()
+                          (or (not (nlt:program-running program))
+                              (/= ask-gen (chat-model-deep-search-generation model)))))
+                (result (handler-case
+                            (workspace-deep-search ask-root ask-query :cancel-p cancel)
+                          (error (e)
+                            (list :paths nil :error-p t
+                                  :error-text (nlk:safe-condition-report e))))))
+           (unless (getf result :cancelled-p)
+             (publish-completion queue model ask-gen
+                                 (list* :gen ask-gen :root ask-root :query ask-query result))
+             (nlt:send program (nlt:make-tick-msg))))))
+      t)))
+
+(defun cancel-composer-deep-search (model &optional expected-gen)
+  "Cancel an in-flight on-demand deep search on MODEL (matching EXPECTED-GEN
+when supplied). => T when an active search was cancelled."
+  (let ((inflight (chat-model-deep-search-in-flight model)))
+    (when (and inflight
+               (or (null expected-gen) (eql expected-gen (getf inflight :gen))))
+      (incf (chat-model-deep-search-generation model))
+      (setf (chat-model-deep-search-in-flight model) nil
+            (chat-model-merged-file-rows-memo model) nil)
+      t)))
+
+(defun land-deep-search-results (model)
+  "Install drained deep-search results on MODEL. Always retires a matching
+in-flight marker even when a dialog or composer ask currently hides the file
+lane; installs display results only when root and live filter still match."
+  (when-let (landed (drain-completions *deep-search-completions* model))
+    (let ((root (ensure-completion-workspace model))
+          (gen (chat-model-deep-search-generation model))
+          (live-filter (composer-live-file-filter model))
+          (moved nil))
+      (dolist (item (reverse landed) moved)
+        (let ((result (cdr item)))
+          (when (eql (getf result :gen) gen)
+            (when (chat-model-deep-search-in-flight model)
+              (setf (chat-model-deep-search-in-flight model) nil
+                    moved t))
+            (when (and (string= (getf result :root) root)
+                       live-filter
+                       (string= (getf result :query) live-filter))
+              (setf (chat-model-deep-search-result model) result
                     (chat-model-merged-file-rows-memo model) nil
                     moved t))))))))
 

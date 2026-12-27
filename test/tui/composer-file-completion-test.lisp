@@ -324,3 +324,82 @@ and shallow decoys."
                          (is (land-until model program
                                          (lambda () (member "gamma/only-in-two.md" (texts) :test #'string=))) "new workspace root lists its own files")))
                   (setf (nlt:program-running program) nil))))))))))
+
+;;; --- (E) Bounded deep search, truncation cache, and worker lifecycle -------
+
+(deftest deep-search-finds-uncatalogued-file-and-enforces-bounds ()
+  (with-temp-workspace (dir)
+    (populate-oversized-tree dir)
+    (let ((res (nle::workspace-deep-search dir "only-deep-unique")))
+      (is (member "packages/core-kernel/docs/guides/only-deep-unique.md"
+                  (getf res :paths) :test #'string=) "deep search locates uncatalogued depth-4 target")
+      (is (null (getf res :cancelled-p))))
+    (let ((capped-entries (nle::workspace-deep-search dir "only-deep-unique" :max-entries 20)))
+      (is (getf capped-entries :truncated-p))
+      (is (eq :entries (getf capped-entries :reason)) "entry cap reports :entries"))
+    (let ((capped-dirs (nle::workspace-deep-search dir "only-deep-unique" :max-dirs 2)))
+      (is (getf capped-dirs :truncated-p))
+      (is (eq :dirs (getf capped-dirs :reason)) "dir cap reports :dirs"))
+    (let ((capped-depth (nle::workspace-deep-search dir "only-deep-unique" :max-depth 1)))
+      (is (getf capped-depth :truncated-p))
+      (is (eq :depth (getf capped-depth :reason)) "depth cap reports :depth"))
+    (let ((capped-time (nle::workspace-deep-search dir "only-deep-unique" :max-seconds 0)))
+      (is (getf capped-time :truncated-p))
+      (is (eq :time (getf capped-time :reason)) "time budget reports :time"))
+    (let ((cancelled (nle::workspace-deep-search dir "only-deep-unique" :cancel-p (constantly t))))
+      (is (getf cancelled :cancelled-p) "cooperative cancel reports :cancelled-p"))
+    (let ((capped-results (nle::workspace-deep-search dir "same-name" :max-results 1)))
+      (is (= 1 (length (getf capped-results :paths))))
+      (is (getf capped-results :results-capped-p) "result cap tracked separately from traversal truncation"))))
+
+(deftest deep-search-catalog-truncation-cache-round-trip-and-dialog-landing ()
+  ;; Keybind registration and override.
+  (let ((keymap (nle::resolve-keybinds '())))
+    (is (nle::keybind-matches-p keymap :search-files-deeper :tab nlt:+mod-shift+) "default Shift+Tab binds :search-files-deeper"))
+  (let ((unbound (nle::resolve-keybinds '((:search-files-deeper . "none")))))
+    (is (not (nle::keybind-matches-p unbound :search-files-deeper :tab nlt:+mod-shift+)) "none unbinds :search-files-deeper"))
+  ;; Persisted :files-truncated round-trip and legacy cache fallback.
+  (with-temp-workspace (dir "a.txt" "b.txt")
+    (with-temp-file (nle::*composer-catalog-cache-path* :contents nil)
+      (uiop:with-current-directory (dir)
+        (let ((result (list :files '("a.txt" "b.txt") :files-loaded t :files-truncated t)))
+          (nle::write-composer-catalog-cache dir result)
+          (let ((reloaded (nle::read-composer-catalog-cache dir)))
+            (is (eq t (getf reloaded :files-truncated)) "disk cache persists :files-truncated"))
+          (with-frame-model (model 80 24 :session-id "cache-rt")
+            (nle::install-composer-catalogs model (nle::read-composer-catalog-cache dir))
+            (is (nle::chat-model-file-catalog-truncated model) "installed model reflects persisted truncation"))
+          ;; Legacy cache without :files-truncated key infers truncation from max-entries.
+          (let ((legacy (list :files (loop for i below nle::*file-catalog-max-entries*
+                                           collect (format nil "f~d.txt" i))
+                              :files-loaded t)))
+            (with-frame-model (model 80 24 :session-id "cache-legacy")
+              (nle::install-composer-catalogs model legacy)
+              (is (nle::chat-model-file-catalog-truncated model) "legacy full cache infers truncation")))))))
+  ;; Landing while a dialog is open MUST still clear deep-search-in-flight (never strand it).
+  (with-temp-workspace (dir "nested/deep-target.md")
+    (with-saved-globals ((nle::*composer-catalog-cache-path* nil))
+      (uiop:with-current-directory (dir)
+        (with-frame-model (model 100 24 :session-id "dialog-land")
+          (let ((program (nlt:make-program model)))
+            (setf (nlt:program-running program) t model.program program)
+            (unwind-protect
+                 (progn
+                   (type-keys model "@deep-target")
+                   (is (nle::start-composer-deep-search model "deep-target"))
+                   ;; Open a dialog before the deep search result lands.
+                   (setf (nle::chat-model-dialog model)
+                         (nle::make-picker-dialog :title "Test" :rows nil))
+                   (is (land-until model program
+                                   (lambda () (null (nle::chat-model-deep-search-in-flight model)))) "landing under open dialog still retires in-flight flag")
+                   (is (null (nle::chat-model-deep-search-result model)) "stale display payload is not installed while dialog hides composer")
+                   ;; Worker error must also retire in-flight and publish :error-p.
+                   (setf (nle::chat-model-dialog model) nil)
+                   (with-stubbed-fdefinition (nle::workspace-deep-search (&rest args)
+                                               (declare (ignore args))
+                                               (error "simulated search failure"))
+                     (is (nle::start-composer-deep-search model "deep-target"))
+                     (is (land-until model program
+                                     (lambda () (null (nle::chat-model-deep-search-in-flight model)))) "worker error retires in-flight flag")
+                     (is (getf (nle::chat-model-deep-search-result model) :error-p) "worker error lands terminal :error-p result")))
+              (setf (nlt:program-running program) nil))))))))
