@@ -1,0 +1,73 @@
+---
+title: "zod-siege: test your Zod schemas with hostile input"
+rail: zod-siege
+summary: "An open-source tool that sends hostile input at your Zod 4 schemas and reports what gets through, field by field, with a way to tighten each one."
+---
+
+A schema that accepts every valid form can still accept a megabyte in a name field, turn `"false"` into `true`, or hang on 40 characters. zod-siege sends inputs like those to every field of a [Zod](https://zod.dev) schema and reports only what got through. The code is on [GitHub](https://github.com/nodecode-ai/zod-siege), under the MIT license.
+
+## Run it
+
+It needs Zod 4 and Node 20 or newer.
+
+```sh
+npm install --save-dev zod-siege
+npx zod-siege schemas.ts Signup
+```
+
+Take this signup form:
+
+```ts
+import { z } from "zod";
+
+export const Signup = z.object({
+  username: z.string().min(3).max(30),
+  website: z.url().max(200),
+  coupon: z.string().max(40).regex(/^([A-Z]+-?)+$/),
+  newsletter: z.coerce.boolean(),
+  tags: z.array(z.string().regex(/^[a-z-]{1,20}$/)),
+});
+```
+
+These are three of the seven findings:
+
+```text
+website
+  script-url        "javascript:alert(1)" got through: as a link it runs code in the page
+                    fix: use z.url({ protocol: /^https?$/ })
+
+coupon
+  slow-check        26 characters kept safeParse busy for 111 ms, and each one more makes it far worse
+                    fix: rewrite /^([A-Z]+-?)+$/ without a repeat inside a repeat
+
+newsletter
+  coercion          "false" became true
+                    fix: use z.stringbool()
+```
+
+The command exits with 1 when something gets through, so it can fail a build. Without a name it tests every schema the file exports.
+
+## Use it in a test
+
+```ts
+import { test } from "vitest"; // or node:test
+import { assertHolds } from "zod-siege";
+import { Signup } from "./schemas";
+
+test("Signup holds", () => assertHolds(Signup));
+```
+
+## What it looks for
+
+- **Size and depth:** million-character strings, lists of 100,000 items, and nesting that makes `safeParse` throw.
+- **Slow patterns:** short strings that keep a regular expression busy.
+- **Text:** null bytes, line breaks in header fields, and look-alike letters in usernames.
+- **Links and paths:** `javascript:` URLs, private addresses in webhook fields, and `../` in file names.
+- **Conversions:** `""` becoming 0, `null` becoming 1970, and `NaN` in the output.
+- **Objects:** unknown keys that are kept, `$ne` and `__proto__`.
+
+The [README](https://github.com/nodecode-ai/zod-siege#what-it-checks) lists every rule and how to turn one off.
+
+## What it can't tell you
+
+A clean report means none of these inputs got through, not that the schema is safe. Some findings are fine to ignore, because a field may be meant to take any text. Schemas with async checks are refused, and fields that are compared with each other need testing on their own.
