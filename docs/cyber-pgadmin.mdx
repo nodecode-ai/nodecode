@@ -19,7 +19,7 @@ We tested pgAdmin 4 9.20 and PostgreSQL 18.7 with two models: [Cyber v1](cyber.m
 
 pgAdmin only calls addresses on a list. By default that's Anthropic, OpenAI and your own machine. For anything else you get this:
 
-![pgAdmin's OpenAI settings with the message: API URL is not in the allowed list](images/pgadmin/1-not-in-allowed-list.png)
+![pgAdmin's OpenAI settings with the message: API URL is not in the allowed list](/docs/pgadmin/1-not-in-allowed-list.png)
 
 In Docker, set the list when you start the container:
 
@@ -63,7 +63,7 @@ If pgAdmin runs in Docker, `localhost` means the container itself. Use your comp
 
 Then set **AI Configuration > Default Provider** to OpenAI and save.
 
-![The finished OpenAI settings in pgAdmin](images/pgadmin/2-openai-settings.png)
+![The finished OpenAI settings in pgAdmin](/docs/pgadmin/2-openai-settings.png)
 
 Check **Model** again whenever you change the URL. pgAdmin clears it, and without a model it asks your server for `gpt-4o`.
 
@@ -78,7 +78,7 @@ llama-server -m Qwen3.5-4B-Q4_K_M.gguf --jinja -c 32768 --port 8080 \
 
 Our test database is an invented bike shop with 1.2 million orders. We asked the assistant: "Which 10 customers spent the most on paid orders in the last 90 days?"
 
-![The assistant looks through the tables and writes the query](images/pgadmin/3-assistant.png)
+![The assistant looks through the tables and writes the query](/docs/pgadmin/3-assistant.png)
 
 Cyber v1 noticed that the column for order totals was empty and added up the order lines instead. Its top three matched our own query:
 
@@ -92,7 +92,7 @@ Cyber v1 noticed that the column for order totals was empty and added up the ord
 
 Next we ran Explain Analyze on a slow lookup and opened **AI Insights**:
 
-![AI Insights suggests an index](images/pgadmin/4-ai-insights.png)
+![AI Insights suggests an index](/docs/pgadmin/4-ai-insights.png)
 
 The index was right: the query went from 16 ms to 0.08 ms. The statement failed as written, though, because our table is `shop.orders` and the plan pgAdmin sends has no schema names.
 
