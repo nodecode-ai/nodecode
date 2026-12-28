@@ -31,7 +31,8 @@
         "cyber-opencode",
         "cyber-litellm",
         "cyber-cherry-studio",
-        "cyber-langchain"
+        "cyber-langchain",
+        "cyber-pgadmin"
       ]
     },
     {
@@ -91,7 +92,8 @@
         "context-reference",
         "cells-reference",
         "cell-api",
-        "provider-privacy"
+        "provider-privacy",
+        "zod-siege"
       ]
     }
   ]

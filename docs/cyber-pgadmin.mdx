@@ -1,0 +1,123 @@
+---
+title: How to use your own model with pgAdmin 4's AI features
+rail: pgAdmin
+summary: "Run pgAdmin 4's AI assistant, AI Insights and reports on any OpenAI-compatible model, hosted or local: the settings, a real example and what pgAdmin sends."
+---
+
+pgAdmin 4 has an AI assistant in the Query Tool, AI Insights for query plans, and AI reports on security, performance and design. Dave Page's series shows what they do: [configuration and reports](https://www.pgedge.com/blog/ai-features-in-pgadmin-configuration-and-reports), [the chat agent](https://www.pgedge.com/blog/ai-features-in-pgadmin-the-ai-chat-agent) and [AI Insights](https://www.pgedge.com/blog/ai-features-in-pgadmin-ai-insights-for-explain-plans).
+
+This guide is about running them on a model you choose. Two settings stopped us at first: the list of allowed addresses and the key file.
+
+We tested pgAdmin 4 9.20 and PostgreSQL 18.7 with two models: [Cyber v1](cyber.mdx), which we host at Nodecode, and Qwen3.5 4B, running in llama.cpp on a CPU.
+
+## What you need
+
+- A model behind an OpenAI-compatible API. pgAdmin calls `/v1/chat/completions`, and the assistant needs a model that can call tools.
+- Access to pgAdmin's configuration. You can skip step 1 if you use the desktop app and the model runs on the same machine.
+
+## 1. Allow the address
+
+pgAdmin only calls addresses on a list. By default that's Anthropic, OpenAI and your own machine. For anything else you get this:
+
+![pgAdmin's OpenAI settings with the message: API URL is not in the allowed list](images/pgadmin/1-not-in-allowed-list.png)
+
+In Docker, set the list when you start the container:
+
+```sh
+docker run -p 127.0.0.1:5050:80 \
+  -e PGADMIN_DEFAULT_EMAIL=you@example.com \
+  -e PGADMIN_DEFAULT_PASSWORD=change-me \
+  -e PGADMIN_CONFIG_ALLOWED_LLM_API_URLS="['https://api.nodecode.ai:443']" \
+  dpage/pgadmin4:9.20
+```
+
+On other installs, put the same list in `config_system.py` ([where to find it](https://www.pgadmin.org/docs/pgadmin4/latest/config_py.html)) and restart pgAdmin:
+
+```python
+ALLOWED_LLM_API_URLS = ['https://api.nodecode.ai:443', 'http://localhost:*']
+```
+
+Your list replaces the default one, so keep the entries you still need.
+
+## 2. Put the API key in a file
+
+pgAdmin reads the key from a file, not from a text field. The desktop app accepts a file anywhere in your home folder.
+
+On a server, or in Docker, the file has to be in your own pgAdmin storage. Open **Tools > Storage Manager**, then choose **Upload** from the **...** menu. In the Docker image, a `key.txt` uploaded by you@example.com ends up here:
+
+```text
+/var/lib/pgadmin/storage/you_example.com/key.txt
+```
+
+On a server, upload a file even if your model needs no key. Any text will do. Without it, pgAdmin says "LLM is not configured". Emptying the field doesn't help, because pgAdmin goes back to its default path, which is outside your storage.
+
+## 3. Fill in the settings
+
+Open **File > Preferences > AI > OpenAI**:
+
+- **API Key File:** the path from step 2
+- **API URL:** for example `https://api.nodecode.ai/v1` or `http://localhost:8080/v1`
+- **Model:** press the refresh button and pick one
+
+If pgAdmin runs in Docker, `localhost` means the container itself. Use your computer's address instead, and add it to the list in step 1.
+
+Then set **AI Configuration > Default Provider** to OpenAI and save.
+
+![The finished OpenAI settings in pgAdmin](images/pgadmin/2-openai-settings.png)
+
+Check **Model** again whenever you change the URL. pgAdmin clears it, and without a model it asks your server for `gpt-4o`.
+
+For the local test we started llama.cpp like this, with thinking turned off to save time:
+
+```sh
+llama-server -m Qwen3.5-4B-Q4_K_M.gguf --jinja -c 32768 --port 8080 \
+  --chat-template-kwargs '{"enable_thinking":false}'
+```
+
+## What we got
+
+Our test database is an invented bike shop with 1.2 million orders. We asked the assistant: "Which 10 customers spent the most on paid orders in the last 90 days?"
+
+![The assistant looks through the tables and writes the query](images/pgadmin/3-assistant.png)
+
+Cyber v1 noticed that the column for order totals was empty and added up the order lines instead. Its top three matched our own query:
+
+```text
+ id |  full_name  | paid_orders | total_spent
+----+-------------+-------------+-------------
+  1 | Lena Jansen |          88 |   148628.52
+  2 | Bram Falk   |          78 |   110945.16
+  4 | Nora Quist  |          67 |    89682.09
+```
+
+Next we ran Explain Analyze on a slow lookup and opened **AI Insights**:
+
+![AI Insights suggests an index](images/pgadmin/4-ai-insights.png)
+
+The index was right: the query went from 16 ms to 0.08 ms. The statement failed as written, though, because our table is `shop.orders` and the plan pgAdmin sends has no schema names.
+
+| | Cyber v1, hosted | Qwen3.5 4B, 14 CPU cores |
+| --- | --- | --- |
+| Assistant | 17 s | 73 s |
+| AI Insights | 10 to 17 s | 43 s |
+
+Reports are slower. With Cyber v1, the three we timed to the end took 31 to 74 seconds. The design review of the whole database took over two minutes, and one run took over three because pgAdmin had to retry a request.
+
+## What to watch for
+
+- **Read the SQL before you run it.** The security report found all three holes we had left in the database. But one of its fixes, `REVOKE CREATEROLE FROM reporting`, isn't valid (it should be `ALTER ROLE reporting NOCREATEROLE`). Another set a password expiry date that had already passed.
+- **Small models get numbers wrong.** Qwen named the same ten customers, but gave the first one 192 orders instead of 88. It had counted order lines.
+- **"Rate limited" can mean something else.** Reports show it for any temporary failure, including pgAdmin's own two-minute timeout.
+- **PostgreSQL 17 and later:** the server performance report has no checkpoint figures, because its query uses columns that have moved.
+
+## What pgAdmin sends to the model
+
+We put a recording server in place of the model and read the requests.
+
+- **Assistant:** your question, table names, and the rows its queries return, up to 1,000 per query. When our server asked for the customers table, it got 1,000 names and email addresses.
+- **AI Insights:** the query plan, including the values in its filters. pgAdmin is built to send your SQL as well, though that part was empty in our test.
+- **Reports:** table and column names, sizes, settings and role names. A server security report also sends your `pg_hba.conf` rules. With `pg_stat_statements` installed, performance reports include the start of your busiest queries.
+
+The assistant can only read. When our server asked for an `UPDATE`, pgAdmin refused.
+
+With a hosted model, all of this leaves your network, so check how long the provider keeps it. We [keep prompts in memory only](https://nodecode.ai/zero-data-retention). With a local model, it stays with you.
