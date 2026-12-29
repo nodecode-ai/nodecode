@@ -827,6 +827,8 @@ else the update, applied in `auto' mode, staged and said in `ask' mode."
   ;; so a running gateway that began before there was a reader to start gets
   ;; one at the next look.
   (start-release-feed)
+  ;; The unit is the same: a release gone live here wrote none.
+  (ignore-errors (nlk::renew-gateway-unit))
   (ignore-errors (refresh-hub-installs :apply (string= "auto" (update-settings)) :idle t))
   (bind (((mode channel) (update-settings)) ((latest reason) (latest-release :channel channel)))
     ;; `nodecode update VERSION' holds this home at VERSION (UPGRADE-ORGANISM

@@ -5993,6 +5993,8 @@ update poller and the folder's peripherals, TRIM as START-GATEWAY takes it.
   ;; the config's cadence (update.lisp).
   (start-update-poller)
   (nlk:note-boot-phase "update-polled")
+  ;; Its looks renew the unit too, but `update.mode' off takes none.
+  (spawn "gateway-unit" (ignore-errors (nlk::renew-gateway-unit)))
   ;; And the launch image kept in step with the folder for as long as this owner
   ;; lives: a launch that meets a moved folder loads it in front of the
   ;; operator's first frame, and an owner outliving the edit is exactly the

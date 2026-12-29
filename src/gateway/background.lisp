@@ -1010,6 +1010,33 @@ only when it holds anything else. => T when it was written."
     (write-file-atomically file text)
     t))
 
+(defparameter +unit-additions+ '("OOMPolicy=continue")
+  "The service lines an update adds to a systemd unit an older build wrote.")
+;; Only what systemd takes on a running service at a daemon-reload. A
+;; WatchdogSec= added under a process that started without one would have
+;; systemd kill it for a heartbeat it was never told to send.
+
+(defun renew-gateway-unit (&aux (file (gateway-unit-path)))
+  "Add the lines of +UNIT-ADDITIONS+ this home's systemd unit lacks and have
+systemd read them, the gateway running on. => T when the unit changed."
+  ;; An update lands code: neither a release gone live nor the exit systemd
+  ;; starts again from writes the unit, and `gateway on' and `restart', which
+  ;; do, may never be run again. Those write it whole, on the operator's
+  ;; word; this runs unasked, so every line already there stays, an
+  ;; OOMPolicy= of the operator's own included.
+  (when (and (eq *service-manager* :systemd) (gateway-installed-p))
+    (let* ((text (unit-file-text file))
+           (added (remove-if (lambda (line)
+                               (ppcre:scan (format nil "(?m)^\\s*~a\\s*=" (subseq line 0 (position #\= line)))
+                                           text))
+                             +unit-additions+)))
+      (when (and added
+                 (write-unit file (ppcre:regex-replace "(?m)^\\[Service\\]\\n" text
+                                                       (list :match (format nil "~{~a~%~}" added)))))
+        (manager-or-fail "daemon-reload")
+        (format *error-output* "~&gateway: ~{~a~^, ~} added to ~a~%" added (file-namestring file))
+        t))))
+
 (defun require-supported (state) (unless state.supported (gateway-fail "~a" state.reason)) state)
 
 (defun stop-gateway-unit (unit home pid orphan operation)
