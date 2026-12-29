@@ -1684,7 +1684,9 @@ did not say — never zero."
   (reasoning-tokens nil :type (or null integer))
   (cache-write-tokens nil :type (or null integer))
   (cache-write-5m-tokens nil :type (or null integer))
-  (cache-write-1h-tokens nil :type (or null integer)))
+  (cache-write-1h-tokens nil :type (or null integer))
+  ;; OpenRouter's own usage.cost, in US dollars; NIL when its answer stated none.
+  (cost-usd nil :type (or null real)))
 
 ;;; Bound by the gateway (to project item_delta frames) and the local TUI (to
 ;;; update live rows); lanes call it for every part in arrival order. Bound
@@ -1811,6 +1813,9 @@ else NIL."
 (defun apply-chat-usage (accum table)
   "Fold one chat-completions or Responses usage object into ACCUM."
   (when (hash-table-p table)
+    ;; OpenRouter states its own usage.cost, in US dollars, on the object.
+    (when-let (cost (json-value table :number "cost"))
+      (setf accum.cost-usd (float cost 1d0)))
     (with-json ((details :object "prompt_tokens_details"
                          :default (json-value table :object "input_tokens_details"))
                 (read :integer "cache_read_tokens")
@@ -3745,14 +3750,16 @@ answered -- priced as a round is (RECORD-ROUND-USAGE)."
         (let* ((model (effective-provider-config-model config))
                (provider (effective-provider-config-provider config))
                (counts (provider-usage-fact-args usage))
-               (cost (apply #'round-cost (model-price model provider) counts)))
+               (cost (or (getf counts :cost-usd)
+                         (apply #'round-cost (model-price model provider) counts))))
           (apply #'nlk:record-side-call-usage session-id purpose
                  :model model :provider provider
                  :response-model (getf metadata :model)
                  :reasoning-effort (or (getf metadata :effort)
                                        (effective-provider-config-reasoning-effort config))
                  :finish-reason finish-reason
-                 (append (and cost (list :cost-known t :cost-usd cost)) counts)))
+                 (append (and cost (list :cost-known t :cost-usd cost))
+                         (alexandria:remove-from-plist counts :cost-usd))))
       (error (condition)
         (format *error-output* "~&;; side call: its usage went unrecorded (~a)~%" condition)))))
 

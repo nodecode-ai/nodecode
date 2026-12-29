@@ -2617,25 +2617,28 @@ previous body."
       (values nil nil)))
 
 (defun provider-usage-fact-args (usage)
-  "USAGE's eight token counts as RECORD-TURN-USAGE keyword arguments, NIL
-when the round reported no usage at all. One spelling of the block both the
+  "USAGE's eight token counts and its stated charge as RECORD-TURN-USAGE keyword
+arguments, NIL when the round reported no usage at all. One spelling of the block both the
 voided length-cut fact and AGENT-LOOP's round close APPLY on top of their own
 identity keywords; a count the lane never learned stays NIL, which the fact
 drops rather than record as a zero the provider did not say."
   (when usage
     (loop for slot in '(input-tokens output-tokens cached-input-tokens total-tokens reasoning-tokens
-                        cache-write-tokens cache-write-5m-tokens cache-write-1h-tokens)
+                        cache-write-tokens cache-write-5m-tokens cache-write-1h-tokens cost-usd)
           nconc (list (intern (symbol-name slot) :keyword) (slot-value usage slot)))))
 
 (defun record-round-usage (turn &rest usage &key provider model &allow-other-keys)
   "Record one round's turn.usage fact on TURN from USAGE, RECORD-TURN-USAGE's
-keywords, priced: COST-USD is what the catalog's price for MODEL makes of
-the counts (MODEL-PRICE, ROUND-COST), COST-KNOWN whether there was one."
+keywords, priced: COST-USD is the charge the provider stated, else what the
+catalog's price for MODEL makes of the counts (MODEL-PRICE, ROUND-COST),
+COST-KNOWN whether there was one."
   ;; The one writer of the fact: a round's close, a voided attempt and a
   ;; cancel's cut all record through here, so each bills the same way. The
-  ;; price is the one in the catalog as the round is recorded, so a later
-  ;; price change never rewrites what a round cost.
-  (let ((cost (apply #'round-cost (model-price model provider) usage)))
+  ;; price is the charge the provider stated, else the catalog's as the round is
+  ;; recorded, so a later price change never rewrites what a round cost.
+  (let* ((stated (getf usage :cost-usd))
+         (usage (alexandria:remove-from-plist usage :cost-usd))
+         (cost (or stated (apply #'round-cost (model-price model provider) usage))))
     (apply #'nlk:record-turn-usage turn
            (if cost (list* :cost-known t :cost-usd cost usage) usage))))
 
