@@ -7415,3 +7415,130 @@ scratch runtime directory."
                 (is (= 200 status) "clack-wrapped gateway answers /healthz"))
               (when (typep live-taskmaster 'nle::gateway-pooled-taskmaster)
                 (is (plusp (nle::gateway-pooled-taskmaster-dispatched live-taskmaster)) "pooled taskmaster dispatched live requests")))))))))
+
+;;; --- bounded watchdog phases and non-blocking miss diagnostics (#678) ------
+
+(deftest watchdog-bounds-store-lock-wait-and-logs-gc-real-us
+    (with-gateway-scratch (dir "watchdog-lock" :store t))
+  (let* ((beats 0)
+         (held (bt2:make-semaphore))
+         (release (bt2:make-semaphore))
+         (holder (bt2:make-thread
+                  (lambda ()
+                    (bt2:with-recursive-lock-held (nlk::*store-lock*)
+                      (bt2:signal-semaphore held)
+                      (bt2:wait-on-semaphore release :timeout 30)))
+                  :name "test-store-lock-holder")))
+    (unwind-protect
+         (progn
+           (is (bt2:wait-on-semaphore held :timeout 5) "holder acquired *store-lock*")
+           (with-saved-globals ((nle::*gateway-bound-port* 1)
+                                (nle::*gateway-watchdog-progress* (nle::make-watchdog-progress)))
+             (setf (nle::watchdog-progress-completed-at nle::*gateway-watchdog-progress*)
+                   (get-internal-real-time))
+             (with-stubbed-fdefinitions
+                 ((nlk::systemd-watchdog-window () 3)
+                  (nlk:http (method url &rest keys)
+                    (declare (ignore method url))
+                    (values (babel:string-to-octets "{\"ok\":true,\"component\":\"gateway\"}")
+                            200 nil nil))
+                  (nlk:systemd-watchdog () (incf beats)))
+               (let* ((started (get-internal-real-time))
+                      (note (with-output-to-string (sb-sys:*stderr*)
+                              (is (null (nle::gateway-watchdog-pulse 3)) "held *store-lock* suppresses heartbeat")))
+                      (elapsed (/ (- (get-internal-real-time) started)
+                                  (float internal-time-units-per-second))))
+                 (is (< elapsed 15) "lock wait stays bounded by the pulse budget")
+                 (is (= 0 beats) "no heartbeat while *store-lock* is held")
+                 (is (search "gateway-watchdog missed=store-busy " note) "miss line names store-busy")
+                 (is (search "elapsed-us=" note) "miss line records elapsed-us")
+                 (is (search "gc-us=" note) "miss line records gc-us")
+                 (is (search "gc-real-us=" note) "miss line records gc-real-us"))
+               (bt2:signal-semaphore release)
+               (bt2:join-thread holder)
+               (setf holder nil)
+               (setf (nle::watchdog-progress-completed-at nle::*gateway-watchdog-progress*)
+                     (get-internal-real-time))
+               (is (nle::gateway-watchdog-pulse 3) "fresh proof succeeds once *store-lock* is released")
+               (is (= 1 beats) "watchdog refreshes on fresh proof"))))
+      (bt2:signal-semaphore release)
+      (when holder (ignore-errors (bt2:join-thread holder))))))
+
+(deftest watchdog-begins-no-store-read-past-its-deadline (with-gateway-scratch (dir "watchdog-late" :store t))
+  (let ((reads 0) (ticks internal-time-units-per-second))
+    (with-stubbed-fdefinition (nlk:events (&rest keys) (declare (ignore keys)) (incf reads) 0)
+      (is (eq :http-late (nle::watchdog-store-failure (1- (get-internal-real-time)))) "no time left, the lock is not asked for")
+      (is (null (nle::watchdog-store-failure (+ (get-internal-real-time) (* 5 ticks)))) "in time, the read proves the store")
+      (is (= 1 reads) "and is the only read so far")
+      ;; The clock passes the deadline between the wait's start and the lock.
+      (let* ((now (get-internal-real-time)) (looks 0))
+        (with-stubbed-fdefinition (nle::watchdog-now () (if (= 1 (incf looks)) now (+ now (* 10 ticks))))
+          (is (eq :lock-late (nle::watchdog-store-failure (+ now (* 5 ticks)))) "a lock won too late is a miss")))
+      (is (= 1 reads) "and no native read begins after it"))
+    (with-stubbed-fdefinition (nlk:events (&rest keys) (declare (ignore keys)) (error "store broken"))
+      (is (eq :store-read (nle::watchdog-store-failure (+ (get-internal-real-time) (* 5 ticks)))) "a failed read is named as one"))))
+
+#+linux
+(deftest watchdog-note-writes-nothing-to-a-pipe ()
+  (multiple-value-bind (in out) (sb-posix:pipe)
+    (let ((reader (sb-sys:make-fd-stream in :input t))
+          (stream (sb-sys:make-fd-stream out :output t :buffering :none)))
+      (nlk:with-cleanup ((close stream) (close reader))
+        (is (nle::gateway-note-unblocked stream "dropped") "a pipe's note is handled, so no ordinary write follows")
+        (close stream)
+        (is (eq :eof (read-char reader nil :eof)) "and nothing was written that a full pipe would have blocked")))))
+
+(deftest watchdog-boot-wait-ends-with-the-watchers-first-pass ()
+  (let ((pass (bt2:make-semaphore)))
+    (with-saved-globals ((nle::*gateway-watchdog-progress* nil) (nle::*background-exec-watcher* nil))
+      (with-stubbed-fdefinitions
+          ((nle::scan-exec-child-stalls (registry) nil)
+           (nle::background-exec-watcher-tick (&key wake) (bt2:wait-on-semaphore pass :timeout 10)))
+        (unwind-protect
+             (progn
+               (nle::start-background-exec-watcher)
+               (let ((progress nle::*gateway-watchdog-progress*))
+                 (is (null (nle::watchdog-progress-completed-at progress)) "no pass has completed yet")
+                 (bt2:signal-semaphore pass)
+                 (is (bt2:wait-on-semaphore (nle::watchdog-progress-ready progress) :timeout 10) "the watcher signals its first pass")
+                 (is (integerp (nle::watchdog-progress-completed-at progress)) "with that pass on record")))
+          (bt2:signal-semaphore pass)
+          (nlk:worker-stop nle::*background-exec-watcher* :timeout 2)))
+      (let ((progress (setf nle::*gateway-watchdog-progress* (nle::make-watchdog-progress))))
+        (bt2:signal-semaphore (nle::watchdog-progress-ready progress))
+        (is (nle::await-watchdog-first-pass 30) "and the boot wait ends on that signal")))))
+
+#+linux
+(deftest watchdog-socket-note-never-blocks-full-linux-socket ()
+  (let* ((listener (usocket:socket-listen "127.0.0.1" 0 :element-type '(unsigned-byte 8)))
+         (client (usocket:socket-connect "127.0.0.1" (usocket:get-local-port listener)
+                                         :element-type '(unsigned-byte 8)))
+         (accepted (usocket:socket-accept listener))
+         (socket (usocket:socket accepted))
+         (stream (usocket:socket-stream accepted))
+         (block (make-array 16384 :element-type '(unsigned-byte 8) :initial-element 65))
+         (done (bt2:make-semaphore))
+         (expired nil)
+         (timer nil))
+    (unwind-protect
+         (progn
+           (setf (sb-bsd-sockets:sockopt-receive-buffer (usocket:socket client)) 4096
+                 (sb-bsd-sockets:sockopt-send-buffer socket) 4096
+                 timer (bt2:make-thread
+                        (lambda ()
+                          (unless (bt2:wait-on-semaphore done :timeout 5)
+                            (setf expired t)
+                            (ignore-errors (usocket:socket-close client))))
+                        :name "watchdog-socket-note-guard"))
+           (is (nle::gateway-note-unblocked stream "hello") "real socket handled")
+           (is (eql 104 (read-byte (usocket:socket-stream client))) "bytes reach a reader")
+           (is (loop repeat 100
+                     thereis (not (plusp (or (ignore-errors
+                                               (sb-bsd-sockets:socket-send socket block nil :dontwait t))
+                                             0)))) "fill the sender without blocking")
+           (dotimes (i 64)
+             (is (nle::gateway-note-unblocked stream "overflow") "no fallback to blocking stream"))
+           (is (not expired) "diagnostic never waited for a drain"))
+      (bt2:signal-semaphore done)
+      (when timer (ignore-errors (bt2:join-thread timer)))
+      (dolist (s (list client accepted listener)) (ignore-errors (usocket:socket-close s))))))
