@@ -384,6 +384,7 @@ the unit folder: what another naming of the same home left there."
     (is (search "KillMode=mixed" text) "systemd unit keeps KillMode=mixed")
     (is (search "OOMPolicy=continue" text) "a child's OOM kill does not stop the gateway")))
 
+#+linux
 (deftest a-self-update-scans-the-unit-the-manager-names ()
   (let* ((manager "/user.slice/user-1000.slice/user@1000.service")
          (root (concatenate 'string manager "/app.slice/nodecode-gateway-main.service"))
