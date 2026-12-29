@@ -164,7 +164,7 @@ durable that never was."))
   ;; store it mirrors: a reopened store starts empty by construction. Its own
   ;; lock (SB-EXT:WITH-LOCKED-HASH-TABLE) guards it and the rings inside.
   (committed (make-hash-table :test #'equal) :type hash-table)
-  ;; The read-only connection each thread reads on, per thread (READER-FOR).
+  ;; The read-only connection each thread reads on, per thread (ENTER-READER).
   ;; Opening one costs 1.4 ms on this store -- more than the read it serves --
   ;; and the window reads a room's transcript and its alerts while drawing a
   ;; frame, so the connection is kept, not made per call. Strong keys: this
@@ -172,6 +172,9 @@ durable that never was."))
   ;; READERS). Weak keys dropped the entry with its thread and left the
   ;; connection open, two descriptors a turn, until the image ran out.
   (readers (make-hash-table :test #'eq :synchronized t) :type hash-table)
+  ;; Those of them a thread is reading on now, once for each scope that took one;
+  ;; READERS' lock guards it. CLOSE-STORE leaves these to their threads.
+  (reading '() :type list)
   ;; True when opened via OPEN-STORE-READONLY: query_only connection with no
   ;; writer lease, so a separate client process can read WAL alongside the owner.
   (read-only nil :type boolean))
@@ -270,10 +273,20 @@ own, off *STORE-LOCK*."
   ;; reader; with no store open the reads fail as they always did. The
   ;; reader is query_only: a write inside the scope is an error, never a
   ;; second writer.
-  (if (or *store-reader* (not (eq *after-commit* :none)) (not (store-open-p)))
-      (funcall function)
-      (let ((*store-reader* (reader-for *store*)))
-        (funcall function))))
+  ;;
+  ;; The store is looked at once: closed or replaced by another thread after
+  ;; that, it is still the one this reader belongs to.
+  (let ((store *store*))
+    (if (or *store-reader* (not (eq *after-commit* :none)) (not (store-open-p store)))
+        (funcall function)
+        ;; An interruption between taking the reader and the cleanup, or a
+        ;; caller's deadline running out in either, would leave it marked as
+        ;; read on for good. FUNCTION itself keeps both.
+        (sb-sys:without-interrupts
+          (let ((reader (sb-sys:with-deadline (:seconds nil :override t) (enter-reader store))))
+            (with-cleanup ((sb-sys:with-deadline (:seconds nil :override t) (leave-reader store reader)))
+              (let ((*store-reader* reader))
+                (sb-sys:with-local-interrupts (funcall function)))))))))
 
 (defun close-ended-readers (store)
   "Close and forget the readers of STORE whose threads have ended. => how many."
@@ -284,27 +297,56 @@ own, off *STORE-LOCK*."
                   (loop for thread being the hash-keys of readers using (hash-value reader)
                         unless (bt2:thread-alive-p thread)
                           collect reader
-                          and do (remhash thread readers)))))
+                          and do (remhash thread readers)
+                                 (setf (store-reading store)
+                                       (remove reader (store-reading store)))))))
     (dolist (reader ended (length ended))
       (ignore-errors (sqlite:disconnect reader)))))
 
-(defun reader-for (store)
+(defun enter-reader (store &aux (thread (bt2:current-thread)) (readers (store-readers store)))
   "This thread's read-only connection to STORE, opened once and kept (the
 store's READERS), so a scope that reads inside a frame pays neither the store
-lock nor a connect. Opening one first closes the readers of threads that have
-ended (CLOSE-ENDED-READERS); CLOSE-STORE closes them all."
+lock nor a connect; marked as read on until LEAVE-READER. Opening one first
+closes the readers of threads that have ended (CLOSE-ENDED-READERS);
+CLOSE-STORE closes every one no thread is reading on."
   ;; A closed reader -- the store was closed under this thread's feet, or its
   ;; connection failed -- is replaced rather than returned. The sweep rides
   ;; the connect, not the read: a turn's first read opens its reader, so the
   ;; readers left open are this image's live threads and those that ended
   ;; since the last connect, however long it runs.
-  (let ((reader (gethash (bt2:current-thread) (store-readers store))))
-    (when (and reader (ignore-errors (sqlite:execute-single reader "select 1") t))
-      (return-from reader-for reader))
+  (let ((kept (sb-ext:with-locked-hash-table (readers)
+                (let ((reader (gethash thread readers)))
+                  (when reader (push reader (store-reading store)))
+                  reader))))
+    (when kept
+      (when (ignore-errors (sqlite:execute-single kept "select 1") t)
+        (return-from enter-reader kept))
+      ;; Forgotten first, so that leaving it closes it.
+      (remhash thread readers)
+      (leave-reader store kept))
     (close-ended-readers store)
     (let ((reader (sqlite:connect (store-path store) :busy-timeout 5000)))
       (sqlite:execute-non-query reader "pragma query_only = on")
-      (setf (gethash (bt2:current-thread) (store-readers store)) reader))))
+      (sb-ext:with-locked-hash-table (readers)
+        (push reader (store-reading store))
+        (setf (gethash thread readers) reader)))))
+
+(defun leave-reader (store reader &aux (thread (bt2:current-thread)) (readers (store-readers store)))
+  "End one scope of this thread's on READER, and close it when the store was
+closed meanwhile."
+  ;; CLOSE-STORE freed the connection of a thread in the middle of a query on
+  ;; it: SQLite went on in freed memory, and the process died there or at some
+  ;; later allocation. So who reads on a connection is who closes it.
+  ;; A forked child disowns the parent's connections (CLOSE-STORE), and the
+  ;; table's lock may be held there by a thread that did not come along.
+  (when (and (= store.owner-pid (sb-posix:getpid))
+             (sb-ext:with-locked-hash-table (readers)
+               (setf (store-reading store) (remove reader (store-reading store) :count 1))
+               (unless (or (member reader (store-reading store))
+                           (and store.handle (eq reader (gethash thread readers))))
+                 (when (eq reader (gethash thread readers)) (remhash thread readers))
+                 t)))
+    (ignore-errors (sqlite:disconnect reader))))
 
 (defmacro with-store-reader (() &body body)
   "Run BODY with its store reads on a read-only connection of their own,
@@ -896,12 +938,19 @@ can read events and sessions directly alongside a live writer."
            ;; held across fork would never be released in the child.
            (bt2:with-recursive-lock-held (*store-lock*)
              (when store.handle (ignore-errors (sqlite:disconnect store.handle)))
+             ;; Before the readers go: a thread that opens one from here on
+             ;; finds the store closed when it leaves it, and closes it.
+             (setf store.handle nil)
              ;; The thread readers too: they are connections on the file this
-             ;; handle closed.
-             (loop for reader being the hash-values of (store-readers store)
-                   do (ignore-errors (sqlite:disconnect reader)))
-             (clrhash (store-readers store))
-             (setf store.handle nil))
+             ;; handle closed. One a thread is reading on, off this lock, is
+             ;; that thread's to close (LEAVE-READER).
+             (let ((readers (store-readers store)))
+               (dolist (reader (sb-ext:with-locked-hash-table (readers)
+                                 (prog1 (loop for reader being the hash-values of readers
+                                              unless (member reader (store-reading store))
+                                                collect reader)
+                                   (clrhash readers))))
+                 (ignore-errors (sqlite:disconnect reader)))))
            (release-store-lease store))))
   (when (eq store *store*)
     (setf *store* nil))
