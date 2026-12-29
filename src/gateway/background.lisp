@@ -584,7 +584,7 @@ keys, HOME as a folder."
          (loop for (name . value) in variables
                do (format out "Environment=~a~%"
                           (unit-quoted (format nil "~a=~a" name value))))
-         (format out "Restart=always~%RestartSec=5~%KillMode=mixed~%")
+         (format out "Restart=always~%RestartSec=5~%KillMode=mixed~%OOMPolicy=continue~%")
          (format out "TimeoutStopSec=60~%~%")
          (format out "[Install]~%WantedBy=default.target~%")))
       ;; no journal under launchd: stdout and stderr go to GATEWAY-LOG-PATH; the marker is line two
@@ -892,7 +892,21 @@ processes. => (values OUTPUT ERROR-OUTPUT STATUS)."
 (defparameter *keep-wait-seconds* 3
   "How long KEEP-SHELL-JOBS waits for the user manager to move what it asked for.")
 
-(defun keep-shell-jobs (&key (group (process-cgroup)) (main (sb-posix:getpid)))
+;; A drop-in with DelegateSubgroup= puts the gateway in a group below its
+;; unit's, and that group holds none of the jobs beside it. The manager names
+;; the unit's own group; it is taken only when it says this process is the
+;; unit's main one and the group holds it, never read out of the path.
+(defun serving-unit-cgroup (&aux (own (process-cgroup)))
+  "The control group of the unit this process is the gateway of, as systemd
+names it, or this process's own when systemd does not say so."
+  (or (when (and own (eq *service-manager* :systemd))
+        (bind (((out err status) (unit-status (gateway-unit-name)))
+               ((enabled active sub result pid group) (unit-status-values out status)))
+          (declare (ignore err enabled active sub result))
+          (and group (equal pid (princ-to-string (sb-posix:getpid))) (group-holds-p group own) group)))
+      own))
+
+(defun keep-shell-jobs (&key (group (serving-unit-cgroup)) (main (sb-posix:getpid)))
   "Move each process tree a shell left running in the systemd control group
 GROUP -- every one beside MAIN's, the gateway's own -- to a scope of its own,
 so that the stop of GROUP's unit which a restart takes does not end it. => one
