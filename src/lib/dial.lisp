@@ -519,6 +519,133 @@ dial in this image asks PROXY-FOR instead."
 (forget-build-proxy)
 (pushnew 'forget-build-proxy sb-ext:*init-hooks*)
 
+;;; --- headers on a bodyless request --------------------------------------------
+;;; dexador's usocket backend handles a NIL CONTENT by writing only
+;;; `Content-Length: 0' and skips :CONTENT-TYPE in both its body dispatch and
+;;; its custom-headers loop, so a caller's Content-Type is dropped whenever
+;;; CONTENT is NIL and every GET or HEAD goes out carrying `Content-Length: 0'.
+;;; APIs that read Content-Length as a payload marker reject that with 415.
+;;; Passing `("Content-Length" . nil)' to dexador does not suppress it either:
+;;; usocket treats a nil length as chunked and writes `Transfer-Encoding:
+;;; chunked'. Windows' dexador speaks WinHTTP, which already keeps Content-Type
+;;; and omits Content-Length on GET and HEAD, so this advice is usocket-only.
+
+(defvar *empty-body-header-fix* nil
+  "State for an enclosing DEXADOR.BACKEND.USOCKET:REQUEST while its
+headers-data buffer is built: NIL outside, or a plist tracking the one-shot
+transition from WRITE-FIRST-LINE to the next FINISH-OUTPUT-BUFFER.")
+
+(defun header-value-octets (value)
+  "VALUE as octets, matching dexador's WRITE-HEADER-VALUE."
+  (if (typep value '(array (unsigned-byte 8) (*)))
+      (coerce value '(simple-array (unsigned-byte 8) (*)))
+      (sb-ext:string-to-octets (princ-to-string value) :external-format :latin-1)))
+
+(defun split-header-lines (octets)
+  "Split CRLF-terminated HTTP header block OCTETS into line octet vectors."
+  (loop with len = (length octets)
+        with start = 0
+        for pos = (loop for i from start below (1- len)
+                        when (and (= (aref octets i) 13)
+                                  (= (aref octets (1+ i)) 10))
+                          return i)
+        while pos
+        collect (subseq octets start pos)
+        do (setf start (+ pos 2))))
+
+(defun header-line-matches-p (line target &key prefix)
+  "True when header line octet vector LINE equals (or, with PREFIX, starts
+with) ASCII string TARGET, case-insensitively."
+  (and (if prefix (>= (length line) (length target)) (= (length line) (length target)))
+       (loop for i below (length target)
+             always (char-equal (code-char (aref line i)) (char target i)))))
+
+(defun fix-empty-body-headers (octets content-type omit-content-length)
+  "Adjust dexador's serialized header block OCTETS: drop the default
+`Content-Length: 0' line when OMIT-CONTENT-LENGTH is true, and append
+`Content-Type: <CONTENT-TYPE>' when CONTENT-TYPE is non-nil and absent."
+  (let* ((lines (split-header-lines octets))
+         (kept (if omit-content-length
+                   (remove-if (lambda (line) (header-line-matches-p line "content-length: 0")) lines)
+                   lines))
+         (has-ct (some (lambda (line) (header-line-matches-p line "content-type:" :prefix t)) kept))
+         (final (if (and content-type (not has-ct))
+                    (append kept
+                            (list (concatenate '(simple-array (unsigned-byte 8) (*))
+                                               (sb-ext:string-to-octets "Content-Type: " :external-format :latin-1)
+                                               (header-value-octets content-type))))
+                    kept))
+         (total (loop for line in final sum (+ (length line) 2)))
+         (out (make-array total :element-type '(unsigned-byte 8))))
+    (loop with offset = 0
+          for line in final
+          do (replace out line :start1 offset)
+             (incf offset (length line))
+             (setf (aref out offset) 13
+                   (aref out (1+ offset)) 10)
+             (incf offset 2))
+    out))
+
+(defun empty-body-header-request (next uri &rest args
+                                  &key (method :get) content headers &allow-other-keys)
+  "DEXADOR.BACKEND.USOCKET:REQUEST's advice: arm header adjustment when
+CONTENT is NIL and either HEADERS names a Content-Type or METHOD is GET/HEAD
+without an explicit Content-Length."
+  (if (and (null content) (listp headers))
+      (let* ((raw-ct (cdr (assoc :content-type headers :test #'string-equal)))
+             (ct (and raw-ct (or (not (stringp raw-ct)) (plusp (length raw-ct))) raw-ct))
+             (cl (assoc :content-length headers :test #'string-equal))
+             (te (assoc :transfer-encoding headers :test #'string-equal))
+             (chunked (or (and te (equalp (cdr te) "chunked"))
+                          (and cl (null (cdr cl)))))
+             (omit-cl (and (member method '(:get :head) :test #'string-equal)
+                           (null cl)
+                           (not chunked))))
+        (if (or ct omit-cl)
+            (let ((*empty-body-header-fix*
+                    (list :phase :before-first-line
+                          :first-line-buffer nil
+                          :content-type ct
+                          :omit-content-length omit-cl)))
+              (apply next uri args))
+            (apply next uri args)))
+      (apply next uri args)))
+
+(defun track-first-line-buffer (next method uri version &optional (buffer nil buffer-p))
+  "DEXADOR.UTIL:WRITE-FIRST-LINE's advice: record the first-line buffer so
+only the headers-data buffer immediately after it is adjusted."
+  (let ((state *empty-body-header-fix*))
+    (when (and state (eq (getf state :phase) :before-first-line))
+      (setf (getf state :phase) :first-line
+            (getf state :first-line-buffer) (if buffer-p buffer dexador.util::*header-buffer*))))
+  (if buffer-p
+      (funcall next method uri version buffer)
+      (funcall next method uri version)))
+
+(defun adjust-finished-header-buffer (next buffer)
+  "FAST-IO:FINISH-OUTPUT-BUFFER's advice: adjust the armed request's
+headers-data buffer once and disarm before cookies or response reads."
+  (let ((result (funcall next buffer))
+        (state *empty-body-header-fix*))
+    (when state
+      (case (getf state :phase)
+        (:first-line
+         (when (eq buffer (getf state :first-line-buffer))
+           (setf (getf state :phase) :headers
+                 (getf state :first-line-buffer) nil)))
+        (:headers
+         (setf (getf state :phase) nil)
+         (when (typep result '(simple-array (unsigned-byte 8) (*)))
+           (setf result (fix-empty-body-headers result
+                                                (getf state :content-type)
+                                                (getf state :omit-content-length)))))))
+    result))
+
+(when-let (backend (find-package "DEXADOR.BACKEND.USOCKET"))
+  (encapsulate-afresh (find-symbol "REQUEST" backend) 'empty-body-headers #'empty-body-header-request)
+  (encapsulate-afresh 'dexador.util:write-first-line 'empty-body-headers #'track-first-line-buffer)
+  (encapsulate-afresh 'fast-io:finish-output-buffer 'empty-body-headers #'adjust-finished-header-buffer))
+
 (defun http (method url &key headers content (timeout 30) (connect-timeout (min 10 timeout))
                               max-bytes binary stream pool proxy (max-redirects 5) &aux clipped)
   "One HTTP exchange that answers every status as a value. => (values BODY
