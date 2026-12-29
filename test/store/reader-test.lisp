@@ -100,6 +100,118 @@
                 (format nil "the store file holds at most one more connection's descriptors: ~d before, ~d after"
                         before (store-descriptors)))))))))
 
+;; What a thread reads on outlives a CLOSE-STORE under it, and goes with it.
+(deftest a-store-closed-under-a-reader-leaves-it-its-connection (with-session-store ("s-under"))
+  (nlk:record-event "s-under" "probe" (list :n 1))
+  (let ((store nlk::*store*)
+        (count (nlk:events :session-id "s-under" :as :count))
+        (entered (sb-thread:make-semaphore))
+        (closed (sb-thread:make-semaphore))
+        (reader nil)
+        (idle nil))
+    (nlk::with-store-reader ()
+      (setf idle nlk::*store-reader*))
+    (let ((thread (sb-thread:make-thread
+                   (lambda ()
+                     (nlk::with-store-reader ()
+                       (setf reader nlk::*store-reader*)
+                       (nlk:events :session-id "s-under" :as :count)
+                       (sb-thread:signal-semaphore entered)
+                       (sb-thread:wait-on-semaphore closed :timeout 10)
+                       (ignore-errors
+                        (list (nlk:events :session-id "s-under" :as :count)
+                              (nlk::with-store-reader () (eq reader nlk::*store-reader*))))))
+                   :name "under-test")))
+      (is (sb-thread:wait-on-semaphore entered :timeout 10))
+      (nlk:close-store store)
+      (is (not (slot-boundp idle 'sqlite::handle)) "a reader no thread is on is closed")
+      (is (slot-boundp reader 'sqlite::handle) "the one being read on is not")
+      (sb-thread:signal-semaphore closed)
+      (is (equal (list count t) (sb-thread:join-thread thread :default nil)) "its reads go on")
+      (is (not (slot-boundp reader 'sqlite::handle)) "and its thread closes it on the way out")
+      (is (null (nlk::store-reading store)))
+      (is (zerop (hash-table-count (nlk::store-readers store)))))))
+
+(deftest a-reader-taken-as-its-thread-is-interrupted-is-given-back (with-session-store ("s-cut"))
+  (let ((store nlk::*store*) (reader nil) (ran nil))
+    ;; The interruption arrives with the reader just taken, first a new one
+    ;; and then the kept one.
+    (dolist (which '("a new reader" "a kept reader"))
+      (is (eq :cut (catch 'cut
+                     (with-stubbed-fdefinition (nlk::enter-reader (store)
+                                                 (setf reader (funcall original store))
+                                                 (let ((self sb-thread:*current-thread*))
+                                                   (sb-thread:join-thread
+                                                    (sb-thread:make-thread
+                                                     (lambda ()
+                                                       (sb-thread:interrupt-thread self (lambda () (throw 'cut :cut)))))))
+                                                 reader)
+                       (nlk::with-store-reader () (sleep 5) (setf ran t)))))
+          which)
+      (is (not ran) "the scope's body can be interrupted")
+      (is (null (nlk::store-reading store)) which))
+    (nlk:close-store store)
+    (is (not (slot-boundp reader 'sqlite::handle)) "so the store's close closes it")))
+
+(deftest a-reader-scope-keeps-its-callers-interrupt-mask (with-session-store ("s-mask"))
+  (is (nlk::with-store-reader () sb-sys:*interrupts-enabled*))
+  (is (not (sb-sys:without-interrupts (nlk::with-store-reader () sb-sys:*interrupts-enabled*)))))
+
+(deftest a-deadline-running-out-as-a-reader-is-left-does-not-keep-it (with-session-store ("s-late"))
+  (let ((store nlk::*store*) (go (sb-thread:make-semaphore)) (held (sb-thread:make-semaphore)) (holder nil))
+    (setf holder (sb-thread:make-thread
+                  (lambda ()
+                    (sb-thread:wait-on-semaphore go :timeout 10)
+                    (sb-ext:with-locked-hash-table ((nlk::store-readers store))
+                      (sb-thread:signal-semaphore held)
+                      (sleep 1)))
+                  :name "holder-test"))
+    (handler-case (sb-sys:with-deadline (:seconds 0.5)
+                    (nlk::with-store-reader ()
+                      (sb-thread:signal-semaphore go)
+                      (sb-thread:wait-on-semaphore held)))
+      (sb-sys:deadline-timeout () nil))
+    (sb-thread:join-thread holder)
+    (is (null (nlk::store-reading store)))))
+
+(deftest a-forked-child-leaves-the-parents-reader-open (with-session-store ("s-fork"))
+  (let* ((store nlk::*store*) (reader nil) (pid (sb-posix:getpid))
+         (handle (nlk::store-handle store)) (lock-fd (nlk::store-lock-fd store)))
+    ;; What a child sees: a store whose owner is another process.
+    (nlk::with-store-reader ()
+      (setf reader nlk::*store-reader*
+            (nlk::store-owner-pid store) (1+ pid))
+      (nlk:close-store store))
+    (is (slot-boundp reader 'sqlite::handle) "the child's scope ends without closing it")
+    ;; The parent's again, to close what the child disowned.
+    (setf (nlk::store-owner-pid store) pid
+          (nlk::store-handle store) handle
+          (nlk::store-lock-fd store) lock-fd)
+    (sqlite:disconnect reader)
+    (nlk:close-store store)))
+
+(deftest a-reader-belongs-to-the-store-its-scope-looked-at (with-session-store ("s-gone"))
+  (let ((store nlk::*store*) (seen nil))
+    (nlk:with-cleanup ((setf nlk::*store* store))
+      ;; Another thread's close, landing between the look and the reader.
+      (with-stubbed-fdefinition (nlk::store-open-p (&optional (each nlk::*store*))
+                                  (prog1 (funcall original each) (setf nlk::*store* nil)))
+        (nlk::with-store-reader () (setf seen nlk::*store-reader*))))
+    (is (and seen (eq seen (gethash (bt2:current-thread) (nlk::store-readers store)))))))
+
+(deftest a-reader-that-fails-is-closed-when-it-is-replaced (with-session-store ("s-fails"))
+  (let ((first nil) (second nil) (failed nil))
+    (nlk::with-store-reader () (setf first nlk::*store-reader*))
+    ;; The first use of the kept connection fails, and it stays open.
+    (with-stubbed-fdefinition (nlk::call-guarding-connection (db thunk)
+                                (if (and (eq db first) (not (shiftf failed t)))
+                                    (error "disk I/O error")
+                                    (funcall original db thunk)))
+      (nlk::with-store-reader () (setf second nlk::*store-reader*)))
+    (is failed)
+    (is (not (eq first second)) "it is replaced")
+    (is (not (slot-boundp first 'sqlite::handle)) "and its connection is not left open")))
+
 (deftest open-store-readonly-reads-alongside-locked-writer (with-session-store ("s-ro"))
   (nlk:record-event "s-ro" "probe" (list :n 42))
   (let* ((writer nlk::*store*)
