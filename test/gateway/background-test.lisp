@@ -378,6 +378,57 @@ the unit folder: what another naming of the same home left there."
                                        (list :scope "g-job-300.scope" :pids '(300) :command "sleep" :kept nil :why "no bus")))) "the restart's line names what it kept and what it could not")
   (is (null (nlk::kept-jobs-text '())) "no line when a shell left nothing"))
 
+(deftest gateway-unit-text-sets-oom-policy-continue ()
+  (let ((text (nlk::gateway-unit-text :manager :systemd :program "/usr/local/bin/nodecode"
+                                      :home #P"/tmp/nodecode-home/" :working-directory #P"/tmp/")))
+    (is (search "KillMode=mixed" text) "systemd unit keeps KillMode=mixed")
+    (is (search "OOMPolicy=continue" text) "a child's OOM kill does not stop the gateway")))
+
+(deftest a-self-update-scans-the-unit-the-manager-names ()
+  (let* ((manager "/user.slice/user-1000.slice/user@1000.service")
+         (root (concatenate 'string manager "/app.slice/nodecode-gateway-main.service"))
+         (leaf (concatenate 'string root "/gateway"))
+         (scoped (concatenate 'string manager "/foo.scope/gateway"))
+         (self (sb-posix:getpid))
+         (nlk::*service-manager* :systemd)
+         (own leaf) (answer nil) (asked nil) (scanned nil) (scope nil)
+         (nlk::*unit-runner* (lambda (argv)
+                               (setf asked argv)
+                               (if (eq answer :missing)
+                                   (values "" "no systemctl" :missing)
+                                   (values answer "" (if (plusp (length answer)) 0 1))))))
+    (flet ((names (pid group) (format nil "MainPID=~d~%ControlGroup=~a~%" pid group)))
+      (with-stubbed-fdefinitions
+          ((nlk::process-cgroup (&optional (each "self"))
+             (if (equal each "self") own "/user.slice/kept.scope"))
+           (nlk::group-processes (group)
+             (setf scanned group)
+             (list (cons self 1) (cons 4000001 self) (cons 4000002 1) (cons 4000003 4000002)))
+           (nlk::process-command (pid) "sleep")
+           (nlk::start-scope (name pids &key slice description)
+             (setf scope (list name pids slice))
+             (values "" "" 0)))
+        (setf answer (names self root))
+        (let ((jobs (nlk::keep-shell-jobs)))
+          (is (member (nlk::gateway-unit-name) asked :test #'equal) "it asks for this home's own unit")
+          (is (equal root scanned) "a gateway in a delegated subgroup scans its whole unit")
+          ;; The detached tree alone moves, to a scope beside the unit.
+          (is (equal '("nodecode-gateway-main-job-4000002.scope" (4000002 4000003) "app.slice") scope))
+          (is (getf (first jobs) :kept) "and is kept"))
+        (loop for (group said expected why)
+                in (list (list root (names self root) root "without a subgroup it scans the group it always did")
+                         (list leaf (names (1+ self) root) leaf "a unit with another main process is not this one's")
+                         ;; The slice nearest this group is followed by
+                         ;; user@1000.service: read out of the path, the unit
+                         ;; would be the whole user manager.
+                         (list scoped (names self root) scoped "a unit that does not hold this process is not taken")
+                         (list leaf (names self "") leaf "no group named, its own")
+                         (list leaf "" leaf "a manager that answers an error, its own")
+                         (list leaf :missing leaf "a manager that cannot be asked, its own"))
+              do (setf own group answer said scanned nil)
+                 (nlk::keep-shell-jobs)
+                 (is (equal expected scanned) why))))))
+
 #+linux
 (deftest a-restart-asks-the-user-manager-for-a-scope-for-a-detached-job (with-scripted-systemd (fake))
   ;; A real job detached the way an agent does, in this process's own group:
