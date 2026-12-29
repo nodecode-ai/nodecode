@@ -685,28 +685,32 @@ the history the fold holds; FIRST-CHANGE NIL when nothing changed."
 (defun accept-context-edit (turn record text)
   "TEXT, context.txt as the model left it, against RECORD, the export it came
 from, as one context.edited fact appended under the store lock. => the receipt."
-  (nlk::with-store-transaction (handle)
-    (let* ((session (nlk:durable-turn-session-id turn))
-           (revision (working-context-fact session "context.edited"))
-           (nonce (gethash "nonce" record)))
-      (unless (uiop:string-prefix-p (format nil "[[context ~a]]" nonce) text)
-        (error "context: the first line, [[context ~a]] …, names the export this file came from; keep it" nonce))
-      (unless (equal (gethash "revision" record) (if revision (nlk:event-id revision) ""))
-        (error "context: another edit was taken after this file was written; (context) writes the current one"))
-      (unless (eql (gethash "head" record) (nlk:session-head-stamp session))
-        (error "context: the session moved to another branch after this file was written"))
-      (multiple-value-bind (items first-change counts)
-          (edited-items record (context-blocks text nonce)
-                        (history-turns-for-session (intern-session session) :raw t))
-        (cond ((null first-change) "context edit changed nothing; context.txt is written afresh")
-              (t (working-context-append
-                  turn "context.edited"
-                  (list* :start (gethash "start" record) :source (gethash "source" record)
-                         :previous (if revision (nlk:event-id revision) "")
-                         :items (coerce items 'vector) :first-change first-change
-                         :chars-before (gethash "chars" record) :chars-after (length text)
-                         counts))
-                 (edit-receipt counts first-change (length items) (gethash "chars" record) (length text))))))))
+  ;; The history is read before the lock: a cold fold reads every page the
+  ;; session has, and each writer and the watchdog would wait for it. The edit
+  ;; takes from it only what stood when RECORD was written, which the
+  ;; revision and head checks under the lock still answer for.
+  (let* ((session (nlk:durable-turn-session-id turn))
+         (nonce (gethash "nonce" record))
+         (raw (history-turns-for-session (intern-session session) :raw t)))
+    (nlk::with-store-transaction (handle)
+      (let ((revision (working-context-fact session "context.edited")))
+        (unless (uiop:string-prefix-p (format nil "[[context ~a]]" nonce) text)
+          (error "context: the first line, [[context ~a]] …, names the export this file came from; keep it" nonce))
+        (unless (equal (gethash "revision" record) (if revision (nlk:event-id revision) ""))
+          (error "context: another edit was taken after this file was written; (context) writes the current one"))
+        (unless (eql (gethash "head" record) (nlk:session-head-stamp session))
+          (error "context: the session moved to another branch after this file was written"))
+        (multiple-value-bind (items first-change counts)
+            (edited-items record (context-blocks text nonce) raw)
+          (cond ((null first-change) "context edit changed nothing; context.txt is written afresh")
+                (t (working-context-append
+                    turn "context.edited"
+                    (list* :start (gethash "start" record) :source (gethash "source" record)
+                           :previous (if revision (nlk:event-id revision) "")
+                           :items (coerce items 'vector) :first-change first-change
+                           :chars-before (gethash "chars" record) :chars-after (length text)
+                           counts))
+                   (edit-receipt counts first-change (length items) (gethash "chars" record) (length text)))))))))
 
 (defun context-edit-receipt (turn path text &optional rejected)
   "Durable model-visible receipt and its inspectable file, not a transcript rewrite."

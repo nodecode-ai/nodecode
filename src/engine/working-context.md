@@ -58,7 +58,8 @@ The event log is the only authority. One `context.edited` fact (contract in
 `*working-context-contract*`) records the covered span (`start`..`source`),
 the items it now reads (`{id}`, `{id text calls args}`, `{note}`), the first
 item that differs from the export and the counts the operator's row reads.
-Acceptance runs under the store lock against the newest visible edit: the
+Acceptance folds the history first, then runs under the store lock against the
+newest visible edit, so a cold history keeps no writer waiting: the
 export record names the edit it was written over, and another edit taken since,
 or a branch move, refuses it. Newer turns appended after the export do not: they
 follow the edited history, so a file read rounds ago still edits. The file and
