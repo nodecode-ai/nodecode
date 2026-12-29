@@ -82,6 +82,8 @@ Waiting for another process to release the store retains its waiting heartbeat.
 
 On macOS the launcher is copied once to `~/Library/Application Support/nodecode/launcher/1/nodecode`.
 
+`on` and `restart` write the unit file whole. On Linux an update adds the settings an older unit lacks, such as `OOMPolicy=continue`, and keeps every line already there. The gateway does not restart for it.
+
 `on` refuses to overwrite a unit file of that name that Nodecode did not write. `off` leaves such a file alone.
 
 {/* source: src/client/client-boot.lisp */}
