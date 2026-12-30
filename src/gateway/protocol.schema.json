@@ -3,6 +3,15 @@
   "$id": "urn:nodecode:gateway-sync-protocol:1",
   "title": "Nodecode gateway sync protocol, version 1",
   "description": "Every frame the gateway's WebSocket (/gateway) carries, both ways, and the lines `nodecode rpc' reads and writes. The owner is protocol.lisp beside this file; a test holds the kind lists here to the code's. A socket client sends GatewayConnect after GatewayConnectChallenge, then ClientCommandFrame; `nodecode rpc' does that part itself and reads one Command a line on stdin. Toward a client every post-handshake frame is a Frame: on a socket, and one a line on `nodecode rpc''s stdout.",
+  "anyOf": [
+    { "$ref": "#/$defs/Command" },
+    { "$ref": "#/$defs/ClientCommandFrame" },
+    { "$ref": "#/$defs/GatewayConnectChallenge" },
+    { "$ref": "#/$defs/GatewayConnect" },
+    { "$ref": "#/$defs/GatewayConnectAck" },
+    { "$ref": "#/$defs/GatewayConnectRejected" },
+    { "$ref": "#/$defs/Frame" }
+  ],
   "$defs": {
     "MaybeString": {
       "description": "A string, or false or null where there is none: the encoder writes an absent value as false.",
@@ -43,6 +52,7 @@
       ]
     },
     "CommandIdentity": {
+      "type": "object",
       "properties": {
         "command_id": { "type": "string", "minLength": 1 },
         "correlation_id": { "type": "string", "minLength": 1 }
@@ -93,6 +103,7 @@
       "properties": {
         "type": { "const": "start_turn" },
         "request": {
+          "type": "object",
           "allOf": [{ "$ref": "#/$defs/Prompt" }],
           "properties": {
             "provider": { "type": "string", "minLength": 1 },
@@ -110,6 +121,7 @@
       "properties": {
         "type": { "const": "steer_turn" },
         "request": {
+          "type": "object",
           "allOf": [{ "$ref": "#/$defs/Prompt" }],
           "required": ["expected_turn_id"],
           "properties": { "expected_turn_id": { "type": "string" } }
@@ -222,6 +234,7 @@
       "properties": {
         "type": { "const": "client_command" },
         "command": {
+          "type": "object",
           "allOf": [{ "$ref": "#/$defs/Command" }],
           "if": { "properties": { "type": { "not": { "const": "set_session_subscriptions" } } } },
           "then": { "required": ["command_id", "correlation_id"] }
@@ -229,6 +242,7 @@
       }
     },
     "ProtocolRange": {
+      "type": "object",
       "required": ["protocol_min", "protocol_max"],
       "properties": {
         "protocol_min": { "type": "integer" },
