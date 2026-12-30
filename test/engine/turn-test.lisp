@@ -8779,6 +8779,315 @@ cloudflare-workers-ai's and databricks' do: one in the path, one the host.")
       (is (find-if (lambda (content) (eql 0 (search "the recorded result" content))) contents))
       (is (not (member nle::+orphan-tool-result+ contents :test #'equal))))))
 
+;; Every slot of a unit but its two derived measures.
+(defun hydration-facts (turns)
+  "What two folds of one history agree on, unit by unit."
+  (loop for unit in turns
+        collect (append
+                 (loop for reader in '(nle::history-turn-turn-id nle::history-turn-start-sequence
+                                       nle::history-turn-end-sequence nle::history-turn-terminal-p
+                                       nle::history-turn-clean-p nle::history-turn-round-starts
+                                       nle::history-turn-evicted-through nle::history-turn-thinned-through
+                                       nle::history-turn-evicted-start-sequence
+                                       nle::history-turn-evicted-round-count
+                                       nle::history-turn-evicted-message-count
+                                       nle::history-turn-definitions nle::history-turn-notes
+                                       nle::history-turn-watched)
+                       collect (funcall reader unit))
+                 (loop for message in (nle::history-turn-messages unit)
+                       collect (cons (nle::message-source message) (nlk:encode-json-object message))))))
+
+(defun answered-turn (session-id text)
+  "A completed turn of SESSION-ID that asks and answers TEXT. => its id"
+  (let ((turn (nlk:admit-turn session-id (format nil "~a-~a" session-id text) text)))
+    (nlk:record-assistant-message
+     turn (wire-message "assistant" :content (format nil "answer ~a" text)))
+    (nlk:complete-turn turn nil)
+    (nlk:durable-turn-turn-id turn)))
+
+(defun late-fact (session-id turn-id)
+  "A fact of TURN-ID that lands after its turn is over."
+  (nlk:record-event session-id nlk::+kind-session-waits+ (list :question "which?") :turn-id turn-id))
+
+(deftest a-log-read-in-pages-folds-as-one-read-whole (with-temp-store ())
+  (nlk:create-session :id "pg")
+  (let* ((a (answered-turn "pg" "a"))
+         (b (progn (seed-definition-fact "pg" "BETWEEN" "DEFUN" "(defun between ())")
+                   (answered-turn "pg" "b")))
+         (through nil)
+         (c (let ((turn (nlk:admit-turn "pg" "pg-c" "c")))
+              (dotimes (n 4) (open-turn-round turn n))
+              (nlk:record-turn-context-eviction
+               turn (setf through (nlk:session-log-cursor "pg"))
+               :evicted-start-sequence 1 :evicted-round-count 2 :evicted-message-count 4)
+              (open-turn-round turn 4)
+              (nlk:complete-turn turn nil)
+              (nlk:durable-turn-turn-id turn))))
+    ;; facts of turns already over, then another branch
+    (late-fact "pg" b)
+    (late-fact "pg" a)
+    (nlk:create-session :id "pg-fork" :parent "pg" :anchor-turn-id c)
+    (nlk:move-session-head "pg" b)
+    (answered-turn "pg" "d")
+    (nlk:create-session :id "pg-early" :parent "pg" :anchor-turn-id a)
+    (seed-definition-fact "pg-early" "OWN" "DEFUN" "(defun own ())")
+    (answered-turn "pg-early" "own")
+    (answered-turn "pg-fork" "own")
+    (nlk:create-session :id "pg-deep" :parent "pg-fork"
+                        :anchor-turn-id (nlk:session-head-turn-id "pg-fork"))
+    (open-turn-round (nlk:admit-turn "pg-deep" "pg-open" "open") 0)
+    (nlk:create-session :id "pg-empty")
+    (seed-definition-fact "pg" "AFTER" "DEFUN" "(defun after ())")
+    (loop for (id . names) in '(("pg" "BETWEEN" "AFTER") ("pg-fork" "BETWEEN") ("pg-early" "BETWEEN" "OWN"))
+          do (is (equal names (loop for unit in (nle::history-turns-from-log id)
+                                    append (mapcar #'second (nle::history-turn-definitions unit))))
+                 id))
+    ;; the late fact of A stands apart on both branches; B's joins it only here
+    ;; what the turn C's eviction says, by a count of its own
+    (let ((unit (find c (nle::history-turns-from-log "pg-fork")
+                      :key #'nle::history-turn-turn-id :test #'equal)))
+      (is (= through (nle::history-turn-evicted-through unit)))
+      (is (= 1 (nle::history-turn-evicted-start-sequence unit)))
+      (is (= 2 (nle::history-turn-evicted-round-count unit)))
+      (is (= 4 (nle::history-turn-evicted-message-count unit)))
+      (is (= 1 (length (nle::history-turn-round-starts unit))) "one round left")
+      (is (nle::history-turn-terminal-p unit)))
+    (loop for (id count) in '(("pg" 4) ("pg-fork" 6) ("pg-early" 2) ("pg-deep" 7) ("pg-empty" 0))
+          do (let ((whole (hydration-facts (nle::history-turns-from-events
+                                            (nle::collect-visible-session-events id)))))
+               (is (equal (list id count) (list id (length whole))))
+               ;; every place a page can end
+               (dolist (size '(1 2 3 5 7 100))
+                 (let ((nlk::*default-page-size* size))
+                   (multiple-value-bind (units paged) (nle::history-turns-in-pages id)
+                     (is paged id)
+                     (is (equal whole (hydration-facts units)) id))))))))
+
+(defmacro with-events-watched ((alive) (arguments events) &body body)
+  "Run (:FORMS ...) with NLK:EVENTS stubbed: BODY's first form sees each read's
+ARGUMENTS and EVENTS as it returns, and (ALIVE) there counts the events read
+before it that a full collection leaves."
+  (destructuring-bind (seen &rest forms) body
+    (let ((read (gensym "READ")))
+      `(let ((,read '()))
+         (flet ((,alive () (sb-ext:gc :full t) (count-if #'sb-ext:weak-pointer-value ,read)))
+           (with-stubbed-fdefinition (nlk:events (&rest ,arguments)
+                                      (let ((,events (apply original ,arguments)))
+                                        (when (eq :instances (getf ,arguments :as :instances))
+                                          ,seen
+                                          (dolist (event ,events)
+                                            (push (sb-ext:make-weak-pointer event) ,read)))
+                                        ,events))
+             ,@forms))))))
+
+(defun long-parent-and-fork (parent fork count)
+  "PARENT with COUNT answered turns, FORK of the last with COUNT of its own, in
+a store that remembers no event it wrote; PARENT then went on for as many. =>
+its path"
+  (nlk:create-session :id parent)
+  (let ((anchor nil) (path (nlk::store-path nlk::*store*)))
+    (dotimes (n count) (setf anchor (answered-turn parent (format nil "turn ~d" n))))
+    (nlk:create-session :id fork :parent parent :anchor-turn-id anchor)
+    (dotimes (n count) (answered-turn fork (format nil "own ~d" n)))
+    ;; the parent goes on past the anchor
+    (dotimes (n count) (answered-turn parent (format nil "later ~d" n)))
+    (nlk:close-store)
+    (nlk:open-store :path path)
+    path))
+
+(deftest a-cold-log-lets-go-of-the-events-it-has-folded (with-temp-store ())
+  (long-parent-and-fork "lg" "lg-fork" 40)
+  (loop for (id turns ends) in '(("lg" 80 1) ("lg-fork" 80 2))
+        do (let ((left '()) (midway '()) (reads 0) (total 0) (whole 0))
+             (with-events-watched (alive) (arguments events)
+               ;; the read that finds the end of the ancestor's part, and of the
+               ;; own log; and every eighth page before it
+               (progn (when (and (getf arguments :before) (not (getf arguments :limit)))
+                        (incf whole))
+                      (incf total (length events))
+                      (cond ((null events) (push (alive) left))
+                            ((zerop (mod (incf reads) 8)) (push (alive) midway))))
+               (let ((nlk::*default-page-size* 10))
+                 (nle::clear-hydration-cache)
+                 (is (= turns (length (nle::history-turns-for-session (nle::make-session :id id))))
+                     id)))
+             (is (< (* 3 turns) total) id)
+             (is (zerop whole) id)
+             (is (= ends (length left)) id)
+             ;; the last page and turn, and what a stack still points at
+             (is (every (lambda (count) (< count 40)) left) id)
+             (is (<= 3 (length midway)) id)
+             (is (every (lambda (count) (< count 40)) midway) id))))
+
+(deftest a-fold-tells-what-each-turn-was (with-temp-store ())
+  ;; Said outright: a fold compared with a fold agrees on a fault of both.
+  (nlk:create-session :id "fw")
+  (let* ((cursor (lambda () (nlk:session-log-cursor "fw")))
+         (first (funcall cursor))
+         (id (answered-turn "fw" "whole"))
+         (whole (funcall cursor))
+         (kept (progn (seed-definition-fact "fw" "KEPT" "DEFUN" "(defun kept ())") (funcall cursor)))
+         (gone (progn (seed-definition-fact "fw" "GONE" "DEFUN" "" :forgotten t) (funcall cursor)))
+         (said (loop for event in (nlk:events :turn-id id)
+                     when (typep event '(or nlk::user-message nlk::assistant-message))
+                       collect (nlk:event-log-position event)))
+         (turn (nlk:admit-turn "fw" "fw-open" "open")))
+    (open-turn-round turn 0)
+    (nlk:record-assistant-message
+     turn (wire-message "assistant" :content ""
+                        :tool-calls (vector (wire-tool-call "open-call" "eval" "{}"))))
+    (nlk:record-tool-call turn "open-call" "eval" "{}")
+    (is (= 2 (length said)))
+    (let ((expected `((,(1+ first) ,whole t t 1 2) (,(1+ gone) ,(funcall cursor) nil nil 2 5)))
+          (rounds (loop for event in (nlk:events :turn-id (nlk:durable-turn-turn-id turn))
+                        when (typep event 'nlk::assistant-message)
+                          collect (nlk:event-log-position event))))
+      (dolist (units (list (nle::history-turns-from-log "fw")
+                           (nle::history-turns-from-events
+                            (nle::collect-visible-session-events "fw"))))
+        (is (equal expected
+                   (loop for unit in units
+                         collect (list (nle::history-turn-start-sequence unit)
+                                       (nle::history-turn-end-sequence unit)
+                                       (nle::history-turn-terminal-p unit)
+                                       (nle::history-turn-clean-p unit)
+                                       (length (nle::history-turn-round-starts unit))
+                                       (length (nle::history-turn-messages unit))))))
+        (is (equal (list (list kept "KEPT") (list gone "GONE"))
+                   (loop for (position name) in (nle::history-turn-definitions (first units))
+                         collect (list position name))))
+        (is (null (third (second (nle::history-turn-definitions (first units))))) "forgotten")
+        (is (null (nle::history-turn-definitions (second units))))
+        (is (equal (list (rest said) rounds) (mapcar #'nle::history-turn-round-starts units)))
+        (is (equal '("whole" "answer whole") (unit-contents (first units))))
+        (let ((contents (unit-contents (second units))))
+          ;; the result names its own position behind its text
+          (is (eql 0 (search "result 0" (third contents))))
+          (is (equal '("open" "" "" "no result recorded (interrupted)")
+                     (append (subseq contents 0 2) (nthcdr 3 contents)))))
+        (is (equal said (mapcar #'nle::message-source
+                                (nle::history-turn-messages (first units)))))))))
+
+(deftest an-ancestor-deleted-while-it-is-read-is-never-read-in-part (with-temp-store ())
+  (flet ((read-with-a-deletion-after (pages)
+           (let ((parent (format nil "dp-~d" pages)) (fork (format nil "dp-fork-~d" pages)) (left pages))
+             (nlk:create-session :id parent)
+             (let ((turns (loop for n below 12
+                                collect (answered-turn parent (format nil "turn ~d" n)))))
+               (nlk:create-session :id fork :parent parent :anchor-turn-id (car (last turns)))
+               (with-stubbed-fdefinition (nlk:events (&rest arguments)
+                                          (multiple-value-prog1 (apply original arguments)
+                                            (when (and (equal parent (getf arguments :session-id))
+                                                       ;; a page of the ancestor's part
+                                                       (getf arguments :before)
+                                                       (zerop (decf left)))
+                                              ;; another thread can: no page holds the store
+                                              (let ((thread (sb-thread:make-thread
+                                                             (lambda () (nlk:delete-session parent)))))
+                                                (is (not (eq :late (sb-thread:join-thread
+                                                                    thread :timeout 20 :default :late))))))))
+                 (let* ((nlk::*default-page-size* 5)
+                        (read (mapcar #'nle::history-turn-turn-id (nle::history-turns-from-log fork))))
+                   (is (or (null read) (equal turns read)))))
+               (is (null (nlk:events :session-id parent)))))))
+    (mapc #'read-with-a-deletion-after '(1 2 5))))
+
+(deftest an-ancestors-part-that-does-not-add-up-is-read-whole (with-temp-store ())
+  (nlk:create-session :id "au")
+  (let ((turns (loop for n below 6 collect (answered-turn "au" (format nil "turn ~d" n))))
+        (whole 0))
+    (nlk:create-session :id "au-fork" :parent "au" :anchor-turn-id (car (last turns)))
+    (flet ((ids () (setf whole 0)
+             (with-stubbed-fdefinition (nle::collect-visible-session-events (&rest arguments)
+                                        (incf whole)
+                                        (apply original arguments))
+               (mapcar #'nle::history-turn-turn-id (nle::history-turns-from-log "au-fork")))))
+      (is (equal turns (ids)))
+      (is (zerop whole))
+      ;; another count, then as many events ending elsewhere
+      (loop for (more further) in '((1 0) (0 1))
+            do (with-stubbed-fdefinition (nlk:session-replay-coverage (&rest arguments)
+                                          (multiple-value-bind (count last) (apply original arguments)
+                                            (values (+ count more) (+ last further))))
+                 (is (equal turns (ids))))
+               (is (= 1 whole) (list more further))))))
+
+(deftest an-ancestor-put-back-while-it-is-read-is-read-where-it-stands (with-temp-store ())
+  ;; Deleted and imported again: the same turns at other positions, the anchor's
+  ;; among them, so what was looked up before the read no longer holds.
+  (nlk:create-session :id "pb")
+  (let ((turns (loop for n below 8 collect (answered-turn "pb" (format nil "turn ~d" n)))))
+    (nlk:create-session :id "pb-fork" :parent "pb" :anchor-turn-id (car (last turns)))
+    (setf turns (append turns (loop for n below 2 collect (answered-turn "pb-fork" (format nil "own ~d" n)))))
+    (flet ((facts () (hydration-facts (nle::history-turns-for-session (nle::make-session :id "pb-fork"))))
+           (standing () (hydration-facts (nle::history-turns-from-events
+                                          (nle::collect-visible-session-events "pb-fork")))))
+      (let ((before (standing)) (file (nlk:export-sessions "pb")) (put-back nil) (read nil))
+        (nle::clear-hydration-cache)
+        (with-stubbed-fdefinition (nlk:events (&rest arguments)
+                                   (multiple-value-prog1 (apply original arguments)
+                                     ;; after the ancestor's first page
+                                     (when (and (getf arguments :before) (not (shiftf put-back t)))
+                                       (nlk:delete-session "pb")
+                                       (nlk:import-sessions file))))
+          (let ((nlk::*default-page-size* 5))
+            (setf read (facts))))
+        (is (eq t put-back))
+        (is (not (equal before (standing))) "it stands at other positions")
+        (is (equal (standing) read))
+        (let ((cold 0))
+          (with-stubbed-fdefinition (nle::history-turns-from-log (&rest arguments)
+                                     (incf cold)
+                                     (apply original arguments))
+            (is (equal (standing) (facts)) "and so does the next round's read"))
+          (is (zerop cold) "from the cache"))
+        (is (equal turns (mapcar #'nle::history-turn-turn-id (nle::history-turns-from-log "pb-fork"))))))))
+
+(deftest a-store-opened-while-a-log-is-read-keeps-its-own-history (with-temp-store ())
+  (nlk:create-session :id "one")
+  (nlk:create-session :id "two")
+  (let ((here (nlk::store-path nlk::*store*)))
+    (labels ((turns (id) (loop for n below 6 for turn = (answered-turn id (format nil "turn ~d" n))
+                               finally (return turn)))
+             (open-only (path) (nlk:close-store) (nlk:open-store :path path))
+             (tell-apart (name)
+               ;; as many facts at the same positions, but others
+               (seed-definition-fact "own-differs" name "DEFUN" "(defun side ())")
+               (seed-definition-fact "two" name "DEFUN" "(defun side ())")
+               (let ((anchor (turns "two")))
+                 (seed-definition-fact "two" name "DEFUN" "(defun side ())")
+                 (nlk:create-session :id "ancestor-differs" :parent "two" :anchor-turn-id anchor)))
+             (names (id) (loop for unit in (nle::history-turns-for-session (nle::make-session :id id))
+                               append (mapcar #'second (nle::history-turn-definitions unit)))))
+      (nlk:create-session :id "own-differs" :parent "one" :anchor-turn-id (turns "one"))
+      (answered-turn "own-differs" "own")
+      (nlk:close-store)
+      (let ((there (merge-pathnames "other.db" here)))
+        (uiop:copy-file here there)
+        (nlk:open-store :path there)
+        (tell-apart "THERE")
+        (open-only here)
+        (tell-apart "HERE")
+        (loop for (id . times) in '(("own-differs" . 1) ("ancestor-differs" . 2))
+              for (before after) = (loop for name in '("HERE" "THERE")
+                                         collect (make-list times :initial-element name))
+              do (open-only here)
+                 (is (equal before (names id)) id)
+                 (nle::clear-hydration-cache)
+                 (let ((opened nil))
+                   (with-stubbed-fdefinition (nlk:events (&rest arguments)
+                                              (multiple-value-prog1 (apply original arguments)
+                                                ;; after the ancestor's first page
+                                                (when (and (getf arguments :before)
+                                                           (not (shiftf opened t)))
+                                                  (open-only there))))
+                     (let ((nlk::*default-page-size* 5))
+                       (is (equal after (names id)) id)))
+                   (is (eq t opened)))
+                 (is (equal after (names id)) id)
+                 (nle::clear-hydration-cache)
+                 (is (equal after (names id)) id))))))
+
 (deftest hydration-cache-drops-on-coverage-mismatch (with-temp-store ())
   (nle::clear-hydration-cache)
   (nlk:create-session :id "hcm")

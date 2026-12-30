@@ -888,11 +888,15 @@ unit carrying UNIT's own message objects followed by TAIL's."
                         (unit.messages
                          (+ (history-turn-chars unit) (json-array-chars tail.messages) -1)))))
 
-(defun history-turns-from-events (events &aux (groups '())
-                                              (current '())
-                                              (current-id nil)
-                                              (pending-defs '()))
-  "Group durable conversation facts into source-addressed complete turn units."
+(defun history-turn-folder (&aux (groups '())
+                                 (current '())
+                                 (current-id nil)
+                                 (pending-defs '()))
+  "(values FEED FINISH): FEED takes the next durable conversation fact, oldest
+first; FINISH answers the source-addressed complete turn units of them all."
+  ;; A unit is built when the next turn opens, so whoever reads a log piece by
+  ;; piece holds one turn's facts at a time and not the log's.
+  ;;
   ;; Turn-less definition facts attach to the turn whose span holds them — the
   ;; newest turn opened at or before the fact — so an eviction stub can name
   ;; what the dropped rounds defined; ones recorded before any turn ride the
@@ -903,27 +907,79 @@ unit carrying UNIT's own message objects followed by TAIL's."
                     current-id current (nreverse pending-defs))
                    groups)
              (setf current '() pending-defs '()))))
-    (dolist (event events)
-      (cond
-        ;; A scribe provenance fact — a definition recorded or forgotten —
-        ;; rides beside the turn it landed in.
-        ((typep event '(or nlk:definition-recorded-event
-                        nlk:definition-forgotten-event))
-         (push event pending-defs))
-        ;; A background exit fact folds to nothing and lands whenever its shell
-        ;; ends, often inside a later turn's tool round. Grouped, it would cut
-        ;; that turn into two units folded apart: the second refolds a call the
-        ;; first already issued as a fresh synthetic call, and the provider
-        ;; refuses the duplicate call id on every later round of the session.
-        ((background-shell-exit-fact-p event))
-        (t
-         (when-let (turn-id event.turn-id)
-           (when (and current (not (equal turn-id current-id)))
-             (close-group))
-           (setf current-id turn-id)
-           (push event current)))))
-    (close-group))
-  (nreverse groups))
+    (values
+     (lambda (event)
+       (cond
+         ;; A scribe provenance fact — a definition recorded or forgotten —
+         ;; rides beside the turn it landed in.
+         ((typep event '(or nlk:definition-recorded-event
+                         nlk:definition-forgotten-event))
+          (push event pending-defs))
+         ;; A background exit fact folds to nothing and lands whenever its shell
+         ;; ends, often inside a later turn's tool round. Grouped, it would cut
+         ;; that turn into two units folded apart: the second refolds a call the
+         ;; first already issued as a fresh synthetic call, and the provider
+         ;; refuses the duplicate call id on every later round of the session.
+         ((background-shell-exit-fact-p event))
+         (t
+          (when-let (turn-id event.turn-id)
+            (when (and current (not (equal turn-id current-id)))
+              (close-group))
+            (setf current-id turn-id)
+            (push event current)))))
+     (lambda ()
+       (close-group)
+       (nreverse groups)))))
+
+(defun history-turns-from-events (events)
+  "Group durable conversation facts into source-addressed complete turn units."
+  (multiple-value-bind (feed finish) (history-turn-folder)
+    (mapc feed events)
+    (funcall finish)))
+
+(defun history-turns-in-pages (session-id &aux (store nlk::*store*))
+  "(values UNITS WHOLE): the units COLLECT-VISIBLE-SESSION-EVENTS from zero folds
+to, a page of events in hand at a time; or NIL and NIL when an ancestor did not
+stand still while its pages were read."
+  (let ((visible-set (nlk:session-visible-turn-set session-id)))
+    (multiple-value-bind (feed finish) (history-turn-folder)
+      (flet ((read-log (id before)
+               ;; => (values COUNT LAST): how many events were read, and the last's position
+               (loop with after = 0
+                     for page = (if before
+                                    (nlk:events :session-id id :after after :before before
+                                                :limit nlk::*default-page-size*)
+                                    (nlk:page-events :session-id id :after after))
+                     while page
+                     sum (length page) into count
+                     do (setf after (nlk:event-log-position (car (last page))))
+                        (dolist (event page)
+                          (when (nlk:event-visible-p event visible-set) (funcall feed event)))
+                     finally (return (values count after)))))
+        ;; An ancestor's part of the log is closed at the anchor and only its
+        ;; deletion changes it, so its pages are of one state when they are of
+        ;; one store and what stands there still has the count and the last
+        ;; position that were read. A thread on a reader reads on in its store,
+        ;; whichever is open.
+        (loop for (ancestor nil anchor-position) in (nlk:session-lineage session-id)
+              unless (and (equal (multiple-value-list (read-log ancestor (1+ anchor-position)))
+                                 (multiple-value-list
+                                  (nlk:session-replay-coverage ancestor anchor-position)))
+                          (or nlk::*store-reader* (eq store nlk::*store*)))
+                do (return-from history-turns-in-pages (values nil nil)))
+        (read-log session-id nil))
+      (values (funcall finish) t))))
+
+(defun history-turns-from-log (session-id)
+  "The units COLLECT-VISIBLE-SESSION-EVENTS from zero folds to."
+  ;; A log's hydrated events outweigh the units they fold to, and forks started
+  ;; together each read their parent's. So it is read in pages, and whole, each
+  ;; ancestor in one statement, only when that did not come out: once the pages'
+  ;; own fold is gone.
+  (multiple-value-bind (units whole) (history-turns-in-pages session-id)
+    (if whole
+        units
+        (history-turns-from-events (collect-visible-session-events session-id)))))
 
 ;;; --- hydration cache -------------------------------------------------------
 ;;; The session_runtime_snapshots distillation, sized to this runtime: what
@@ -1053,7 +1109,7 @@ as the fold made them."
            (cached (and entry (fourth entry)))
            (watermark (if entry (first entry) 0))
            (open (let ((last (car (last cached)))) (and last (not last.terminal-p) last)))
-           (events (collect-visible-session-events session-id watermark)))
+           (events (and entry (collect-visible-session-events session-id watermark))))
       ;; An eviction rewrites the open unit's own messages — the stub lands
       ;; behind the user anchor and the dropped rounds leave — so the unit
       ;; is refolded from the fact after the terminal prefix, not extended.
@@ -1065,7 +1121,9 @@ as the fold made them."
               watermark (if-let (last (car (last cached)))
                           last.end-sequence 0)
               events (collect-visible-session-events session-id watermark)))
-      (let* ((tail (history-turns-from-events events))
+      (let* ((tail (if entry
+                       (history-turns-from-events events)
+                       (history-turns-from-log session-id)))
              (turns (if (and open tail
                              (equal (history-turn-turn-id (first tail))
                                     (history-turn-turn-id open)))
