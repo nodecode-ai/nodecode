@@ -93,7 +93,8 @@
         "cells-reference",
         "cell-api",
         "provider-privacy",
-        "zod-siege"
+        "zod-siege",
+        "cl-oembed"
       ]
     }
   ]

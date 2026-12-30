@@ -1,0 +1,49 @@
+---
+title: "cl-oembed: an oEmbed client for Common Lisp"
+rail: cl-oembed
+summary: "An open-source Common Lisp library that turns a link to a video, photo, post or page into its title, author, thumbnail and embed code."
+---
+
+Many sites tell others how to show their links: what a video is called, who made it, and the code of its player. They do so through [oEmbed](https://oembed.com). cl-oembed asks them. Nodecode is written in Common Lisp, and there was no such library for it. The code is on [GitHub](https://github.com/nodecode-ai/cl-oembed), under the MIT license.
+
+## Try it
+
+It runs on SBCL, CCL and ECL. Clone it to where [Quicklisp](https://www.quicklisp.org) looks for your own projects:
+
+```sh
+git clone https://github.com/nodecode-ai/cl-oembed ~/quicklisp/local-projects/cl-oembed
+```
+
+```lisp
+(ql:quickload "cl-oembed")
+
+(defvar *talk* (oembed:fetch "https://vimeo.com/76979871" :max-width 640))
+;; => #<OEMBED:VIDEO "The New Vimeo Player (You Know, For Videos)" Vimeo>
+
+(oembed:title *talk*)         ; => "The New Vimeo Player (You Know, For Videos)"
+(oembed:author-url *talk*)    ; => "https://vimeo.com/staff"
+(oembed:thumbnail-url *talk*) ; => "https://i.vimeocdn.com/video/..."
+(oembed:html *talk*)          ; => "<iframe src=\"https://player.vimeo.com/video/76979871?...
+```
+
+`fetch` returns a `photo`, `video`, `link` or `rich`. What a site leaves out is `nil`, and `(oembed:field embed "name")` gives anything else it sent.
+
+## Which sites it knows
+
+It carries oembed.com's list of 400 sites, among them YouTube, Vimeo, Flickr, SoundCloud, Spotify, TikTok, X and Bluesky. `(oembed:update-providers)` reads the current list.
+
+For any other link it reads the page, to see whether that names an oEmbed address itself. WordPress, Mastodon and PeerTube sites do.
+
+## Links from users
+
+A link that someone types in can point anywhere, also into your own network. `fetch` only opens `http` and `https` links to public addresses, and checks again after every redirect. It reads at most 2 MB and waits at most 15 seconds.
+
+- With `:discover nil` it only ever contacts sites on the list.
+- `title` and the names are text from outside, so escape them.
+- `html` is the site's own code. Put it in a sandboxed iframe unless you trust the site.
+
+## When it fails
+
+Everything it signals is an `oembed-error`. `no-endpoint` means that the page offers no oEmbed, and `request-failed` that the site did not answer with 200: `request-status` is 404 for a link it doesn't know and 401 for a private one.
+
+The [README](https://github.com/nodecode-ai/cl-oembed#readme) lists every function, and how to add a cache, a proxy or another HTTP client.
