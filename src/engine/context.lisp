@@ -937,49 +937,23 @@ first; FINISH answers the source-addressed complete turn units of them all."
     (mapc feed events)
     (funcall finish)))
 
-(defun history-turns-in-pages (session-id &aux (store nlk::*store*))
-  "(values UNITS WHOLE): the units COLLECT-VISIBLE-SESSION-EVENTS from zero folds
-to, a page of events in hand at a time; or NIL and NIL when an ancestor did not
-stand still while its pages were read."
-  (let ((visible-set (nlk:session-visible-turn-set session-id)))
-    (multiple-value-bind (feed finish) (history-turn-folder)
-      (flet ((read-log (id before)
-               ;; => (values COUNT LAST): how many events were read, and the last's position
-               (loop with after = 0
-                     for page = (if before
-                                    (nlk:events :session-id id :after after :before before
-                                                :limit nlk::*default-page-size*)
-                                    (nlk:page-events :session-id id :after after))
-                     while page
-                     sum (length page) into count
-                     do (setf after (nlk:event-log-position (car (last page))))
-                        (dolist (event page)
-                          (when (nlk:event-visible-p event visible-set) (funcall feed event)))
-                     finally (return (values count after)))))
-        ;; An ancestor's part of the log is closed at the anchor and only its
-        ;; deletion changes it, so its pages are of one state when they are of
-        ;; one store and what stands there still has the count and the last
-        ;; position that were read. A thread on a reader reads on in its store,
-        ;; whichever is open.
-        (loop for (ancestor nil anchor-position) in (nlk:session-lineage session-id)
-              unless (and (equal (multiple-value-list (read-log ancestor (1+ anchor-position)))
-                                 (multiple-value-list
-                                  (nlk:session-replay-coverage ancestor anchor-position)))
-                          (or nlk::*store-reader* (eq store nlk::*store*)))
-                do (return-from history-turns-in-pages (values nil nil)))
-        (read-log session-id nil))
-      (values (funcall finish) t))))
-
-(defun history-turns-from-log (session-id)
-  "The units COLLECT-VISIBLE-SESSION-EVENTS from zero folds to."
-  ;; A log's hydrated events outweigh the units they fold to, and forks started
-  ;; together each read their parent's. So it is read in pages, and whole, each
-  ;; ancestor in one statement, only when that did not come out: once the pages'
-  ;; own fold is gone.
-  (multiple-value-bind (units whole) (history-turns-in-pages session-id)
-    (if whole
-        units
-        (history-turns-from-events (collect-visible-session-events session-id)))))
+(defun history-turns-from-log (session-id &aux (visible-set (nlk:session-visible-turn-set session-id)))
+  "The units COLLECT-VISIBLE-SESSION-EVENTS from zero folds to, in the same reads."
+  ;; Its list of hydrated events outweighs the units they fold to, and forks
+  ;; started together would each hold one of their parent's log.
+  (multiple-value-bind (feed finish) (history-turn-folder)
+    (flet ((feed-visible (event)
+             (when (nlk:event-visible-p event visible-set) (funcall feed event))))
+      ;; an ancestor's own read stops at its anchor
+      (loop for (ancestor nil anchor-position) in (nlk:session-lineage session-id)
+            when (plusp anchor-position)
+              do (nlk::map-events #'feed-visible :session-id ancestor :before (1+ anchor-position)))
+      (loop with after = 0
+            for page = (nlk:page-events :session-id session-id :after after)
+            while page
+            do (setf after (nlk:event-log-position (car (last page))))
+               (mapc #'feed-visible page)))
+    (funcall finish)))
 
 ;;; --- hydration cache -------------------------------------------------------
 ;;; The session_runtime_snapshots distillation, sized to this runtime: what

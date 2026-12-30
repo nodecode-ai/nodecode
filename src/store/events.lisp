@@ -1610,6 +1610,20 @@ literal initarg list."
 
 (define-event-row-reader)
 
+(defun map-events (function &rest scope)
+  "Call FUNCTION on each event of SCOPE, an EVENTS scope, in its order."
+  ;; One statement, as EVENTS reads them, so they are of one state of the log.
+  ;; But a hydrated event is a multiple of its row, so each is hydrated when its
+  ;; turn comes and its row let go: never the scope's events all at once.
+  (loop with rows = (apply #'events :as :rows
+                           :columns (load-time-value
+                                     (substitute "cast(payload as blob)" "payload"
+                                                 (mapcar #'first +event-row-columns+)
+                                                 :test #'equal))
+                           scope)
+        while rows
+        do (funcall function (event-row-to-instance (pop rows)))))
+
 ;;; --- what this process committed, in memory -------------------------------
 ;;;
 ;;; The store's writer is this process alone (one connection, the fcntl
