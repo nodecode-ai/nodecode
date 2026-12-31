@@ -94,7 +94,8 @@
         "cell-api",
         "provider-privacy",
         "zod-siege",
-        "cl-oembed"
+        "cl-oembed",
+        "cl-publicsuffix"
       ]
     }
   ]
