@@ -1,0 +1,59 @@
+---
+title: "cl-publicsuffix: the Public Suffix List for Common Lisp"
+rail: cl-publicsuffix
+summary: "An open-source Common Lisp library that tells which part of a domain name was registered, from the Public Suffix List."
+---
+
+`www.example.co.uk` belongs to whoever registered `example.co.uk`, and `www.alice.github.io` to whoever has `alice.github.io`. Code can't see that from the dots. It takes the [Public Suffix List](https://publicsuffix.org), which browsers use to decide who may set a cookie where. cl-publicsuffix answers from that list.
+
+Nodecode is written in Common Lisp. The two libraries we found for this fail some of the list's own tests, so we wrote one that passes them all. The code is on [GitHub](https://github.com/nodecode-ai/cl-publicsuffix), under the MIT license.
+
+## Try it
+
+It runs on SBCL, CCL and ECL, and needs no other library. Clone it to where [Quicklisp](https://www.quicklisp.org) looks for your own projects:
+
+```sh
+git clone https://github.com/nodecode-ai/cl-publicsuffix ~/quicklisp/local-projects/cl-publicsuffix
+```
+
+```lisp
+(ql:quickload "cl-publicsuffix")
+
+(publicsuffix:registrable-domain "www.example.co.uk")
+;; => "example.co.uk", :ICANN
+
+(publicsuffix:registrable-domain "www.alice.github.io")
+;; => "alice.github.io", :PRIVATE
+
+(publicsuffix:public-suffix "www.example.co.uk")
+;; => "co.uk", :ICANN
+```
+
+Both functions take a host name, not a URL, and return `nil` for an IP address or anything else that is not a domain name. `registrable-domain` also returns `nil` for a suffix itself, such as `co.uk`.
+
+The second value says who gives out names under that suffix: a registry (`:icann`), a company such as GitHub (`:private`), or nobody on the list (`nil`). With `:private nil` only registries count, so `alice.github.io` belongs to `github.io`.
+
+## Compare two hosts
+
+Two hosts belong together when their registrable domain is the same:
+
+```lisp
+(defun same-site-p (a b)
+  (let ((domain (publicsuffix:registrable-domain a)))
+    (and domain (equal domain (publicsuffix:registrable-domain b)))))
+
+(same-site-p "shop.example.com" "www.example.com") ; => T
+(same-site-p "alice.github.io" "bob.github.io")    ; => NIL
+```
+
+Names in other scripts work in Unicode and in Punycode, and come back as you wrote them. To compare names, use one of the two forms for both.
+
+## Keep the list current
+
+The list is included, and changes every few days. `(publicsuffix:list-version)` says which edition is in use. This loads the newest:
+
+```lisp
+(publicsuffix:load-list (dex:get "https://publicsuffix.org/list/public_suffix_list.dat"))
+```
+
+Fetch it once a day at most. If the text is not the whole list, `load-list` signals an error and the old one stays.
