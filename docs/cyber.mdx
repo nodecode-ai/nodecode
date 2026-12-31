@@ -4,7 +4,11 @@ rail: API quickstart
 summary: "Cyber v1 (nodecode-cyber-v1) is an abliterated, uncensored DeepSeek V4.1 Flash 1214 API for cybersecurity work. No application needed, EU company (GDPR), memory-only zero data retention."
 ---
 
-Cyber v1 (`nodecode-cyber-v1`) is Nodecode's abliterated, uncensored DeepSeek V4.1 Flash 1214 API (native FP8) operated by Foresight Labs in the Netherlands (EU, GDPR) with [memory-only zero data retention (ZDR)](https://nodecode.ai/zero-data-retention). It runs [DeepSeek V4.1 Flash 1214 with its refusal direction abliterated](https://nodecode.ai/abliterated) (measured on Flash 1017: `1/100` held-out harmful refusals vs `92/100` base; `0.136` KL divergence), a `1,048,576`-token context window, and OpenAI + Anthropic wire compatibility. See the [Cyber v1 model card](https://nodecode.ai/cyber), [DeepSeek in Europe](https://nodecode.ai/deepseek-europe), and [OpenRouter ZDR alternative](https://nodecode.ai/openrouter-zdr-alternative) for benchmarks and privacy details.
+Cyber v1 (`nodecode-cyber-v1`) is Nodecode's abliterated, uncensored DeepSeek V4.1 Flash 1214 API (native FP8) operated by Foresight Labs in the Netherlands (EU, GDPR) with [memory-only zero data retention (ZDR)](https://nodecode.ai/zero-data-retention). It supports a `1,048,576`-token context window and the OpenAI and Anthropic APIs.
+
+In the [Flash 1214 test](https://huggingface.co/blog/Kameha-ai/abliterated-deepseek-v4-1-flash-api#how-much-less-does-it-refuse), Cyber v1 refused `2/96` harmful JailbreakBench prompts with thinking on, versus `89/96` for the original. With thinking off the counts were `3/96` and `87/96`. The [earlier Flash 1017 evaluation](https://nodecode.ai/abliterated) used a different test: `1/100` held-out harmful prompts refused versus `92/100` for the original, with `0.136` KL divergence.
+
+See the [Cyber v1 model card](https://nodecode.ai/cyber), [DeepSeek in Europe](https://nodecode.ai/deepseek-europe), and [OpenRouter ZDR alternative](https://nodecode.ai/openrouter-zdr-alternative) for benchmarks and privacy details.
 
 | Spec | Value |
 | --- | --- |
