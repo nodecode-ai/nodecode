@@ -191,7 +191,8 @@ them spells the message out."
   ;; 5 (2026-11-29); nodecode.ai/pricing said 5. Each phrase the docs state a top-up's amount with
   ;; must name the least checkout at nodecode.ai/account/top-up takes: move this with it.
   (let ((least 5)
-        (leads '("amount from " "top-up of " "topped up at least "))
+        (leads '("amount from " "top-up of " "topped up at least "
+                 "[top up](https://nodecode.ai/account/top-up) at least "))
         (claims 0))
     (dolist (page (uiop:directory-files (asdf:system-relative-pathname "nodecode" "docs/") "*.mdx"))
       (unless (string= (file-namestring page) "changelog.mdx") ; past releases keep the figure of their day
