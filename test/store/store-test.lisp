@@ -582,6 +582,47 @@ nursery collections on. => that generation's size while they were live."
            (is (> nlk::*image-releases* releases) "the quiet released the image's pages"))
       (setf (sb-ext:generation-number-of-gcs-before-promotion 1) promotion))))
 
+(deftest the-image-goes-back-once-per-quiet-stretch
+    (let ((nlk::*idle-checks* 0) (nlk::*idle-consed-at* 0) (nlk::*idle-input-at* nil)
+          (nlk::*idle-consing* most-positive-fixnum)
+          (held most-positive-fixnum) (scans 0) (releases 0)))
+  ;; The working set comes straight back, however often we give it up.
+  ;; Drive the checks directly so no timer or host page policy decides this.
+  (with-stubbed-fdefinitions ((nlk::image-resident-bytes () (incf scans) held)
+                             (nlk::release-image-pages () (incf releases)))
+    (flet ((work () (let ((nlk::*idle-consing* 0)) (nlk::collect-when-idle)))
+           (quiet () (loop repeat nlk::*idle-checks-before-full* do (nlk::collect-when-idle))))
+      (nlk:note-operator-input)
+      (nlk::collect-when-idle)
+      (setf nlk::*idle-input-at* nil)
+      (is (zerop releases) "input keeps the image resident")
+      (work)
+      (is (zerop releases) "so does allocation")
+      (loop repeat (1- nlk::*idle-checks-before-full*) do (nlk::collect-when-idle))
+      (is (zerop releases) "a short pause is not enough")
+      (nlk::collect-when-idle)
+      (is (= releases 1) "sustained quiet gives the image back")
+      (quiet)
+      (is (= releases 1) "not again when the same pages come back")
+      (is (= scans 1) "only one walk of the mappings")
+      (work)
+      (is (= releases 1) "resuming work only rearms the release")
+      (quiet)
+      (is (= releases 2) "the next quiet earns its own release")
+      (work)
+      (setf held nlk::*idle-release-bytes*)
+      (quiet)
+      (is (= releases 2) "a small image stays resident"))))
+
+(deftest a-provider-collection-keeps-the-working-set
+    (let ((nlk::*collect-min-consed* 0) (nlk::*forced-consed-at* 0)
+          (nlk::*forced-collections* 0) (releases 0)))
+  (with-stubbed-fdefinitions ((nlk::image-resident-bytes () most-positive-fixnum)
+                             (nlk::release-image-pages () (incf releases)))
+    (nlk::force-collection)
+    (is (= 1 nlk::*forced-collections*) "the wait still collects")
+    (is (zerop releases) "the next provider round still needs the image")))
+
 (deftest a-long-enough-quiet-earns-the-full-walk (with-saved-nursery)
   ;; The generational collection leaves garbage a young generation holds for
   ;; an older one that is dead too. Only a full walk finds it, and only a
@@ -621,8 +662,12 @@ nursery collections on. => that generation's size while they were live."
   ;; launch ever collects while idle.
   (nlk:with-cleanup ((stop-idle-collection))
     (nlk:collect-while-idle 60)
+    (setf nlk::*idle-checks* nlk::*idle-checks-before-full*)
+    (nlk:collect-while-idle 60)
+    (is (= nlk::*idle-checks* nlk::*idle-checks-before-full*) "already armed stays quiet")
     (nlk:cancel-timer nlk::*idle-timer*)
-    (is (nlk:timer-armed-p (nlk:collect-while-idle 60)) "armed again")))
+    (is (nlk:timer-armed-p (nlk:collect-while-idle 60)) "armed again")
+    (is (zerop nlk::*idle-checks*) "the new launch gets a fresh quiet stretch")))
 
 (deftest thread-timer-fires-without-arming-sigalrm ()
   ;; Organism timers run from a dedicated scheduler thread so SIGALRM never
