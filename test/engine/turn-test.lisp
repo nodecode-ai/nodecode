@@ -209,6 +209,26 @@ them spells the message out."
                                      (file-namestring page) lead (subseq line from end) least)))))))))
     (is (<= 3 claims) "the docs state the least top-up")))
 
+(deftest docs-free-key-instructions-gate-on-availability ()
+  ;; docs/pricing.mdx and docs/models.mdx gate their free-key onboarding instructions on live
+  ;; availability (<FreeOpen> / <FreePaused>) so paused free keys never send a reader to a $5
+  ;; top-up expecting free access.
+  (let* ((pricing (uiop:read-file-string (asdf:system-relative-pathname "nodecode" "docs/pricing.mdx")))
+         (models (uiop:read-file-string (asdf:system-relative-pathname "nodecode" "docs/models.mdx")))
+         (free-start (search "### Free key" models))
+         (free-end (and free-start (search (format nil "~%## ") models :start2 (1+ free-start))))
+         (free-section (and free-start (subseq models free-start free-end))))
+    (is (search "<FreeOpen>Your first top-up also lets the account make a [free key](models.mdx#free-key)" pricing))
+    (is (search "<FreePaused>" pricing))
+    (is (search "Free keys are paused" pricing))
+    (is (search "does not unlock or restore free access" pricing))
+    (is free-section)
+    (is (search "<FreePaused>" free-section))
+    (is (search "Free keys are paused" free-section))
+    (is (search "does not unlock or restore free access" free-section))
+    (is (search "<FreeOpen>" free-section))
+    (is (search "1. Top up at https://nodecode.ai/account/top-up." free-section))))
+
 (deftest docs-auto-top-up-names-the-match-each-charge-adds ()
   ;; Since 2026-12-09 every charge auto top-up makes adds a 5% match before VAT (nodecode.ai's
   ;; terms, version 2026-12-09; the Top up room says it), but docs/pricing.mdx's auto top-up
