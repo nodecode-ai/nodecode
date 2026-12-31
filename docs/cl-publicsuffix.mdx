@@ -19,13 +19,17 @@ git clone https://github.com/nodecode-ai/cl-publicsuffix ~/quicklisp/local-proje
 ```lisp
 (ql:quickload "cl-publicsuffix")
 
-(publicsuffix:registrable-domain "www.example.co.uk")   ; => "example.co.uk", :ICANN
-(publicsuffix:registrable-domain "www.alice.github.io") ; => "alice.github.io", :PRIVATE
-(publicsuffix:registrable-domain "co.uk")               ; => NIL
-(publicsuffix:public-suffix "www.example.co.uk")        ; => "co.uk", :ICANN
+(publicsuffix:registrable-domain "www.example.co.uk")
+;; => "example.co.uk", :ICANN
+
+(publicsuffix:registrable-domain "www.alice.github.io")
+;; => "alice.github.io", :PRIVATE
+
+(publicsuffix:public-suffix "www.example.co.uk")
+;; => "co.uk", :ICANN
 ```
 
-Both functions take a host name, not a URL. For an IP address, or anything else that is not a domain name, they return `nil`.
+Both functions take a host name, not a URL, and return `nil` for an IP address or anything else that is not a domain name. `registrable-domain` also returns `nil` for a suffix itself, such as `co.uk`.
 
 The second value says who gives out names under that suffix: a registry (`:icann`), a company such as GitHub (`:private`), or nobody on the list (`nil`). With `:private nil` only registries count, so `alice.github.io` belongs to `github.io`.
 
