@@ -114,17 +114,27 @@ A sign-in never changes your default model. Pick one in `/models`: nodecode, the
 | Fact | Value |
 | --- | --- |
 | Keys | Start with `sk-nc-`. A key made at https://nodecode.ai/account/keys works the same. Any other key answers 401 `invalid_api_key`: run `nodecode login` again. |
-| Who pays | The topped-up balance, per token; a plan the account already holds pays first. With neither, a call answers 402. A [free key](#free-key) pays nothing. See [Pricing](pricing.mdx). |
+| Who pays | The topped-up balance, per token; a plan the account already holds pays first. With neither, a call answers 402. <FreeOpen>A [free key](#free-key) pays nothing.</FreeOpen><FreePaused>Free keys are paused; see [Free key](#free-key).</FreePaused> See [Pricing](pricing.mdx). |
 | What is left | `GET /v1/usage`: the plan's requests left, its reset and seats, the credit. The shell's footer and `/usage` show it. |
 
 Calling these models from outside Nodecode is on a page of its own: the [API quickstart](cyber.mdx) has the routes, a first call, and Claude Code, Codex and the pentest agents on Cyber v1.
 
 ### Free key
 
+<FreePaused>
+
+Free keys are paused. Paid keys are not, and they run first. Topping up $5 (or €5) buys paid credit in your balance and does not unlock or restore free access. When free keys reopen, a free key works as below.
+
+</FreePaused>
+
+<FreeOpen>
+
 Cyber v1 is free from the Nodecode CLI once your account has topped up at least $5 (or €5). The top-up stays in your balance.
 
 1. Top up at https://nodecode.ai/account/top-up.
 2. Run `nodecode login` (or `/login` in a shell) and press Allow with a free key on the page it opens.
+
+</FreeOpen>
 
 The CLI saves two keys: the account's key (provider `nodecode`) and the free key beside it (provider `nodecode-free`). `/models` lists Cyber v1 twice at the top:
 
@@ -146,7 +156,7 @@ The footer shows Free key · Cyber v1 while a session runs on the free one, and 
 | Capacity | Paid calls go first. A free call runs where a machine has room, and answers 503 `free_capacity_busy` after 30 s without it. |
 | Footer | Free key · Cyber v1; Free key · top up first while the top-up is unpaid. |
 
-A free key made at https://nodecode.ai/account/keys (tick Free key) runs without a sign-in once its provider is wired the way a sign-in wires it. A key alone names no provider or model, so `NODECODE_API_KEY` by itself runs no turn. Merge this into your [config](config.mdx):
+<FreeOpen>A free key made at https://nodecode.ai/account/keys (tick Free key)</FreeOpen><FreePaused>Once free keys reopen, a free key made at https://nodecode.ai/account/keys (tick Free key)</FreePaused> runs without a sign-in once its provider is wired the way a sign-in wires it. A key alone names no provider or model, so `NODECODE_API_KEY` by itself runs no turn. Merge this into your [config](config.mdx):
 
 ```jsonc
 {
