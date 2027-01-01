@@ -1082,26 +1082,46 @@ nursery collections on. => that generation's size while they were live."
   ;; its own, unwound forty times by an interruption that signals; the store
   ;; must still answer afterwards.
   (let* ((handle (nlk::require-open-store))
-         (stop nil)
-         (rounds 0)
+         (armed (bt2:make-semaphore :name "bare-handle-armed"))
+         (injected (make-condition 'simple-error :format-control "unwound"))
+         (stop nil) (failure nil) (rounds 0) (unwinds 0)
          (worker (nlk:spawn "bare-handle-loop"
-                   (loop until stop
-                         do (handler-case
-                                (loop repeat 20
-                                      do (sqlite:execute-to-list handle "select 1")
-                                         (incf rounds))
-                              (error () nil))))))
+                   (handler-case
+                       (loop until stop do
+                         ;; Exactly one delivery per handler. Re-arm only after
+                         ;; the preceding unwind AND another successful access.
+                         (handler-case
+                             (loop for first = t then nil until stop do
+                               (sqlite:execute-to-list handle "select 1")
+                               (incf rounds)
+                               (when first
+                                 (sb-sys:without-interrupts (bt2:signal-semaphore armed))))
+                           (simple-error (e)
+                             (unless (eq e injected) (error e))
+                             (incf unwinds))))
+                     (error (e) (setf failure e) (bt2:signal-semaphore armed))))))
     (nlk:with-cleanup ((setf stop t)
                        (sb-thread:join-thread (bt2:thread-native-thread worker)
-                                              :default nil :timeout 5))
-      (loop repeat 40
-            do (sleep 0.002)
-               (bt2:interrupt-thread worker (lambda () (error "unwound"))))
-      (let ((answered (bt2:make-semaphore :name "store-answered")))
-        (nlk:spawn "store-probe"
-          (nlk:session-exists-p "nobody")
-          (bt2:signal-semaphore answered))
-        (is (bt2:wait-on-semaphore answered :timeout 5)))
+                                              :default nil :timeout 5)
+                       (is (not (bt2:thread-alive-p worker)))
+                       (when failure (error failure)))
+      (loop for i from 0 to 40 do
+        (unless (bt2:wait-on-semaphore armed :timeout 5)
+          (error "Bare handle did not re-arm after ~d interruptions" i))
+        (when failure (error failure))
+        (when (< i 40)
+          (bt2:interrupt-thread worker (lambda () (error injected)))))
+      (is (= unwinds 40))
+      (let* ((answered (bt2:make-semaphore :name "store-answered"))
+             (probe-error nil)
+             (probe (nlk:spawn "store-probe"
+                      (handler-case (nlk:session-exists-p "nobody")
+                        (error (e) (setf probe-error e)))
+                      (bt2:signal-semaphore answered))))
+        (is (bt2:wait-on-semaphore answered :timeout 5))
+        (sb-thread:join-thread (bt2:thread-native-thread probe) :default nil :timeout 5)
+        (is (not (bt2:thread-alive-p probe)))
+        (when probe-error (error probe-error)))
       (is (plusp rounds) "the loop ran"))))
 
 ;;; --- what a transaction defers to its commit --------------------------------
