@@ -822,14 +822,18 @@ twice."
 
 (defun sessions-with-pending-prompts ()
   "Session ids whose newest durable queue snapshot still holds prompts."
+  ;; It reads every queue snapshot in the log, and a gateway asks at its
+  ;; start: on a reader, so a slow disk delays this answer and not every other
+  ;; use of the store. DEQUEUE-NEXT-TURN decides again in its transaction.
   (loop for (session-id payload-json)
-          in (events :kind +kind-turn-queue-snapshot+
-                     :where (list "log_position = (select max(log_position)
-                                                    from events as newest
-                                                   where newest.session_id = events.session_id
-                                                     and newest.kind = ?)"
-                                  +kind-turn-queue-snapshot+)
-                     :as :rows :columns '("session_id" "payload"))
+          in (with-store-reader ()
+               (events :kind +kind-turn-queue-snapshot+
+                       :where (list "log_position = (select max(log_position)
+                                                      from events as newest
+                                                     where newest.session_id = events.session_id
+                                                       and newest.kind = ?)"
+                                    +kind-turn-queue-snapshot+)
+                       :as :rows :columns '("session_id" "payload")))
         when (plusp (length (snapshot-pending-prompts
                              (decode-event-payload-object payload-json))))
           collect session-id))

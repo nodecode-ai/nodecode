@@ -352,6 +352,15 @@ once parked — and cancel the turn once it is."
       (nlk::dequeue-next-turn "census-pending")
       (is (null (nlk::sessions-with-pending-prompts))))))
 
+(deftest pending-prompt-census-does-not-wait-for-the-store-lock (with-session-store ("census-lock"))
+  (%admitted-active-turn "census-lock" "census-lock-a" "first")
+  (nlk:admit-active-turn-input "census-lock" "census-lock-b" "second")
+  (let ((census nil))
+    (bt2:with-recursive-lock-held (nlk::*store-lock*)
+      (setf census (sb-thread:make-thread #'nlk::sessions-with-pending-prompts :name "test-census"))
+      (is (equal '("census-lock") (sb-thread:join-thread census :timeout 20 :default :waited))))
+    (sb-thread:join-thread census :default nil)))
+
 (deftest dequeue-refuses-promotion-while-a-turn-is-active (with-session-store ("dq-guard"))
   (let ((turn (%admitted-active-turn "dq-guard" "dq-cmd-1" "one")))
     (nlk:admit-active-turn-input "dq-guard" "dq-cmd-2" "two")
