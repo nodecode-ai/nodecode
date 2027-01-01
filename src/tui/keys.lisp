@@ -66,39 +66,52 @@ insensitively — the fuzzy match itself."
   "The tier NEEDLE found AT FIELD's start earns: the whole field 5, its prefix 4."
   (and (eql at 0) (if (= (length needle) (length field)) 5 4)))
 
-(defun search-score (search fields)
-  "How well a row exposing FIELDS answers SEARCH — the number it ranks by,
-or NIL when it does not answer at all: every query token must answer some
-field, and one unmatched token rejects the row."
+(defun prepare-search-query (search)
+  "Tokenize SEARCH once for repeated SEARCH-SCORE-PREPARED calls: up to 16
+(TOKEN . BARE) pairs with separators stripped from BARE."
+  (loop for token in (split-words search)
+        for count below 16              ; the bound on tokens one query contributes
+        collect (cons token (remove-if #'search-separator-p token))))
+
+(defun search-score-prepared (prepared fields)
+  "Score FIELDS against PREPARED, the output of PREPARE-SEARCH-QUERY."
   ;; The row's score is the sum of its tokens', so a row answering a token
   ;; outright outranks one answering it by a scattered subsequence. A blank
   ;; query scores every row 0, which leaves the caller's own order untouched.
   ;; FIELDS are in priority order.
-  (loop for token in (split-words search)
-        for count below 16              ; the bound on tokens one query contributes
+  (loop for (token . bare) in prepared
+        for best = nil
         ;; Four points a tier per field TOKEN answers, one less per earlier field.
-        for scores = (loop for field in fields
-                           for index from 0
-                           for at = (search token field :test #'char-equal)
-                           for tier = (cond
-                                        ((zerop (length field)) nil)
-                                        ((search-lead-tier token field at))
-                                        (at (if (search-word-start-p field at) 3 2))
-                                        ;; Then with separators dropped: `gpt5' finds "gpt-5".
-                                        (t
-                                         (let* ((bare (remove-if #'search-separator-p token))
-                                                (plain (remove-if #'search-separator-p field))
-                                                (bat (and (plusp (length bare))
-                                                          (search bare plain :test #'char-equal))))
-                                           (cond ((search-lead-tier bare plain bat))
-                                                 ((search-subsequence-p token field
-                                                                        :word-starts t)
-                                                  3)
-                                                 (bat 2)
-                                                 ((search-subsequence-p token field) 1)))))
-                           when tier collect (- (* 4 tier) index))
-        unless scores return nil
-        sum (reduce #'max scores)))
+        do (loop for field in fields
+                 for index from 0
+                 for at = (search token field :test #'char-equal)
+                 for tier = (cond
+                              ((zerop (length field)) nil)
+                              ((search-lead-tier token field at))
+                              (at (if (search-word-start-p field at) 3 2))
+                              ;; Then with separators dropped: `gpt5' finds "gpt-5".
+                              (t
+                               (let* ((plain (remove-if #'search-separator-p field))
+                                      (bat (and (plusp (length bare))
+                                                (search bare plain :test #'char-equal))))
+                                 (cond ((search-lead-tier bare plain bat))
+                                       ((search-subsequence-p token field
+                                                              :word-starts t)
+                                        3)
+                                       (bat 2)
+                                       ((search-subsequence-p token field) 1)))))
+                 when tier
+                   do (let ((score (- (* 4 tier) index)))
+                        (when (or (null best) (> score best))
+                          (setf best score))))
+        unless best return nil
+        sum best))
+
+(defun search-score (search fields)
+  "How well a row exposing FIELDS answers SEARCH — the number it ranks by,
+or NIL when it does not answer at all: every query token must answer some
+field, and one unmatched token rejects the row."
+  (search-score-prepared (prepare-search-query search) fields))
 
 ;;; --- keybinds -------------------------------------------------------------
 
@@ -402,57 +415,113 @@ walk (no .gitignore parsing - the skip list is the filter)."
                      "target" "zig-cache" "zig-out")
               :test #'string=)))
 
+(defun catalog-entry-kind (dir name raw-kind)
+  "Resolve RAW-KIND for NAME inside native DIR for recursive workspace walks:
+:DIRECTORY (real non-symlink folder only, preventing symlink cycles and root
+escapes), :FILE (regular file or symlink resolving to a regular file), or NIL."
+  (let ((actual (or raw-kind (nlk::lstat-kind (nlk:join-native-path dir name)))))
+    (case actual
+      (:directory :directory)
+      (:file :file)
+      (:link (when (eq :file (nlk:stat-follows-to-kind (nlk:join-native-path dir name))) :file)))))
+
 (defparameter *file-catalog-max-entries* 2048
   "The most workspace files the @ catalog holds.")
 
+(defparameter *file-catalog-max-dirs* 4096
+  "The most directories one shallow @ catalog walk enters.")
+
 (defun workspace-file-catalog (root &key (max-entries *file-catalog-max-entries*) (max-depth 10)
-                                    &aux (entries '()) (count 0))
+                                    (max-dirs *file-catalog-max-dirs*) cancel-p
+                                    &aux (entries '()) (count 0) (visited-dirs 0) (truncated nil))
   "Relative paths of the workspace files @-mentions complete against:
-hidden and vendored names skipped, depth and entry bounded, sorted
-case-insensitively."
+hidden and vendored names skipped, depth, entry, and directory bounded, sorted
+case-insensitively. Second value is T when the workspace could not be walked in
+full within those bounds or an unreadable/errored directory was skipped."
   ;; Breadth first, a folder's files before the folders under it: a bound that
   ;; cuts the walk short drops the deepest files, never one beside the
-  ;; operator. The depth-first walk this replaced spent the whole bound inside
-  ;; the first deep folder and left the workspace's own top files out.
-  ;; LEVEL is one depth's folders as (DIR . RELATIVE), RELATIVE NIL at the root.
-  (flet ((entry (relative name) (format nil "~@[~a/~]~a" relative name)))
-    (loop with level = (list (cons (uiop:ensure-directory-pathname root) nil))
+  ;; operator. Uses literal native directory reads so wildcard characters in
+  ;; names (`*' or `[') survive and directory symlinks are never descended.
+  ;; LEVEL is one depth's folders as (NATIVE-DIR . RELATIVE), RELATIVE NIL at the root.
+  (flet ((entry (relative name) (if relative (concatenate 'string relative "/" name) name)))
+    (loop with level = (list (cons (nlk:native-folder-path root) nil))
           for depth from 0 to max-depth
           while level
           do (let ((next '()))
                (loop for (dir . relative) in level
-                     do (dolist (path (ignore-errors (uiop:directory-files dir)))
-                          (let ((name (nlk:folder-name path)))
-                            (cond ((>= count max-entries) (return-from workspace-file-catalog
-                                                            (sort entries #'string-lessp)))
-                                  ((file-catalog-skip-name-p name))
-                                  (t (push (entry relative name) entries) (incf count)))))
-                        (when (< depth max-depth)
-                          (dolist (sub (ignore-errors (uiop:subdirectories dir)))
-                            (let ((name (nlk:folder-name sub)))
-                              (unless (file-catalog-skip-name-p name)
-                                (push (cons sub (entry relative name)) next))))))
+                     do (when (and cancel-p (funcall cancel-p))
+                          (return-from workspace-file-catalog
+                            (values (sort entries #'string-lessp) t)))
+                        (when (>= visited-dirs max-dirs)
+                          (setf truncated t)
+                          (return-from workspace-file-catalog
+                            (values (sort entries #'string-lessp) t)))
+                        (incf visited-dirs)
+                        (multiple-value-bind (raw dir-truncated status)
+                            (nlk:read-directory-entries dir :cancel-p cancel-p)
+                          (cond
+                            ((eq status :cancelled)
+                             (return-from workspace-file-catalog
+                               (values (sort entries #'string-lessp) t)))
+                            ((member status '(:unreadable :error))
+                             (setf truncated t))
+                            ((eq status :ok)
+                             (when dir-truncated (setf truncated t))
+                             (let ((sorted (sort raw #'string-lessp :key #'car))
+                                   (subdirs '()))
+                               (dolist (pair sorted)
+                                 (let ((name (car pair)))
+                                   (unless (file-catalog-skip-name-p name)
+                                     (case (catalog-entry-kind dir name (cdr pair))
+                                       (:file
+                                        (if (>= count max-entries)
+                                            (return-from workspace-file-catalog
+                                              (values (sort entries #'string-lessp) t))
+                                            (progn
+                                              (push (entry relative name) entries)
+                                              (incf count))))
+                                       (:directory
+                                        (push name subdirs))))))
+                               (dolist (name (nreverse subdirs))
+                                 (if (< depth max-depth)
+                                     (push (cons (nlk:join-native-path dir name)
+                                                 (entry relative name))
+                                           next)
+                                     (setf truncated t))))))))
                (setf level (nreverse next)))))
-  (sort entries #'string-lessp))
+  (values (sort entries #'string-lessp) truncated))
 
 (defparameter *path-listing-max-entries* 4096
   "The most entries one folder's listing keeps for an @ path token.")
 
-(defun path-listing (folder &aux (entries '()) (count 0))
-  "FOLDER's own entries for an @ path token (`@~/', `@../', `@/'), one level
-and no skip list, as (NAME . FOLDERP) sorted case-insensitively: hidden names
-are kept, since the typed name decides whether they show. Bounded by
-*PATH-LISTING-MAX-ENTRIES*; NIL when FOLDER cannot be read."
+(defun path-listing (folder &key (max-entries *path-listing-max-entries*) cancel-p
+                            &aux (entries '()) (checked 0))
+  "FOLDER's own entries for an @ path token (`@~/', `@../', `@/', or relative
+path head), one level and no skip list, as (NAME . FOLDERP) sorted
+case-insensitively: hidden names are kept, since the typed name decides
+whether they show. Bounded by MAX-ENTRIES; returns (values ENTRIES TRUNCATED-P
+STATUS), with ENTRIES NIL when FOLDER cannot be read."
   ;; A missing or unreadable folder is what a half-typed path names on most
   ;; keystrokes, so it answers no rows rather than an error toast.
-  (flet ((take (paths folderp)
-           (dolist (path paths)
-             (when (>= count *path-listing-max-entries*) (return))
-             (push (cons (nlk:folder-name path) folderp) entries)
-             (incf count))))
-    (take (ignore-errors (uiop:subdirectories folder)) t)
-    (take (ignore-errors (uiop:directory-files folder)) nil))
-  (sort entries #'string-lessp :key #'car))
+  (let ((native (nlk:native-folder-path folder)))
+    (multiple-value-bind (raw truncated status)
+        (nlk:read-directory-entries native :max-entries max-entries :cancel-p cancel-p)
+      (unless (eq status :ok)
+        (return-from path-listing (values nil nil status)))
+      (dolist (pair raw)
+        (when (and cancel-p (zerop (logand checked 255)) (plusp checked) (funcall cancel-p))
+          (return-from path-listing (values nil nil :cancelled)))
+        (incf checked)
+        (let* ((name (car pair))
+               (raw-kind (cdr pair))
+               (actual (or raw-kind (nlk::lstat-kind (nlk:join-native-path native name))))
+               (folderp (case actual
+                          (:directory t)
+                          (:link (eq :directory
+                                     (nlk:stat-follows-to-kind (nlk:join-native-path native name))))
+                          (t nil))))
+          (push (cons name folderp) entries)))
+      (values (sort entries #'string-lessp :key #'car) truncated :ok))))
 
 ;;; --- SKILL.md frontmatter --------------------------------------------------
 ;;; The import cell reads another harness's SKILL.md name and description

@@ -116,18 +116,28 @@ and each TYPE are SB-ALIEN's, or SAP, INT or STR for the three most written."
     ("CreateJobObjectW" %create-job-object sb-win32::handle (security (* t)) (name (* t)))
     ("AssignProcessToJobObject" %assign-process-to-job-object int (job sb-win32::handle)
      (process sb-win32::handle))
-    ("TerminateJobObject" %terminate-job-object int (job sb-win32::handle) (code sb-win32::dword)))
+    ("TerminateJobObject" %terminate-job-object int (job sb-win32::handle) (code sb-win32::dword))
+    ("FindFirstFileW" %find-first-file sb-win32::handle (pattern sb-win32::system-string) (data sap))
+    ("FindNextFileW" %find-next-file int (handle sb-win32::handle) (data sap))
+    ("FindClose" %find-close int (handle sb-win32::handle)))
   (defconstant +handle-flag-inherit+ 1)
   (defconstant +proc-thread-attribute-handle-list+ #x20002)
   (defconstant +extended-startupinfo-present+ #x80000)
   (defconstant +file-share-all+ 7)
   (defconstant +file-flag-backup-semantics+ #x02000000)
+  (defconstant +file-attribute-directory+ #x10)
+  (defconstant +file-attribute-reparse-point+ #x400)
+  (defconstant +file-type-disk+ 1)
   (defconstant +process-query-limited-information+ #x1000)
   (defconstant +process-terminate+ #x0001)
   (defconstant +process-set-quota+ #x0100)
   (defconstant +still-active+ 259)
+  (defconstant +error-file-not-found+ 2)
+  (defconstant +error-path-not-found+ 3)
   (defconstant +error-access-denied+ 5)
+  (defconstant +error-no-more-files+ 18)
   (defconstant +error-sharing-violation+ 32)
+  (defconstant +error-directory+ 267)
   (defconstant +generic-read-write+ #xC0000000)
   (defconstant +open-existing+ 3)
   (defconstant +open-always+ 4)
@@ -1795,6 +1805,150 @@ was refused. The stat is the second value."
       (if (member (sb-posix:syscall-errno condition) (list sb-posix:enoent sb-posix:enotdir))
           :absent
           :unknown))))
+
+(defun native-folder-path (folder)
+  "FOLDER, a pathname or native string, as a native directory path without a
+trailing separator unless it names a filesystem root (`/' or Windows `C:\\')."
+  (let* ((raw (if (pathnamep folder) (sb-ext:native-namestring folder) (or folder "")))
+         (trimmed (native-path raw)))
+    (cond ((plusp (length trimmed)) trimmed)
+          ((and (plusp (length raw)) (find (char raw 0) +path-separators+))
+           (subseq raw 0 1))
+          (t "."))))
+
+(defun join-native-path (directory name)
+  "Join NAME under native DIRECTORY string without CL pathname wildcard parsing."
+  (cond ((zerop (length directory)) name)
+        ((find (char directory (1- (length directory))) +path-separators+)
+         (concatenate 'string directory name))
+        (t (path-under directory name))))
+
+(defun stat-follows-to-kind (path)
+  "What lies at native PATH after following symlinks and Windows junctions:
+:DIRECTORY, :FILE, :OTHER, or :ABSENT when dangling, looping, or unreadable."
+  #-win32
+  (handler-case
+      (let* ((stat (sb-posix:stat (native-folder-path path)))
+             (kind (logand (sb-posix:stat-mode stat) sb-posix:s-ifmt)))
+        (cond ((= kind sb-posix:s-ifdir) :directory)
+              ((= kind sb-posix:s-ifreg) :file)
+              (t :other)))
+    (error () :absent))
+  #+win32
+  (let ((handle (%create-file (native-folder-path path) 0 +file-share-all+ nil
+                              +open-existing+ +file-flag-backup-semantics+ 0)))
+    (if (= handle sb-win32::invalid-handle)
+        :absent
+        (with-cleanup ((sb-win32::close-handle handle))
+          (let ((information (make-array 52 :element-type '(unsigned-byte 8))))
+            (sb-sys:with-pinned-objects (information)
+              (let ((sap (sb-sys:vector-sap information)))
+                (if (zerop (%get-file-information-by-handle handle sap))
+                    :absent
+                    (let ((attributes (sb-sys:sap-ref-32 sap 0)))
+                      (cond ((logtest attributes +file-attribute-directory+) :directory)
+                            ((= (%get-file-type handle) +file-type-disk+) :file)
+                            (t :other)))))))))))
+
+(defun read-directory-entries (directory &key max-entries cancel-p)
+  "Read entries directly under native DIRECTORY without CL pathname wildcard
+parsing. Returns (values ENTRIES TRUNCATED-P STATUS) where ENTRIES is a list of
+(NAME . KIND) (KIND :DIRECTORY, :FILE, :LINK, :OTHER, or NIL), TRUNCATED-P is T
+when a (MAX-ENTRIES + 1)-th entry exists, and STATUS is :OK, :CANCELLED,
+:UNREADABLE, :ABSENT, or :ERROR. Closes its directory handle before returning."
+  (let ((native (native-folder-path directory))
+        (entries '())
+        (count 0)
+        (truncated nil)
+        (cancelled nil)
+        (failed nil))
+    (when (and cancel-p (funcall cancel-p))
+      (return-from read-directory-entries (values nil nil :cancelled)))
+    #+win32
+    (let* ((pattern (if (find (char native (1- (length native))) +path-separators+)
+                        (concatenate 'string native "*")
+                        (concatenate 'string native "\\*")))
+           (data (make-array 592 :element-type '(unsigned-byte 8))))
+      (sb-sys:with-pinned-objects (data)
+        (let* ((sap (sb-sys:vector-sap data))
+               (handle (%find-first-file pattern sap)))
+          (when (= handle sb-win32::invalid-handle)
+            (let ((err (sb-win32::get-last-error)))
+              (return-from read-directory-entries
+                (values nil nil
+                        (cond ((= err +error-access-denied+) :unreadable)
+                              ((= err +error-file-not-found+)
+                               (sb-alien:with-alien ((attr (sb-alien:array (sb-alien:unsigned 32) 9)))
+                                 (if (and (not (zerop (%get-file-attributes-ex
+                                                       native 0 (sb-alien:alien-sap attr))))
+                                          (logtest (sb-alien:deref attr 0) +file-attribute-directory+))
+                                     :ok
+                                     :absent)))
+                              ((member err (list +error-path-not-found+ +error-directory+)) :absent)
+                              (t :error))))))
+          (with-cleanup ((%find-close handle))
+            (loop
+              (let* ((attrs (sb-sys:sap-ref-32 sap 0))
+                     (units (loop for i from 0 below 260
+                                  when (zerop (sb-sys:sap-ref-16 sap (+ 44 (* 2 i))))
+                                    return i
+                                  finally (return 260)))
+                     (name (sb-ext:octets-to-string data :external-format :utf-16le
+                                                    :start 44 :end (+ 44 (* 2 units))))
+                     (kind (cond ((logtest attrs +file-attribute-reparse-point+) :link)
+                                 ((logtest attrs +file-attribute-directory+) :directory)
+                                 (t :file))))
+                (unless (member name '("." "..") :test #'string=)
+                  (when (and cancel-p (zerop (logand count 255)) (funcall cancel-p))
+                    (setf cancelled t)
+                    (return))
+                  (cond ((and max-entries (>= count max-entries))
+                         (setf truncated t)
+                         (return))
+                        (t
+                         (push (cons name kind) entries)
+                         (incf count)))))
+              (when (zerop (%find-next-file handle sap))
+                (unless (= (sb-win32::get-last-error) +error-no-more-files+)
+                  (setf failed t))
+                (return)))))))
+    #-win32
+    (let ((handle (handler-case (sb-posix:opendir native)
+                    (sb-posix:syscall-error (condition)
+                      (let ((errno (sb-posix:syscall-errno condition)))
+                        (return-from read-directory-entries
+                          (values nil nil
+                                  (cond ((member errno (list sb-posix:eacces sb-posix:eperm))
+                                         :unreadable)
+                                        ((member errno (list sb-posix:enoent sb-posix:enotdir
+                                                             sb-posix:eloop))
+                                         :absent)
+                                        (t :error))))))
+                    (error ()
+                      (return-from read-directory-entries (values nil nil :error))))))
+      (with-cleanup ((sb-posix:closedir handle))
+        (loop
+          (let ((entry (handler-case (sb-posix:readdir handle)
+                         (error ()
+                           (setf failed t)
+                           nil))))
+            (when (or failed (null entry) (sb-alien:null-alien entry))
+              (return))
+            (let ((name (handler-case (sb-posix:dirent-name entry)
+                          (error () nil))))
+              (when (and name (not (member name '("." "..") :test #'string=)))
+                (when (and cancel-p (zerop (logand count 255)) (funcall cancel-p))
+                  (setf cancelled t)
+                  (return))
+                (cond ((and max-entries (>= count max-entries))
+                       (setf truncated t)
+                       (return))
+                      (t
+                       (push (cons name (dirent-kind entry)) entries)
+                       (incf count)))))))))
+    (values (nreverse entries) truncated (cond (cancelled :cancelled)
+                                               (failed :error)
+                                               (t :ok)))))
 
 (defun stat-write-time (stat native)
   "When the file at the native path NATIVE, whose STAT this is, was last

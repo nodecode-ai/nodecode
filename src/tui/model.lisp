@@ -160,13 +160,20 @@ for the many bars and rows that paint one run of text in one tone."
    ;; The lanes the composer's paint asked rows for, to tell its tokens'
    ;; tones apart, until a fetch lands (COMPOSER-VISIBLE-LANE-SPANS).
    (lane-rows-wanted :initform nil :accessor chat-model-lane-rows-wanted)
-   ;; The @ lane's folder listings for path tokens (`@~/', `@../', `@/'),
-   ;; each (HEAD . ENTRIES), newest first and bounded, HEAD the token up to
-   ;; its last separator; and the HEAD last asked for, NIL while no path
-   ;; token is typed, so a folder typed again is listed fresh
-   ;; (PATH-TOKEN-SUGGESTIONS, ASK-PATH-LISTING).
+   ;; The @ lane's folder listings for path tokens (`@~/', `@../', `@/', and
+   ;; relative path heads), each ((ROOT . HEAD) . PATH-LISTING-ENTRY), newest
+   ;; first and bounded; and the (ROOT . HEAD) last asked for, NIL while no
+   ;; path token is typed, so a folder typed again is listed fresh
+   ;; (PATH-TOKEN-SUGGESTIONS, RELATIVE-PATH-SUGGESTIONS, ASK-PATH-LISTING).
    (path-listings :initform nil :accessor chat-model-path-listings)
    (path-listing-asked :initform nil :accessor chat-model-path-listing-asked)
+   ;; Fencing and memoization for bounded file completion across edits,
+   ;; sessions, workspace roots, and press-to-release dropdown clicks.
+   (completion-workspace :initform nil :accessor chat-model-completion-workspace)
+   (completion-generation :initform 0 :type fixnum :accessor chat-model-completion-generation)
+   (path-listing-generation :initform 0 :type fixnum :accessor chat-model-path-listing-generation)
+   (merged-file-rows-memo :initform nil :accessor chat-model-merged-file-rows-memo)
+   (armed-suggestion :initform nil :accessor chat-model-armed-suggestion)
    ;; Mouse state: the transcript line table (parallel painted/plain/row
    ;; vectors stamped by RENDER-STATE), hover row, drag-selection state,
    ;; the armed scrollbar drag, the armed tool-block press, and the armed   ;; link press (its URL).
@@ -884,14 +891,60 @@ bounded."
         path (write-to-string (subseq entries 0 (min (length entries) *composer-catalog-cache-workspaces*))
                               :escape t :length nil :level nil :circle nil :pretty nil :readably nil))))))
 
+(defstruct (path-listing-entry (:constructor make-path-listing-entry (entries &key truncated-p (status :ok))))
+  "One cached folder listing: ENTRIES ((NAME . FOLDERP) ...), TRUNCATED-P when
+capped at *PATH-LISTING-MAX-ENTRIES*, and STATUS (:OK, :UNREADABLE, :ABSENT, :ERROR)."
+  entries truncated-p status)
+
+(defun current-completion-workspace ()
+  "Canonical native path string for the current working directory."
+  (nlk:native-folder-path (uiop:getcwd)))
+
+(defun reset-composer-file-completions (model &key (workspace nil workspace-p) drop-catalog)
+  "Invalidate cached listings, memos, and in-flight path listings on MODEL
+when switching sessions or workspace roots."
+  (incf (chat-model-completion-generation model))
+  (incf (chat-model-path-listing-generation model))
+  (when workspace-p
+    (setf (chat-model-completion-workspace model) workspace))
+  (setf (chat-model-file-catalog-asked model) nil
+        (chat-model-file-rows-memo model) nil
+        (chat-model-merged-file-rows-memo model) nil
+        (chat-model-path-listings model) nil
+        (chat-model-path-listing-asked model) nil
+        (chat-model-armed-suggestion model) nil)
+  (when drop-catalog
+    (setf (chat-model-file-catalog model) nil
+          (chat-model-file-catalog-loaded model) nil))
+  (drain-completions *path-completions* model)
+  nil)
+
+(defun ensure-completion-workspace (model)
+  "Ensure MODEL's file completion state matches CURRENT-COMPLETION-WORKSPACE;
+when the workspace root changed, discard cached catalog and listings."
+  (let ((root (current-completion-workspace))
+        (known (chat-model-completion-workspace model)))
+    (cond ((null known)
+           (setf (chat-model-completion-workspace model) root))
+          ((not (string= known root))
+           (reset-composer-file-completions model :workspace root :drop-catalog t)))
+    root))
+
 (defun install-composer-catalogs (model result)
   "Install a walk's RESULT — its plist — into MODEL: an answer takes its list
 and its LOADED flag (an empty answer is an answer), a failed walk keeps the
-flag NIL so the next trigger retries it."
+flag NIL so the next trigger retries it. A stale walk from another workspace
+root is ignored."
   ;; Answers whether anything moved.
   (when (getf result :files-loaded)
-    (setf (chat-model-file-catalog model) (getf result :files)
-          (chat-model-file-catalog-loaded model) t)))
+    (let ((root (ensure-completion-workspace model))
+          (result-root (getf result :workspace)))
+      (when (or (null result-root) (string= result-root root))
+        (setf (chat-model-file-catalog model) (getf result :files)
+              (chat-model-file-catalog-loaded model) t
+              (chat-model-file-rows-memo model) nil
+              (chat-model-merged-file-rows-memo model) nil)
+        t))))
 
 ;;; A trigger may ask on any keystroke; the walk still runs one at a time per
 ;;; model.
@@ -900,7 +953,7 @@ flag NIL so the next trigger retries it."
 
 (defvar *composer-catalog-results* (make-hash-table :test #'eq)
   "The walks that finished and have not landed yet: MODEL -> a plist of
-:FILES :FILES-LOADED :FAILURES, written by the walk
+:FILES :FILES-LOADED :WORKSPACE :FAILURES, written by the walk
 thread and drained by the loop's tick branch.")
 
 (defvar *composer-catalog-walks-lock*
@@ -912,7 +965,12 @@ thread and drained by the loop's tick branch.")
   ;; A walk that signals is carried as text, never swallowed: the old
   ;; (ignore-errors ...) left the lane silently empty for the rest of the
   ;; process, which is what a dropdown nothing can explain looks like.
-  (handler-case (list :files (workspace-file-catalog workspace) :files-loaded t)
+  (handler-case
+      (multiple-value-bind (files truncated) (workspace-file-catalog workspace)
+        (declare (ignore truncated))
+        (list :files files
+              :files-loaded t
+              :workspace (nlk:native-folder-path workspace)))
     (error (e)
       (list :files-loaded nil
             :failures (list (format nil "file catalog unavailable — ~a" e))))))
@@ -954,7 +1012,8 @@ lands behind the first frame."
             (let ((result (read-composer-catalogs workspace)))
               ;; The cache is what the next process paints its first `@'
               ;; from; written here, on the walk's own thread.
-              (write-composer-catalog-cache workspace result)
+              (write-composer-catalog-cache workspace
+                                            (alexandria:remove-from-plist result :workspace))
               (bt2:with-lock-held (*composer-catalog-walks-lock*)
                 (setf (gethash model *composer-catalog-results*) result)
                 (remhash model *composer-catalog-walks*)
@@ -980,10 +1039,18 @@ listings @ path tokens asked for land with them (LAND-PATH-LISTINGS)."
     (or (when-let (result (bt2:with-lock-held (*composer-catalog-walks-lock*)
                             (prog1 (gethash model *composer-catalog-results*)
                               (remhash model *composer-catalog-results*))))
-          (install-composer-catalogs model result)
-          (dolist (failure (getf result :failures))
-            (toast model failure :error-p t))
-          t)
+          (let ((installed (install-composer-catalogs model result)))
+            (dolist (failure (getf result :failures))
+              (toast model failure :error-p t))
+            ;; If a stale walk for a previous workspace finished while this
+            ;; model is asking for the current root, kick off a fresh walk now
+            ;; that the in-flight slot is free.
+            (when (and (null installed)
+                       (getf result :files-loaded)
+                       (chat-model-file-catalog-asked model)
+                       (not (chat-model-file-catalog-loaded model)))
+              (start-composer-catalog-walk model))
+            (or installed (not (null (getf result :failures))))))
         listed)))
 
 ;;; An @ path token's folder is listed the same way: on a thread of its own,
@@ -1043,24 +1110,60 @@ starts. A running worker takes the latest ask, never one per keystroke."
   "How many folders' listings a model keeps, so stepping back up a path
 paints at once.")
 
-(defun ask-path-listing (model head &aux (queue *path-completions*))
-  "List HEAD's folder off-loop, then tick even if its answer is empty."
+(defun ask-path-listing (model head &optional (root (ensure-completion-workspace model))
+                               &aux (queue *path-completions*))
+  "List HEAD's folder off-loop under ROOT, cancelling any superseded in-flight
+listing, then tick even when its answer is empty."
   (when (chat-model-program model)
-    (queue-completion queue model (cons head (ignore-errors (path-token-folder head)))
-                      (lambda (model ask program)
-                        (publish-completion queue model (car ask)
-                                            (and (cdr ask) (path-listing (cdr ask))))
-                        (nlt:send program (nlt:make-tick-msg))))
+    (let ((comp-gen (chat-model-completion-generation model))
+          (list-gen (incf (chat-model-path-listing-generation model)))
+          (folder (ignore-errors (path-token-native-folder head root))))
+      (queue-completion
+       queue model (list :head head :root root :folder folder :gen comp-gen :list-gen list-gen)
+       (lambda (model ask program)
+         (let* ((ask-head (getf ask :head))
+                (ask-root (getf ask :root))
+                (ask-folder (getf ask :folder))
+                (ask-gen (getf ask :gen))
+                (ask-list-gen (getf ask :list-gen))
+                (cancel (lambda ()
+                          (or (not (nlt:program-running program))
+                              (/= ask-gen (chat-model-completion-generation model))
+                              (/= ask-list-gen (chat-model-path-listing-generation model))))))
+           (multiple-value-bind (entries truncated status)
+               (if ask-folder
+                   (path-listing ask-folder :cancel-p cancel)
+                   (values nil nil :absent))
+             (unless (eq status :cancelled)
+               (publish-completion
+                queue model (cons ask-root ask-head)
+                (list :gen ask-gen
+                      :root ask-root
+                      :entry (make-path-listing-entry entries
+                                                      :truncated-p truncated
+                                                      :status status)))
+               (nlt:send program (nlt:make-tick-msg))))))))
     t))
 
 (defun land-path-listings (model)
-  "Install answered folder listings newest first, bounded by *PATH-LISTINGS-KEPT*."
+  "Install answered folder listings newest first, bounded by *PATH-LISTINGS-KEPT*,
+discarding stale answers from an older workspace root or session generation."
   (when-let (landed (drain-completions *path-completions* model))
-    (dolist (listing (reverse landed) t)
-      (let ((kept (cons listing (remove (car listing) (chat-model-path-listings model)
-                                        :key #'car :test #'string=))))
-        (setf (chat-model-path-listings model)
-              (subseq kept 0 (min (length kept) *path-listings-kept*)))))))
+    (let ((root (ensure-completion-workspace model))
+          (gen (chat-model-completion-generation model))
+          (moved nil))
+      (dolist (listing (reverse landed) moved)
+        (let* ((key (car listing))
+               (payload (cdr listing)))
+          (when (and (eql (getf payload :gen) gen)
+                     (string= (getf payload :root) root))
+            (let ((kept (cons (cons key (getf payload :entry))
+                              (remove key (chat-model-path-listings model)
+                                      :key #'car :test #'equal))))
+              (setf (chat-model-path-listings model)
+                    (subseq kept 0 (min (length kept) *path-listings-kept*))
+                    (chat-model-merged-file-rows-memo model) nil
+                    moved t))))))))
 
 ;;; A streaming turn's transcript is projected on this tick, so this is how
 ;;; often new text reaches the screen. 1/60 is three ticks per 50 ms, so the

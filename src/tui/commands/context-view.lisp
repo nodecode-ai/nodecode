@@ -606,6 +606,7 @@ resubscribe — the replay that answers rebuilds the transcript."
     ;; Keeping it fails the gateway home-screen-p gate and leaves a
     ;; blank band after /clear mid-turn.
     (clear-pending-command model)
+    (reset-composer-file-completions model)
     (show-status model nil)
     (when adopted
       ;; The adopted rows are the transcript now; paint them before the

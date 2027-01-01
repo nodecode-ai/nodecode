@@ -371,21 +371,22 @@ matcher (SEARCH-SCORE), best first, the shorter path first among equals."
   ;; A row completes by replacing the typed token with its path, so a match
   ;; anywhere completes; the ghost shows only where the path extends what was
   ;; typed, since a dim tail can only continue the text.
-  (flet ((file-name (path)
-           (subseq path (1+ (or (position #\/ path :from-end t) -1)))))
-    (let ((scored (loop for path in paths
-                        for score = (search-score filter (list (file-name path) path))
-                        when score collect (cons score path))))
-      (mapcar (lambda (scored &aux (path (cdr scored)))
-                (composer-suggestion path
-                                     (if (slash-name-prefix-p filter path)
-                                         (subseq path (length filter))
-                                         "")
-                                     :file :detail "file" :replace filter))
-              (stable-sort scored (lambda (a b)
-                                    (or (> (car a) (car b))
-                                        (and (= (car a) (car b))
-                                             (< (length (cdr a)) (length (cdr b)))))))))))
+  (let ((prepared (prepare-search-query filter)))
+    (flet ((file-name (path)
+             (subseq path (1+ (or (position #\/ path :from-end t) -1)))))
+      (let ((scored (loop for path in paths
+                          for score = (search-score-prepared prepared (list (file-name path) path))
+                          when score collect (cons score path))))
+        (mapcar (lambda (scored &aux (path (cdr scored)))
+                  (composer-suggestion path
+                                       (if (slash-name-prefix-p filter path)
+                                           (subseq path (length filter))
+                                           "")
+                                       :file :detail "file" :replace filter))
+                (stable-sort scored (lambda (a b)
+                                      (or (> (car a) (car b))
+                                          (and (= (car a) (car b))
+                                               (< (length (cdr a)) (length (cdr b))))))))))))
 
 (defun file-token-suggestions (model filter &aux (catalog (chat-model-file-catalog model))
                                                  (memo (chat-model-file-rows-memo model)))
@@ -436,24 +437,151 @@ one whose sigil sits nearest the end. => (values LANE TOKEN), or NIL."
           do (setf best lane best-token token)
         finally (return (values best best-token))))
 
+(defun cached-path-listing (model root head)
+  "Cached PATH-LISTING-ENTRY for (ROOT . HEAD) in MODEL, or NIL."
+  (cdr (assoc (cons root head) (chat-model-path-listings model) :test #'equal)))
+
+(defun ensure-catalog-walk-for-token (model filter text)
+  "Request a background catalog refresh once per new @ token start."
+  (let ((start (- (length text) (length filter))))
+    (unless (and (chat-model-file-catalog-loaded model)
+                 (eql start (chat-model-file-catalog-asked model)))
+      (setf (chat-model-file-catalog-asked model) start)
+      (start-composer-catalog-walk model))))
+
+(defun merge-suggestion-tiers (&rest args)
+  "Concatenate suggestion tier lists in priority order, deduplicating by
+suggestion TEXT. Accepts a trailing :WINDOWS boolean keyword to normalize
+Windows separators during deduplication."
+  (let ((windows (uiop:os-windows-p))
+        (tier-lists '()))
+    (loop for rest on args
+          do (cond ((eq (car rest) :windows)
+                    (setf windows (cadr rest))
+                    (return))
+                   (t (push (car rest) tier-lists))))
+    (let ((seen (make-hash-table :test #'equal))
+          (out '()))
+      (dolist (rows (nreverse tier-lists) (nreverse out))
+        (dolist (row rows)
+          (let* ((text (composer-suggestion-text row))
+                 (key (if windows (substitute #\/ #\\ text) text)))
+            (unless (gethash key seen)
+              (setf (gethash key seen) t)
+              (push row out))))))))
+
+(defun relative-path-token-p (filter &optional (windows (uiop:os-windows-p)))
+  "Whether FILTER is an ordinary workspace-relative path containing a separator
+(not a root-anchored PATH-TOKEN-P such as `./', `../', `~/', or `/')."
+  (and (stringp filter)
+       (not (path-token-p filter windows))
+       (not (null (path-token-head filter windows)))))
+
+(defun relative-path-rows (filter entries &key (windows (uiop:os-windows-p)))
+  "Directory-aware completion rows for an ordinary relative path FILTER from
+ENTRIES, the listing of FILTER's folder head: exact-case prefix matches first
+(with ghost remainder), then case-folded prefix matches (replacing the typed
+token so acceptance lands exact case), then fuzzy leaf matches through
+SEARCH-SCORE. Hidden entries show only when the typed leaf starts with `.'."
+  (when-let (head (and entries (path-token-head filter windows)))
+    (let* ((leaf (subseq filter (length head)))
+           (leaf-len (length leaf))
+           (show-hidden (and (plusp leaf-len) (char= #\. (char leaf 0))))
+           (separator (char head (1- (length head))))
+           (prepared (and (plusp leaf-len) (prepare-search-query leaf)))
+           (exact-prefix '())
+           (fold-prefix '())
+           (fuzzy-pool '()))
+      (flet ((format-target (entry folderp)
+               (format nil "~a~a~:[~;~c~]" head entry folderp separator)))
+        (dolist (pair entries)
+          (let ((entry (car pair))
+                (folderp (cdr pair)))
+            (when (or show-hidden (zerop (length entry)) (char/= #\. (char entry 0)))
+              (cond
+                ((and (<= leaf-len (length entry))
+                      (string= leaf entry :end2 leaf-len))
+                 (let ((target (format-target entry folderp)))
+                   (push (composer-suggestion target (subseq target (length filter))
+                                              (if folderp :folder :file)
+                                              :detail (if folderp "folder" "file"))
+                         exact-prefix)))
+                ((and (plusp leaf-len)
+                      (<= leaf-len (length entry))
+                      (string-equal leaf entry :end2 leaf-len))
+                 (let ((target (format-target entry folderp)))
+                   (push (composer-suggestion target ""
+                                              (if folderp :folder :file)
+                                              :detail (if folderp "folder" "file")
+                                              :replace filter)
+                         fold-prefix)))
+                (prepared
+                 (when-let (score (search-score-prepared prepared (list entry)))
+                   (push (list score entry folderp) fuzzy-pool)))))))
+        (let* ((fuzzy-sorted
+                 (stable-sort (nreverse fuzzy-pool)
+                              (lambda (a b)
+                                (or (> (first a) (first b))
+                                    (and (= (first a) (first b))
+                                         (< (length (second a)) (length (second b))))))))
+               (fuzzy-rows
+                 (mapcar (lambda (item)
+                           (destructuring-bind (score entry folderp) item
+                             (declare (ignore score))
+                             (composer-suggestion (format-target entry folderp) ""
+                                                  (if folderp :folder :file)
+                                                  :detail (if folderp "folder" "file")
+                                                  :replace filter)))
+                         fuzzy-sorted)))
+          (append (nreverse exact-prefix)
+                  (nreverse fold-prefix)
+                  fuzzy-rows))))))
+
+(defun relative-path-suggestions (model filter text root)
+  "Merged rows for a workspace-relative path FILTER containing a separator:
+direct children of FILTER's folder head first, then fuzzy catalog matches for
+FILTER. Memoized per hot frame."
+  (let* ((head (path-token-head filter))
+         (key (cons root head)))
+    (ensure-catalog-walk-for-token model filter text)
+    (when (and head (not (equal key (chat-model-path-listing-asked model))))
+      (setf (chat-model-path-listing-asked model) key)
+      (ask-path-listing model head root))
+    (let* ((entry (cached-path-listing model root head))
+           (catalog (chat-model-file-catalog model))
+           (memo (chat-model-merged-file-rows-memo model)))
+      (if (and memo
+               (string= filter (first memo))
+               (eq entry (second memo))
+               (eq catalog (third memo)))
+          (cdddr memo)
+          (let* ((direct (relative-path-rows filter (and entry (path-listing-entry-entries entry))))
+                 (catalog-rows (file-token-suggestions model filter))
+                 (merged (merge-suggestion-tiers direct catalog-rows)))
+            (setf (chat-model-merged-file-rows-memo model)
+                  (list* filter entry catalog merged))
+            merged)))))
+
 (defun file-lane-suggestions (model filter text)
   "The file lane's rows for FILTER, the token after its sigil in TEXT, or
 NIL while none is typed."
-  (cond ((and filter (path-token-p filter))
-         (path-token-suggestions model filter))
-        (t
-         (setf (chat-model-path-listing-asked model) nil)
-         (cond ((null filter)
-                (setf (chat-model-file-catalog-asked model) nil))
-               (t
-                ;; The token is known by where it starts: one typed over the
-                ;; last with no frame between is still a new token.
-                (let ((start (- (length text) (length filter))))
-                  (unless (and (chat-model-file-catalog-loaded model)
-                               (eql start (chat-model-file-catalog-asked model)))
-                    (setf (chat-model-file-catalog-asked model) start)
-                    (start-composer-catalog-walk model)))
-                (file-token-suggestions model filter))))))
+  ;; Fast path when no file token is typed: zero workspace lookup or allocation.
+  (when (null filter)
+    (when (chat-model-file-catalog-asked model)
+      (setf (chat-model-file-catalog-asked model) nil))
+    (when (chat-model-path-listing-asked model)
+      (setf (chat-model-path-listing-asked model) nil))
+    (return-from file-lane-suggestions nil))
+  (let ((root (ensure-completion-workspace model)))
+    (cond ((path-token-p filter)
+           (path-token-suggestions model filter root))
+          ((relative-path-token-p filter)
+           (relative-path-suggestions model filter text root))
+          (t
+           (when (chat-model-path-listing-asked model)
+             (setf (chat-model-path-listing-asked model) nil))
+           (ensure-catalog-walk-for-token model filter text)
+           (file-token-suggestions model filter)))))
 
 ;;; --- the @ lane's paths outside the workspace --------------------------------
 ;;; A token that starts at a root of its own -- the home `~/', the folder `./',
@@ -490,15 +618,48 @@ folder it lists. NIL for a bare `~' or `..'."
                                filter :from-end t))
     (subseq filter 0 (1+ last))))
 
-(defun path-token-folder (head &optional (workspace (uiop:getcwd)))
-  "The folder HEAD, an @ path token's head, names: `~' read against the
-operator's home, `./' and `../' against WORKSPACE, an absolute path as itself."
-  (let ((home (char= #\~ (char head 0))))
-    (let ((folder (uiop:parse-native-namestring (if home (subseq head 2) head)
-                                                :ensure-directory t)))
-      (cond (home (nlk:home-path folder))
-            ((char= #\. (char head 0)) (uiop:merge-pathnames* folder workspace))
-            (t folder)))))
+(defun path-token-home-head-p (head &optional (windows (uiop:os-windows-p)))
+  "Whether HEAD opens with `~/' (or `~\\' on Windows), naming the operator's
+home rather than a workspace-relative folder such as `~foo/'."
+  (and (>= (length head) 2)
+       (char= #\~ (char head 0))
+       (path-token-separator-p (char head 1) windows)))
+
+(defun path-token-folder (head &optional (workspace (uiop:getcwd))
+                                         (windows (uiop:os-windows-p)))
+  "The folder HEAD, an @ path token's head, names: `~/' read against the
+operator's home, `./', `../', and ordinary relative paths against WORKSPACE,
+an absolute path as itself."
+  (let* ((home (path-token-home-head-p head windows))
+         (folder (uiop:parse-native-namestring (if home (subseq head 2) head)
+                                               :ensure-directory t)))
+    (cond (home (nlk:home-path folder))
+          ((uiop:relative-pathname-p folder)
+           (uiop:merge-pathnames* folder (uiop:ensure-directory-pathname workspace)))
+          (t folder))))
+
+(defun path-token-native-folder (head &optional (workspace (uiop:getcwd))
+                                                (windows (uiop:os-windows-p)))
+  "Native directory path string for HEAD against WORKSPACE without CL pathname
+wildcard parsing, so literal `*' or `[' in folder names stay intact."
+  (let ((len (length head))
+        (seps (if windows "/\\" "/")))
+    (cond
+      ((zerop len) (nlk:native-folder-path workspace))
+      ((path-token-home-head-p head windows)
+       (let ((home (nlk:native-folder-path (user-homedir-pathname)))
+             (rest (string-right-trim seps (subseq head 2))))
+         (if (plusp (length rest)) (nlk:join-native-path home rest) home)))
+      ((or (path-token-separator-p (char head 0) windows)
+           (and windows (> len 2) (alpha-char-p (char head 0)) (char= #\: (char head 1))
+                (path-token-separator-p (char head 2) windows)))
+       (nlk:native-folder-path head))
+      (t
+       (let ((base (nlk:native-folder-path workspace))
+             (rest (string-right-trim seps head)))
+         (if (or (zerop (length rest)) (string= rest "."))
+             base
+             (nlk:join-native-path base rest)))))))
 
 (defun path-token-rows (filter entries &key (windows (uiop:os-windows-p))
                                             (fold-case (or windows (uiop:os-macosx-p))))
@@ -509,31 +670,38 @@ uses, so accepting it goes on into the folder. FOLD-CASE matches names as a
 case-insensitive file system does; elsewhere a row's case is exact, so the
 completed path names the file."
   (if-let (head (path-token-head filter windows))
-    (let ((name (subseq filter (length head)))
-          (separator (char head (1- (length head)))))
+    (let* ((name (subseq filter (length head)))
+           (name-len (length name))
+           (show-hidden (and (plusp name-len) (char= #\. (char name 0))))
+           (separator (char head (1- (length head)))))
       (loop for (entry . folderp) in entries
-            for target = (format nil "~a~a~:[~;~c~]" head entry folderp separator)
-            when (and (or (uiop:string-prefix-p "." name) (not (uiop:string-prefix-p "." entry)))
-                      (<= (length name) (length entry))
+            when (and (or show-hidden (zerop (length entry)) (char/= #\. (char entry 0)))
+                      (<= name-len (length entry))
                       (if fold-case
-                          (string-equal name entry :end2 (length name))
-                          (string= name entry :end2 (length name))))
-              collect (composer-suggestion target (subseq target (length filter))
-                                           (if folderp :folder :file)
-                                           :detail (if folderp "folder" "file"))))
+                          (string-equal name entry :end2 name-len)
+                          (string= name entry :end2 name-len)))
+              collect (let* ((exact (string= name entry :end2 name-len))
+                             (target (format nil "~a~a~:[~;~c~]" head entry folderp separator)))
+                        (composer-suggestion target
+                                             (if exact (subseq target (length filter)) "")
+                                             (if folderp :folder :file)
+                                             :detail (if folderp "folder" "file")
+                                             :replace (if exact "" filter)))))
     ;; A bare `~' or `..' is one row: its folder.
     (list (composer-suggestion (uiop:strcat filter "/") "/" :folder :detail "folder"))))
 
-(defun path-token-suggestions (model filter &aux (head (path-token-head filter)))
+(defun path-token-suggestions (model filter &optional (root (ensure-completion-workspace model))
+                                            &aux (head (path-token-head filter)))
   "The path lane's rows for FILTER from the listing MODEL holds for its head,
 asking for that folder whenever the token moved to another one."
   ;; A listing in hand paints at once while the fresh one is read, so the
   ;; rows a folder answered before stand until its new listing lands.
-  (when (and head (not (equal head (chat-model-path-listing-asked model))))
-    (setf (chat-model-path-listing-asked model) head)
-    (ask-path-listing model head))
-  (path-token-rows filter (and head (cdr (assoc head (chat-model-path-listings model)
-                                                :test #'string=)))))
+  (let ((key (and head (cons root head))))
+    (when (and head (not (equal key (chat-model-path-listing-asked model))))
+      (setf (chat-model-path-listing-asked model) key)
+      (ask-path-listing model head root))
+    (let ((entry (and head (cached-path-listing model root head))))
+      (path-token-rows filter (and entry (path-listing-entry-entries entry))))))
 
 (defun composer-trigger-command (model msg &aux (key (nlt:key-event-code msg)))
   "The cell command whose TRIGGER the key MSG just typed as the draft's
@@ -577,7 +745,7 @@ the token lanes take everything else."
       (when replace (editor-delete-before editor (length suggestion.replace)))
       (editor-insert editor (case suggestion.source
                               (:slash suggestion.text)
-                              (:folder suggestion.remainder)
+                              (:folder (if replace suggestion.text suggestion.remainder))
                               (t (uiop:strcat (if replace suggestion.text suggestion.remainder)
                                               " ")))))
     (setf (chat-model-slash-selection model) 0)
