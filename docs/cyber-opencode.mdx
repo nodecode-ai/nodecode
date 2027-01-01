@@ -4,7 +4,7 @@ rail: OpenCode
 summary: "Connect OpenCode to Nodecode Cyber v1, an uncensored DeepSeek V4.1 Flash 1214, with one command."
 ---
 
-Nodecode is built into [OpenCode](https://opencode.ai) 1 and 2. You don't need a config file, plugin or proxy.
+Nodecode is built into [OpenCode](https://opencode.ai) 1 and current OpenCode 2 releases. You don't need a config file, plugin or proxy.
 
 Cyber v1 is an uncensored (abliterated) version of DeepSeek V4.1 Flash 1214. It supports tool calling, reasoning and image input, with a 1M-token context window and up to 131,072 output tokens.
 
@@ -14,7 +14,7 @@ Cyber v1 is an uncensored (abliterated) version of DeepSeek V4.1 Flash 1214. It 
 2. Start OpenCode, type `/connect`, search for **Nodecode** and paste the key.
 3. Pick **Cyber v1** in the model list that opens, then **Default** as its variant.
 
-That connects Nodecode for every project. To switch models later, type `/models`. If OpenCode 1 doesn't list Nodecode, run `opencode models --refresh` once.
+That connects Nodecode for every project. To switch models later, type `/models`. If OpenCode 1 doesn't list Nodecode, run `opencode models --refresh` once. On older OpenCode 2.x builds where Nodecode is missing from `/connect` or `opencode models`, update with `opencode upgrade` or use the [explicit `opencode.json` configuration](#explicit-opencodejson-configuration) below.
 
 For scripts, export `NODECODE_API_KEY="sk-nc-..."` instead and use the model `nodecode/nodecode-cyber-v1`. In OpenCode 2, add `--standalone` to `opencode run`.
 

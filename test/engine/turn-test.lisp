@@ -292,6 +292,23 @@ them spells the message out."
                    (format nil "docs/cyber-claude-code.mdx:~a prints the $0.009 cached price without $0.036 above 262,144 input tokens" n)))
     (is (<= 1 prints) "the Claude Code page prints the cached price")))
 
+(deftest docs-opencode-page-carries-an-older-2x-fallback ()
+  ;; Older OpenCode 2.x builds (such as 2.1.4) return "Integration not found" for nodecode and omit
+  ;; nodecode/nodecode-cyber-v1 from `opencode models`, while current 2.x releases include it and
+  ;; the explicit opencode.json block works on older 2.x too. docs/cyber-opencode.mdx must scope the
+  ;; built-in claim to current OpenCode 2 releases and give the upgrade or opencode.json fallback.
+  (let* ((page (uiop:read-file-string (asdf:system-relative-pathname "nodecode" "docs/cyber-opencode.mdx")))
+         (quick-start (search "## Quick setup via /connect" page))
+         (quick-end (and quick-start (search (format nil "~%## ") page :start2 (1+ quick-start))))
+         (quick (and quick-start (subseq page quick-start quick-end)))
+         (explicit-start (search "## Explicit opencode.json configuration" page)))
+    (is (not (search "OpenCode](https://opencode.ai) 1 and 2." page)))
+    (is quick "docs/cyber-opencode.mdx has a quick setup section")
+    (is (and quick (search "older OpenCode 2.x" quick)))
+    (is (and quick (search "opencode upgrade" quick)))
+    (is (and quick (search "#explicit-opencodejson-configuration" quick)))
+    (is explicit-start "docs/cyber-opencode.mdx has the explicit opencode.json section")))
+
 (deftest help-indexes-verbs-and-topics-and-answers-a-miss-with-the-index ()
   (is-carrying (index (nle:help))
     (dolist (verb nle::*help-verbs*)
