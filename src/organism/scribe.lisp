@@ -207,8 +207,8 @@ for a method."
 character outside [a-z0-9-] turned to an underscore — *SYSTEM-PROMPT* is
 _system-prompt_, (SETF FOO) is setf-foo — and a method's qualifiers and
 specializers joined on, so each method has its own file."
-  ;; Deterministic and invertible enough that two different keys never share a
-  ;; file in practice.
+  ;; The slug is deterministic but lossy: different names can share it.
+  ;; DEFINITION-PATH keeps distinct targets in separate files.
   (flet ((slug (text)
            (substitute-if-not #\_ (lambda (character)
                                     (or (alphanumericp character) (char= character #\-)))
@@ -232,29 +232,43 @@ DEFINE-CELL of one name are two definitions."
         (t operator)))
 
 (defun definition-path (key directory)
-  "The file in DIRECTORY a definition of KEY is kept in: DEFINITION-FILE-NAME's,
-unless that file holds another kind of definition of the same name, which
-keeps it -- a cell's DEFUN TOKYO-TIME and its DEFINE-CELL TOKYO-TIME -- and
-then the name with KEY's operator joined on, tokyo-time-define-cell.lisp."
-  ;; Before this a second kind of one name overwrote the first's file, and
-  ;; the first was gone at the next boot. A key with no operator (a
-  ;; knowledge cell's lookup by name) is the plain file.
+  "The file in DIRECTORY where KEY is kept. Keep existing stems and the
+operator suffix for separate namespaces; disambiguate distinct targets
+whose names slug to the same stem with a digest of their full identity."
   (let ((plain (merge-pathnames (format nil "~a.lisp" (definition-file-name key)) directory))
         (operator (getf key :operator)))
     (if (null operator)
         plain
-        (let ((own (merge-pathnames (format nil "~a-~(~a~).lisp" (definition-file-name key) operator)
-                                    directory)))
-          (cond ((probe-file own) own)
-                ((and (probe-file plain)
-                      (let ((there (mapcar #'first (file-definitions plain))))
-                        (and there
-                             (notany (lambda (found)
-                                       (equal (definition-namespace (getf found :operator))
-                                              (definition-namespace operator)))
-                                     there))))
-                 own)
-                (t plain))))))
+        (let* ((namespace (definition-namespace operator))
+               (target (list namespace (getf key :name) (getf key :qualifiers)
+                             (getf key :specializers)))
+               (digest (with-standard-io-syntax
+                         (subseq (sha256-text (prin1-to-string target)) 7)))
+               (distinct (merge-pathnames (format nil "~a-~a.lisp" (definition-file-name key) digest)
+                                          directory))
+               (own (merge-pathnames (format nil "~a-~(~a~).lisp" (definition-file-name key) operator)
+                                     directory))
+               (candidate
+                 (cond ((probe-file distinct) distinct)
+                       ((probe-file own) own)
+                       ((and (probe-file plain)
+                             (let ((there (mapcar #'first (file-definitions plain))))
+                               (and there
+                                    (notany (lambda (found)
+                                              (equal (definition-namespace (getf found :operator))
+                                                     namespace))
+                                            there))))
+                        own)
+                       (t plain))))
+          (if (and (probe-file candidate)
+                   (some (lambda (found)
+                           (not (equal target
+                                       (list (definition-namespace (getf found :operator))
+                                             (getf found :name) (getf found :qualifiers)
+                                             (getf found :specializers)))))
+                         (mapcar #'first (file-definitions candidate))))
+              distinct
+              candidate)))))
 
 ;;; --- the scanner ----------------------------------------------------------
 
