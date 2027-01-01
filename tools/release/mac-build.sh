@@ -272,6 +272,9 @@ version="$("$dir/nodecode" --version 2>&1 | tail -n 1)"
 echo "version: $version"
 case "$version" in *"+$label"*) ;; *) echo "mac: the binary says '$version', not $label" >&2; exit 1 ;; esac
 
+step 'the shipped OpenSSL stays responsive during garbage collection'
+sh "$sys"/tools/build/openssl/rwlock-signal-check.sh "$dir" "$dir/nodecode"
+
 # The release feed over real TLS against a host that goes silent and never
 # closes: the gateway must leave it and act on the next label. Its seventy
 # seconds are the gateway's own idle limit and reconnect, real ones, so it
