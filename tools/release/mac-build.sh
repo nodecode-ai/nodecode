@@ -375,6 +375,7 @@ bare_e2e_out="$(printf '%s\n' "$bare_e2e" | PATH=/usr/bin:/bin:/usr/sbin:/sbin H
 printf '%s\n' "$bare_e2e_out" | grep -q 'nodecode-trial-score 1' || { echo "$bare_e2e_out"; echo 'FAIL: installed binary with Homebrew hidden failed SQLite + carried TLS check' >&2; exit 1; }
 echo 'ok: install.sh binary writes SQLite and verifies https://github.com/ with Homebrew hidden'
 
+python3 "$sys/tools/check/darwin-spawn.py" "$bare_installed"
 step 'a headless serve'
 store="$run/smoke/history.db"
 mkdir -p "$(dirname "$store")"

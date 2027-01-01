@@ -968,9 +968,9 @@ STARTUP names when it was to inherit at all."
 ;;; address space: 0.4 ms, whatever the heap holds. What RUN-PROGRAM gave a
 ;;; child is given here explicitly — its own process group, so KILL-TREE
 ;;; reaches its descendants; every descriptor above stderr closed, so no
-;;; store handle or provider socket rides along; stdin on the null device —
-;;; and a libc without the two _np actions that spell the last two falls
-;;; back to the fork.
+;;; store handle or provider socket rides along; stdin on the null device.
+;;; Darwin has no closefrom action. Falling back to fork there can hang
+;;; a threaded gateway during GC, so close by default at spawn instead.
 
 #-win32
 (define-routines
@@ -982,7 +982,7 @@ STARTUP names when it was to inherit at all."
   ("posix_spawn_file_actions_addopen" %spawn-addopen int (actions sap) (descriptor int)
    (path str) (flags int) (mode sb-alien:unsigned-int))
   ("posix_spawn_file_actions_addchdir_np" %spawn-addchdir int (actions sap) (path str))
-  ("posix_spawn_file_actions_addclosefrom_np" %spawn-addclosefrom int (actions sap) (from int))
+  #-darwin ("posix_spawn_file_actions_addclosefrom_np" %spawn-addclosefrom int (actions sap) (from int))
   ("posix_spawnattr_init" %spawnattr-init int (attributes sap))
   ("posix_spawnattr_destroy" %spawnattr-destroy int (attributes sap))
   ("posix_spawnattr_setflags" %spawnattr-setflags int (attributes sap) (flags sb-alien:short))
@@ -991,6 +991,10 @@ STARTUP names when it was to inherit at all."
 ;;; 0x02 on glibc and on Apple's libc alike.
 (defconstant +spawn-setpgroup+ 2
   "POSIX_SPAWN_SETPGROUP — the child leads a process group of its own.")
+
+#+darwin
+(defconstant +spawn-cloexec-default+ #x4000
+  "POSIX_SPAWN_CLOEXEC_DEFAULT closes descriptors without an explicit action.")
 
 ;;; Both are opaque, both are far smaller than this on every libc, and the
 ;;; init call that follows writes their real shape.
@@ -1001,7 +1005,8 @@ STARTUP names when it was to inherit at all."
 ;;; build machine's libc.
 (define-startup-parameter *spawn-primitive*
     #+win32 :fork
-    #-win32
+    #+darwin :posix
+    #-(or win32 darwin)
     ;; The rest of the family is POSIX.1-2001 and comes with posix_spawnp;
     ;; the two _np actions are what a libc may lack.
     (if (every (lambda (name)
@@ -1111,6 +1116,13 @@ release of STREAM has ended, so no buffer goes back to the pool twice."
                       '%release-fd-stream-resources-once))
 
 #-win32
+(defun check-spawn-action (code)
+  ;; These APIs return the error number directly. In particular a failed
+  ;; setflags on Darwin must not proceed with inherited file descriptors.
+  (unless (zerop code)
+    (error "preparing child process: ~a" (errno-text code))))
+
+#-win32
 (defun %spawn-posix (argv directory environment output errors input)
   "ARGV started through posix_spawn, its stdout as OUTPUT says -- :STREAM, a
 pipe; a native namestring, appended to that file -- and its stderr as ERRORS
@@ -1131,58 +1143,62 @@ says: :STREAM, a pipe of its own; :OUTPUT, joined to stdout; a namestring.
         (sb-sys:with-pinned-objects (actions attributes)
           (let ((actions-sap (sb-sys:vector-sap actions))
                 (attributes-sap (sb-sys:vector-sap attributes)))
-            (%spawn-actions-init actions-sap)
-            (%spawnattr-init attributes-sap)
-            (with-cleanup ((%spawn-actions-destroy actions-sap)
-                           (%spawnattr-destroy attributes-sap))
-              (sb-alien:with-alien ((child sb-alien:int))
-                (%spawnattr-setpgroup attributes-sap 0)
-                (%spawnattr-setflags attributes-sap +spawn-setpgroup+)
-                ;; In order: the working directory, then stdout and
-                ;; stderr -- a pipe, or a file opened for appending --
-                ;; stderr joined by duplicating the stdout already in
-                ;; place, then the input pipe onto stdin while its
-                ;; descriptor is still open, then every other descriptor this
-                ;; image holds closed, and the null device as stdin
-                ;; when there was no pipe. The stdin dup2 has to
-                ;; precede the closefrom: file actions run in the
-                ;; order they were added, and the closefrom would
-                ;; otherwise take the read end away first.
-                (when directory (%spawn-addchdir actions-sap directory))
-                (flet ((place (descriptor target)
-                         (if (stringp target)
-                             (%spawn-addopen actions-sap descriptor target
-                                             (logior sb-posix:o-wronly sb-posix:o-creat
-                                                     sb-posix:o-append)
-                                             #o644)
-                             (%spawn-adddup2 actions-sap target descriptor))))
-                  (place 1 (or out-write output))
-                  (place 2 (case errors (:output 1) (:stream err-write) (t errors))))
-                (when in-read (%spawn-adddup2 actions-sap in-read 0))
-                (%spawn-addclosefrom actions-sap 3)
-                (unless in-read
-                  (%spawn-addopen actions-sap 0 "/dev/null" sb-posix:o-rdonly 0))
-                (with-c-string-vector (argv-sap argv)
-                  (with-c-string-vector (envp-sap (or environment
-                                                      (sb-ext:posix-environ)))
-                    (let ((code (%posix-spawnp (sb-alien:addr child) (first argv)
-                                               actions-sap attributes-sap
-                                               argv-sap envp-sap)))
-                      (unless (zerop code)
-                        ;; A file action can be what failed -- a chdir into a
-                        ;; directory that is gone, or an output file in a
-                        ;; folder that is not there, returns ENOENT -- so name
-                        ;; it, or a missing working directory or log folder
-                        ;; reads as a missing program.
-                        (error "spawning ~a~@[ in ~a~]~@[, its output to ~a~]: ~a" (first argv) directory
-                               (find-if (lambda (target)
-                                          (and (stringp target)
-                                               (not (uiop:directory-exists-p
-                                                     (uiop:pathname-directory-pathname
-                                                      (uiop:parse-native-namestring target))))))
-                                        (list output errors))
-                               (sb-int:strerror code)))
-                      (setf pid child))))))))
+            (check-spawn-action (%spawn-actions-init actions-sap))
+            (with-cleanup ((%spawn-actions-destroy actions-sap))
+              (check-spawn-action (%spawnattr-init attributes-sap))
+              (with-cleanup ((%spawnattr-destroy attributes-sap))
+                (sb-alien:with-alien ((child sb-alien:int))
+                  (check-spawn-action (%spawnattr-setpgroup attributes-sap 0))
+                  (check-spawn-action
+                   (%spawnattr-setflags attributes-sap
+                                        #+darwin (logior +spawn-setpgroup+ +spawn-cloexec-default+)
+                                        #-darwin +spawn-setpgroup+))
+                  ;; In order: the working directory, then stdout and
+                  ;; stderr -- a pipe, or a file opened for appending --
+                  ;; stderr joined by duplicating the stdout already in
+                  ;; place, then the input pipe onto stdin while its
+                  ;; descriptor is still open, then every other descriptor this
+                  ;; image holds closed, and the null device as stdin
+                  ;; when there was no pipe. The stdin dup2 has to
+                  ;; precede the closefrom: file actions run in the
+                  ;; order they were added, and the closefrom would
+                  ;; otherwise take the read end away first.
+                  (when directory (check-spawn-action (%spawn-addchdir actions-sap directory)))
+                  (flet ((place (descriptor target)
+                           (if (stringp target)
+                               (check-spawn-action
+                                (%spawn-addopen actions-sap descriptor target
+                                                (logior sb-posix:o-wronly sb-posix:o-creat
+                                                        sb-posix:o-append)
+                                                #o644))
+                               (check-spawn-action (%spawn-adddup2 actions-sap target descriptor)))))
+                    (place 1 (or out-write output))
+                    (place 2 (case errors (:output 1) (:stream err-write) (t errors))))
+                  (when in-read (check-spawn-action (%spawn-adddup2 actions-sap in-read 0)))
+                  #-darwin (check-spawn-action (%spawn-addclosefrom actions-sap 3))
+                  (unless in-read
+                    (check-spawn-action (%spawn-addopen actions-sap 0 "/dev/null" sb-posix:o-rdonly 0)))
+                  (with-c-string-vector (argv-sap argv)
+                    (with-c-string-vector (envp-sap (or environment
+                                                        (sb-ext:posix-environ)))
+                      (let ((code (%posix-spawnp (sb-alien:addr child) (first argv)
+                                                 actions-sap attributes-sap
+                                                 argv-sap envp-sap)))
+                        (unless (zerop code)
+                          ;; A file action can be what failed -- a chdir into a
+                          ;; directory that is gone, or an output file in a
+                          ;; folder that is not there, returns ENOENT -- so name
+                          ;; it, or a missing working directory or log folder
+                          ;; reads as a missing program.
+                          (error "spawning ~a~@[ in ~a~]~@[, its output to ~a~]: ~a" (first argv) directory
+                                 (find-if (lambda (target)
+                                            (and (stringp target)
+                                                 (not (uiop:directory-exists-p
+                                                       (uiop:pathname-directory-pathname
+                                                        (uiop:parse-native-namestring target))))))
+                                          (list output errors))
+                                 (sb-int:strerror code)))
+                        (setf pid child)))))))))
         (dolist (descriptor (list out-write err-write in-read))
           (when descriptor (sb-posix:close descriptor)))
         (flet ((child-stream (descriptor direction name)

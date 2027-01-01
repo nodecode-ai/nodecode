@@ -1632,3 +1632,19 @@ VMADDR."
       (is (zerop overlapped)
           (format nil "two closes of one stream release it one after the other (~d of 4 together)" overlapped))
       (is (zerop twice) "no buffer reaches the pool twice"))))
+
+#+darwin
+(deftest darwin-spawn-closes-unrelated-descriptors (with-temp-workspace (dir))
+  (is (eq :posix nlk::*spawn-primitive*))
+  (let* ((path (merge-pathnames "inherited" dir))
+         (fd (sb-posix:open (namestring path) (logior sb-posix:o-creat sb-posix:o-rdwr) #o600)))
+    (nlk:with-cleanup ((sb-posix:close fd))
+      ;; Use an inheritable descriptor. Testing an O_CLOEXEC file would pass
+      ;; even if the spawn flags were missing entirely.
+      (sb-posix:fcntl fd sb-posix:f-setfd 0)
+      (multiple-value-bind (pid out err process)
+          (nlk:spawn-program (list "/bin/sh" "-c" (format nil "test ! -e /dev/fd/~d" fd))
+                             :directory dir :output nil :error-output nil)
+        (declare (ignore out err))
+        (is (null process))
+        (is (zerop (nlk:wait-for-child pid process)))))))
