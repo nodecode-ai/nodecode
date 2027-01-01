@@ -29,6 +29,7 @@ A turn is one prompt and the work the model does to answer it. One turn runs per
 | --- | --- |
 | Enter | Submit. |
 | Tab | Queue the prompt while a turn runs. Idle: accept the highlighted suggestion. Empty composer under a cell's status row that offers something: take it, the row's key hint says what. See [Status rows](cell-api.mdx#status-rows). |
+| Shift+Tab | In an incomplete `@` file dropdown, run a bounded deeper workspace search for the current filter. |
 | Shift+Enter, Alt+Enter, Ctrl+J | Insert a newline. |
 | Up, Down | Previous or next prompt. In a dropdown: previous or next suggestion. |
 | Ctrl+N | Next suggestion. |
@@ -42,7 +43,7 @@ A turn is one prompt and the work the model does to answer it. One turn runs per
 | `?` | Empty composer: open keyboard help. |
 | Ctrl+V, Ctrl+Alt+V | Paste an image from the clipboard. In a dialog: paste clipboard text. |
 | Ctrl+Shift+C | Copy the selection. |
-| Esc | Interrupt the turn. Idle: close the newest toast. |
+| Esc | Cancel an in-flight deeper file search, else interrupt the turn. Idle: close the newest toast. |
 | Esc, Esc within 0.5 s | Idle: open `/tree`. |
 | Ctrl+C | Clear the composer, then interrupt the turn, then quit. |
 | Ctrl+Q | Quit. |
@@ -117,7 +118,7 @@ A turn is one prompt and the work the model does to answer it. One turn runs per
 | Prefix | Opens |
 | --- | --- |
 | `/` | The command dropdown. See [Slash commands](slash-commands.mdx). |
-| `@` | Workspace file completion. Hidden files, `node_modules`, `target`, `zig-cache`, `zig-out`, `bazel-bin`, `bazel-out` and `bazel-testlogs` are skipped. At most 512 files, 10 folders deep. A path that starts with `~/`, `../`, `./` or `/` (on Windows also `C:\` and `\`) completes from that one folder instead, as a shell does: a folder goes on into it, and hidden names show once you type the leading `.`. |
+| `@` | Workspace file completion. Hidden files, `node_modules`, `target`, `zig-cache`, `zig-out`, `bazel-bin`, `bazel-out` and `bazel-testlogs` are skipped. At most 2048 files, 10 folders deep. Any workspace-relative path containing a folder separator (such as `docs/guide`) also lists that folder directly beyond the index limit, with fuzzy leaf matching after exact prefixes; a path that starts with `~/`, `../`, `./` or `/` (on Windows also `C:\` and `\`) completes from that one folder shell-style. When the index or folder listing is capped, the dropdown shows an incomplete-index row and `Shift+Tab` runs a bounded deeper workspace search (up to 40,000 entries, 4,096 folders, 16 levels, 1.5 s, top 64 matches; `Esc` cancels it). A folder goes on into it, hidden names show once you type the leading `.`, and recursive walks do not descend into folder symlinks. |
 | `$` at the start of a word | `/index`. Knowledge: the meter and the picker. |
 | `!` at the start of the draft | A command run here. See [Running a command here](#running-a-command-here). |
 
@@ -232,6 +233,7 @@ A key that starts with `/` binds a slash line instead of an action: `{"/details 
 | `submit_turn_queue` | `tab` |
 | `insert_newline` | `shift+enter`, `alt+enter`, `ctrl+j` |
 | `accept_suggestion` | `tab` |
+| `search_files_deeper` | `shift+tab` |
 | `history_previous` | `up` |
 | `history_next` | `down` |
 | `history_dialog` | `ctrl+r` |

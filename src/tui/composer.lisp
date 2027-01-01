@@ -371,21 +371,22 @@ matcher (SEARCH-SCORE), best first, the shorter path first among equals."
   ;; A row completes by replacing the typed token with its path, so a match
   ;; anywhere completes; the ghost shows only where the path extends what was
   ;; typed, since a dim tail can only continue the text.
-  (flet ((file-name (path)
-           (subseq path (1+ (or (position #\/ path :from-end t) -1)))))
-    (let ((scored (loop for path in paths
-                        for score = (search-score filter (list (file-name path) path))
-                        when score collect (cons score path))))
-      (mapcar (lambda (scored &aux (path (cdr scored)))
-                (composer-suggestion path
-                                     (if (slash-name-prefix-p filter path)
-                                         (subseq path (length filter))
-                                         "")
-                                     :file :detail "file" :replace filter))
-              (stable-sort scored (lambda (a b)
-                                    (or (> (car a) (car b))
-                                        (and (= (car a) (car b))
-                                             (< (length (cdr a)) (length (cdr b)))))))))))
+  (let ((prepared (prepare-search-query filter)))
+    (flet ((file-name (path)
+             (subseq path (1+ (or (position #\/ path :from-end t) -1)))))
+      (let ((scored (loop for path in paths
+                          for score = (search-score-prepared prepared (list (file-name path) path))
+                          when score collect (cons score path))))
+        (mapcar (lambda (scored &aux (path (cdr scored)))
+                  (composer-suggestion path
+                                       (if (slash-name-prefix-p filter path)
+                                           (subseq path (length filter))
+                                           "")
+                                       :file :detail "file" :replace filter))
+                (stable-sort scored (lambda (a b)
+                                      (or (> (car a) (car b))
+                                          (and (= (car a) (car b))
+                                               (< (length (cdr a)) (length (cdr b))))))))))))
 
 (defun file-token-suggestions (model filter &aux (catalog (chat-model-file-catalog model))
                                                  (memo (chat-model-file-rows-memo model)))
@@ -419,11 +420,15 @@ filter and catalog."
     ;; the file lane's marks are dropped as when no token is typed, and the
     ;; other way round.
     (cond ((and lane (not (eq lane :file)))
-           (setf (chat-model-file-catalog-asked model) nil
-                 (chat-model-path-listing-asked model) nil)
+           (when (chat-model-file-catalog-asked model)
+             (setf (chat-model-file-catalog-asked model) nil))
+           (when (chat-model-path-listing-asked model)
+             (setf (chat-model-path-listing-asked model) nil))
+           (invalidate-active-deep-search model)
            (lane-token-suggestions model lane token text))
           (t
-           (setf (chat-model-lane-asked model) nil)
+           (when (chat-model-lane-asked model)
+             (setf (chat-model-lane-asked model) nil))
            (file-lane-suggestions model token text)))))
 
 (defun composer-active-lane (text)
@@ -436,24 +441,324 @@ one whose sigil sits nearest the end. => (values LANE TOKEN), or NIL."
           do (setf best lane best-token token)
         finally (return (values best best-token))))
 
+(defun composer-live-file-filter (model)
+  "The active :FILE lane filter at the end of MODEL's composer draft, or NIL."
+  (when-let (editor (and (null (chat-model-dialog model))
+                         (null (chat-model-composer-ask model))
+                         (chat-model-editor model)))
+    (let ((text (editor-value editor)))
+      (unless (or (slash-input-p text)
+                  (not (composer-cursor-at-end-p editor)))
+        (multiple-value-bind (lane token) (composer-active-lane text)
+          (when (eq lane :file) token))))))
+
+(defun sync-deep-search-for-filter (model root filter)
+  "Invalidate any in-flight or settled deep search whose query or root no
+longer matches live (ROOT, FILTER). Returns immediately when none stands."
+  (let ((inflight (chat-model-deep-search-in-flight model))
+        (settled (chat-model-deep-search-result model)))
+    (when (and (null inflight) (null settled))
+      (return-from sync-deep-search-for-filter nil))
+    (when (and inflight
+               (not (and filter
+                         (string= root (getf inflight :root))
+                         (string= filter (getf inflight :query)))))
+      (incf (chat-model-deep-search-generation model))
+      (setf (chat-model-deep-search-in-flight model) nil
+            (chat-model-merged-file-rows-memo model) nil))
+    (when (and settled
+               (not (and filter
+                         (string= root (getf settled :root))
+                         (string= filter (getf settled :query)))))
+      (setf (chat-model-deep-search-result model) nil
+            (chat-model-merged-file-rows-memo model) nil))))
+
+(defun active-deep-search-result (model root filter)
+  "MODEL's settled deep-search result plist when it matches live (ROOT, FILTER)."
+  (let ((res (chat-model-deep-search-result model)))
+    (when (and res filter
+               (string= root (getf res :root))
+               (string= filter (getf res :query)))
+      res)))
+
+(defun deep-search-rows (filter paths)
+  "Turn already-ranked deep-search PATHS into suggestion rows for FILTER
+without re-scoring or re-sorting them."
+  (mapcar (lambda (path)
+            (composer-suggestion path
+                                 (if (slash-name-prefix-p filter path)
+                                     (subseq path (length filter))
+                                     "")
+                                 :file :detail "file" :replace filter))
+          paths))
+
+(defun cached-path-listing (model root head)
+  "Cached PATH-LISTING-ENTRY for (ROOT . HEAD) in MODEL, or NIL."
+  (cdr (assoc (cons root head) (chat-model-path-listings model) :test #'equal)))
+
+(defun ensure-catalog-walk-for-token (model filter text)
+  "Request a background catalog refresh once per new @ token start."
+  (let ((start (- (length text) (length filter))))
+    (unless (and (chat-model-file-catalog-loaded model)
+                 (eql start (chat-model-file-catalog-asked model)))
+      (setf (chat-model-file-catalog-asked model) start)
+      (start-composer-catalog-walk model))))
+
+(defun merge-suggestion-tiers (&rest args)
+  "Concatenate suggestion tier lists in priority order, deduplicating by
+suggestion TEXT. Accepts a trailing :WINDOWS boolean keyword to normalize
+Windows separators during deduplication."
+  (let ((windows (uiop:os-windows-p))
+        (tier-lists '()))
+    (loop for rest on args
+          do (cond ((eq (car rest) :windows)
+                    (setf windows (cadr rest))
+                    (return))
+                   (t (push (car rest) tier-lists))))
+    (let ((seen (make-hash-table :test #'equal))
+          (out '()))
+      (dolist (rows (nreverse tier-lists) (nreverse out))
+        (dolist (row rows)
+          (let* ((text (composer-suggestion-text row))
+                 (key (if windows (substitute #\/ #\\ text) text)))
+            (unless (gethash key seen)
+              (setf (gethash key seen) t)
+              (push row out))))))))
+
+(defun relative-path-token-p (filter &optional (windows (uiop:os-windows-p)))
+  "Whether FILTER is an ordinary workspace-relative path containing a separator
+(not a root-anchored PATH-TOKEN-P such as `./', `../', `~/', or `/')."
+  (and (stringp filter)
+       (not (path-token-p filter windows))
+       (not (null (path-token-head filter windows)))))
+
+(defun relative-path-rows (filter entries &key (windows (uiop:os-windows-p)))
+  "Directory-aware completion rows for an ordinary relative path FILTER from
+ENTRIES, the listing of FILTER's folder head: exact-case prefix matches first
+(with ghost remainder), then case-folded prefix matches (replacing the typed
+token so acceptance lands exact case), then fuzzy leaf matches through
+SEARCH-SCORE. Hidden entries show only when the typed leaf starts with `.'."
+  (when-let (head (and entries (path-token-head filter windows)))
+    (let* ((leaf (subseq filter (length head)))
+           (leaf-len (length leaf))
+           (show-hidden (and (plusp leaf-len) (char= #\. (char leaf 0))))
+           (separator (char head (1- (length head))))
+           (prepared (and (plusp leaf-len) (prepare-search-query leaf)))
+           (exact-prefix '())
+           (fold-prefix '())
+           (fuzzy-pool '()))
+      (flet ((format-target (entry folderp)
+               (format nil "~a~a~:[~;~c~]" head entry folderp separator)))
+        (dolist (pair entries)
+          (let ((entry (car pair))
+                (folderp (cdr pair)))
+            (when (or show-hidden (zerop (length entry)) (char/= #\. (char entry 0)))
+              (cond
+                ((and (<= leaf-len (length entry))
+                      (string= leaf entry :end2 leaf-len))
+                 (let ((target (format-target entry folderp)))
+                   (push (composer-suggestion target (subseq target (length filter))
+                                              (if folderp :folder :file)
+                                              :detail (if folderp "folder" "file"))
+                         exact-prefix)))
+                ((and (plusp leaf-len)
+                      (<= leaf-len (length entry))
+                      (string-equal leaf entry :end2 leaf-len))
+                 (let ((target (format-target entry folderp)))
+                   (push (composer-suggestion target ""
+                                              (if folderp :folder :file)
+                                              :detail (if folderp "folder" "file")
+                                              :replace filter)
+                         fold-prefix)))
+                (prepared
+                 (when-let (score (search-score-prepared prepared (list entry)))
+                   (push (list score entry folderp) fuzzy-pool)))))))
+        (let* ((fuzzy-sorted
+                 (stable-sort (nreverse fuzzy-pool)
+                              (lambda (a b)
+                                (or (> (first a) (first b))
+                                    (and (= (first a) (first b))
+                                         (< (length (second a)) (length (second b))))))))
+               (fuzzy-rows
+                 (mapcar (lambda (item)
+                           (destructuring-bind (score entry folderp) item
+                             (declare (ignore score))
+                             (composer-suggestion (format-target entry folderp) ""
+                                                  (if folderp :folder :file)
+                                                  :detail (if folderp "folder" "file")
+                                                  :replace filter)))
+                         fuzzy-sorted)))
+          (append (nreverse exact-prefix)
+                  (nreverse fold-prefix)
+                  fuzzy-rows))))))
+
+(defun relative-path-suggestions (model filter text root)
+  "Merged rows for a workspace-relative path FILTER containing a separator:
+direct children of FILTER's folder head first, then settled deep-search hits
+for FILTER, then fuzzy catalog matches for FILTER. Memoized per hot frame."
+  (let* ((head (path-token-head filter))
+         (key (cons root head)))
+    (ensure-catalog-walk-for-token model filter text)
+    (when (and head (not (equal key (chat-model-path-listing-asked model))))
+      (setf (chat-model-path-listing-asked model) key)
+      (ask-path-listing model head root))
+    (let* ((entry (cached-path-listing model root head))
+           (catalog (chat-model-file-catalog model))
+           (deep (active-deep-search-result model root filter))
+           (memo (chat-model-merged-file-rows-memo model)))
+      (if (and memo
+               (string= filter (first memo))
+               (eq entry (second memo))
+               (eq deep (third memo))
+               (eq catalog (fourth memo)))
+          (cddddr memo)
+          (let* ((direct (relative-path-rows filter (and entry (path-listing-entry-entries entry))))
+                 (deep-rows (and deep (deep-search-rows filter (getf deep :paths))))
+                 (catalog-rows (file-token-suggestions model filter))
+                 (merged (merge-suggestion-tiers direct deep-rows catalog-rows)))
+            (setf (chat-model-merged-file-rows-memo model)
+                  (list* filter entry deep catalog merged))
+            merged)))))
+
+(defun bare-file-suggestions (model filter text root)
+  "Rows for a bare workspace file FILTER: settled deep-search hits merged
+ahead of fuzzy catalog matches when present."
+  (when (chat-model-path-listing-asked model)
+    (setf (chat-model-path-listing-asked model) nil))
+  (ensure-catalog-walk-for-token model filter text)
+  (let ((deep (active-deep-search-result model root filter)))
+    (if (null deep)
+        (file-token-suggestions model filter)
+        (let ((catalog (chat-model-file-catalog model))
+              (memo (chat-model-merged-file-rows-memo model)))
+          (if (and memo
+                   (string= filter (first memo))
+                   (null (second memo))
+                   (eq deep (third memo))
+                   (eq catalog (fourth memo)))
+              (cddddr memo)
+              (let ((merged (merge-suggestion-tiers
+                             (deep-search-rows filter (getf deep :paths))
+                             (file-token-suggestions model filter))))
+                (setf (chat-model-merged-file-rows-memo model)
+                      (list* filter nil deep catalog merged))
+                merged))))))
+
+(defun file-lane-suggestions-for (model filter text root)
+  "The file lane's rows for non-NIL FILTER under workspace ROOT."
+  (cond ((path-token-p filter)
+         (invalidate-active-deep-search model)
+         (path-token-suggestions model filter root))
+        ((relative-path-token-p filter)
+         (sync-deep-search-for-filter model root filter)
+         (relative-path-suggestions model filter text root))
+        (t
+         (sync-deep-search-for-filter model root filter)
+         (bare-file-suggestions model filter text root))))
+
 (defun file-lane-suggestions (model filter text)
   "The file lane's rows for FILTER, the token after its sigil in TEXT, or
 NIL while none is typed."
-  (cond ((and filter (path-token-p filter))
-         (path-token-suggestions model filter))
-        (t
-         (setf (chat-model-path-listing-asked model) nil)
-         (cond ((null filter)
-                (setf (chat-model-file-catalog-asked model) nil))
-               (t
-                ;; The token is known by where it starts: one typed over the
-                ;; last with no frame between is still a new token.
-                (let ((start (- (length text) (length filter))))
-                  (unless (and (chat-model-file-catalog-loaded model)
-                               (eql start (chat-model-file-catalog-asked model)))
-                    (setf (chat-model-file-catalog-asked model) start)
-                    (start-composer-catalog-walk model)))
-                (file-token-suggestions model filter))))))
+  ;; Fast path when no file token is typed: zero workspace lookup or allocation.
+  (when (null filter)
+    (when (chat-model-file-catalog-asked model)
+      (setf (chat-model-file-catalog-asked model) nil))
+    (when (chat-model-path-listing-asked model)
+      (setf (chat-model-path-listing-asked model) nil))
+    (invalidate-active-deep-search model)
+    (return-from file-lane-suggestions nil))
+  (file-lane-suggestions-for model filter text (ensure-completion-workspace model)))
+
+(defun key-chord-spec (chord)
+  "CHORD formatted as a lowercase key-hint spec suitable for HINT-KEY-PRESS."
+  (let* ((code (key-chord-code chord))
+         (row (assoc code +key-names+)))
+    (format nil "~:[~;ctrl+~]~:[~;alt+~]~:[~;shift+~]~a"
+            (key-chord-ctrl chord) (key-chord-alt chord) (key-chord-shift chord)
+            (cond (row (string-downcase (second row)))
+                  ((characterp code) (string (char-downcase code)))
+                  (t (string-downcase (symbol-name code)))))))
+
+(defun deep-search-action-chord (model)
+  "The lowercase chord spec bound to :SEARCH-FILES-DEEPER, or NIL if unbound."
+  (when-let (chord (first (gethash :search-files-deeper (chat-model-keymap model))))
+    (key-chord-spec chord)))
+
+(defun can-search-files-deeper-p (model)
+  "Return the live workspace file FILTER when on-demand deep search is
+available for MODEL's active file token, else NIL."
+  (when-let (filter (composer-live-file-filter model))
+    (when (and (plusp (length filter)) (not (path-token-p filter)))
+      (let* ((root (ensure-completion-workspace model))
+             (head (and (relative-path-token-p filter) (path-token-head filter)))
+             (entry (and head (cached-path-listing model root head))))
+        (when (or (chat-model-file-catalog-truncated model)
+                  (and entry
+                       (or (path-listing-entry-truncated-p entry)
+                           (member (path-listing-entry-status entry) '(:unreadable :error)))))
+          filter)))))
+
+(defun deep-search-status-text (res)
+  "Honest user-facing status summary for settled deep-search result RES."
+  (let ((paths (getf res :paths))
+        (truncated-p (getf res :truncated-p))
+        (reason (getf res :reason))
+        (results-capped-p (getf res :results-capped-p))
+        (unreadable (or (getf res :unreadable-dirs) 0))
+        (errors (or (getf res :error-dirs) 0)))
+    (cond
+      ((getf res :error-p) "deeper search failed")
+      ((or truncated-p (plusp unreadable) (plusp errors))
+       (case reason
+         (:entries (format nil "search incomplete: ~d entries reached" *deep-search-max-entries*))
+         (:dirs (format nil "search incomplete: ~d folders reached" *deep-search-max-dirs*))
+         (:time "search incomplete: time limit reached")
+         (:depth "search incomplete: depth limit reached")
+         (t "search incomplete: some folders unreadable")))
+      (results-capped-p
+       (format nil "showing top ~d deeper matches" *deep-search-max-results*))
+      ((null paths) "no deeper matches found")
+      (t (format nil "deeper search: ~d ~a"
+                 (length paths) (if (= 1 (length paths)) "match" "matches"))))))
+
+(defun file-lane-status-chrome-for (model filter root)
+  "Non-selectable status chrome plist for the active :FILE lane FILTER under
+ROOT, or NIL when completion is complete and quiet."
+  (let* ((inflight (chat-model-deep-search-in-flight model))
+         (deep (active-deep-search-result model root filter))
+         (chord (deep-search-action-chord model))
+         (root-anchored (path-token-p filter))
+         (head (and (or root-anchored (relative-path-token-p filter))
+                    (path-token-head filter)))
+         (entry (and head (cached-path-listing model root head))))
+    (cond
+      ((and inflight
+            (string= root (getf inflight :root))
+            (string= filter (getf inflight :query)))
+       (list :text "searching workspace deeper…"
+             :cancel-gen (getf inflight :gen)))
+      (deep
+       (let ((retry (and (getf deep :error-p) chord)))
+         (list :text (deep-search-status-text deep)
+               :action-key retry
+               :action-label (and retry "retry"))))
+      ((and entry (path-listing-entry-truncated-p entry))
+       (let ((offer (and (not root-anchored) (plusp (length filter)) chord)))
+         (list :text (format nil "folder capped (~d entries)" *path-listing-max-entries*)
+               :action-key offer
+               :action-label (and offer "search deeper"))))
+      ((and entry (member (path-listing-entry-status entry) '(:unreadable :error)))
+       (let ((offer (and (not root-anchored) (plusp (length filter)) chord)))
+         (list :text "folder unreadable"
+               :action-key offer
+               :action-label (and offer "search deeper"))))
+      ((and (chat-model-file-catalog-truncated model) (not root-anchored))
+       (if (plusp (length filter))
+           (list :text (format nil "index capped (~d files)" *file-catalog-max-entries*)
+                 :action-key chord
+                 :action-label (and chord "search deeper"))
+           (list :text (format nil "index capped (~d files) — type to filter or path/"
+                               *file-catalog-max-entries*)))))))
 
 ;;; --- the @ lane's paths outside the workspace --------------------------------
 ;;; A token that starts at a root of its own -- the home `~/', the folder `./',
@@ -490,15 +795,48 @@ folder it lists. NIL for a bare `~' or `..'."
                                filter :from-end t))
     (subseq filter 0 (1+ last))))
 
-(defun path-token-folder (head &optional (workspace (uiop:getcwd)))
-  "The folder HEAD, an @ path token's head, names: `~' read against the
-operator's home, `./' and `../' against WORKSPACE, an absolute path as itself."
-  (let ((home (char= #\~ (char head 0))))
-    (let ((folder (uiop:parse-native-namestring (if home (subseq head 2) head)
-                                                :ensure-directory t)))
-      (cond (home (nlk:home-path folder))
-            ((char= #\. (char head 0)) (uiop:merge-pathnames* folder workspace))
-            (t folder)))))
+(defun path-token-home-head-p (head &optional (windows (uiop:os-windows-p)))
+  "Whether HEAD opens with `~/' (or `~\\' on Windows), naming the operator's
+home rather than a workspace-relative folder such as `~foo/'."
+  (and (>= (length head) 2)
+       (char= #\~ (char head 0))
+       (path-token-separator-p (char head 1) windows)))
+
+(defun path-token-folder (head &optional (workspace (uiop:getcwd))
+                                         (windows (uiop:os-windows-p)))
+  "The folder HEAD, an @ path token's head, names: `~/' read against the
+operator's home, `./', `../', and ordinary relative paths against WORKSPACE,
+an absolute path as itself."
+  (let* ((home (path-token-home-head-p head windows))
+         (folder (uiop:parse-native-namestring (if home (subseq head 2) head)
+                                               :ensure-directory t)))
+    (cond (home (nlk:home-path folder))
+          ((uiop:relative-pathname-p folder)
+           (uiop:merge-pathnames* folder (uiop:ensure-directory-pathname workspace)))
+          (t folder))))
+
+(defun path-token-native-folder (head &optional (workspace (uiop:getcwd))
+                                                (windows (uiop:os-windows-p)))
+  "Native directory path string for HEAD against WORKSPACE without CL pathname
+wildcard parsing, so literal `*' or `[' in folder names stay intact."
+  (let ((len (length head))
+        (seps (if windows "/\\" "/")))
+    (cond
+      ((zerop len) (nlk:native-folder-path workspace))
+      ((path-token-home-head-p head windows)
+       (let ((home (nlk:native-folder-path (user-homedir-pathname)))
+             (rest (string-right-trim seps (subseq head 2))))
+         (if (plusp (length rest)) (nlk:join-native-path home rest) home)))
+      ((or (path-token-separator-p (char head 0) windows)
+           (and windows (> len 2) (alpha-char-p (char head 0)) (char= #\: (char head 1))
+                (path-token-separator-p (char head 2) windows)))
+       (nlk:native-folder-path head))
+      (t
+       (let ((base (nlk:native-folder-path workspace))
+             (rest (string-right-trim seps head)))
+         (if (or (zerop (length rest)) (string= rest "."))
+             base
+             (nlk:join-native-path base rest)))))))
 
 (defun path-token-rows (filter entries &key (windows (uiop:os-windows-p))
                                             (fold-case (or windows (uiop:os-macosx-p))))
@@ -509,31 +847,38 @@ uses, so accepting it goes on into the folder. FOLD-CASE matches names as a
 case-insensitive file system does; elsewhere a row's case is exact, so the
 completed path names the file."
   (if-let (head (path-token-head filter windows))
-    (let ((name (subseq filter (length head)))
-          (separator (char head (1- (length head)))))
+    (let* ((name (subseq filter (length head)))
+           (name-len (length name))
+           (show-hidden (and (plusp name-len) (char= #\. (char name 0))))
+           (separator (char head (1- (length head)))))
       (loop for (entry . folderp) in entries
-            for target = (format nil "~a~a~:[~;~c~]" head entry folderp separator)
-            when (and (or (uiop:string-prefix-p "." name) (not (uiop:string-prefix-p "." entry)))
-                      (<= (length name) (length entry))
+            when (and (or show-hidden (zerop (length entry)) (char/= #\. (char entry 0)))
+                      (<= name-len (length entry))
                       (if fold-case
-                          (string-equal name entry :end2 (length name))
-                          (string= name entry :end2 (length name))))
-              collect (composer-suggestion target (subseq target (length filter))
-                                           (if folderp :folder :file)
-                                           :detail (if folderp "folder" "file"))))
+                          (string-equal name entry :end2 name-len)
+                          (string= name entry :end2 name-len)))
+              collect (let* ((exact (string= name entry :end2 name-len))
+                             (target (format nil "~a~a~:[~;~c~]" head entry folderp separator)))
+                        (composer-suggestion target
+                                             (if exact (subseq target (length filter)) "")
+                                             (if folderp :folder :file)
+                                             :detail (if folderp "folder" "file")
+                                             :replace (if exact "" filter)))))
     ;; A bare `~' or `..' is one row: its folder.
     (list (composer-suggestion (uiop:strcat filter "/") "/" :folder :detail "folder"))))
 
-(defun path-token-suggestions (model filter &aux (head (path-token-head filter)))
+(defun path-token-suggestions (model filter &optional (root (ensure-completion-workspace model))
+                                            &aux (head (path-token-head filter)))
   "The path lane's rows for FILTER from the listing MODEL holds for its head,
 asking for that folder whenever the token moved to another one."
   ;; A listing in hand paints at once while the fresh one is read, so the
   ;; rows a folder answered before stand until its new listing lands.
-  (when (and head (not (equal head (chat-model-path-listing-asked model))))
-    (setf (chat-model-path-listing-asked model) head)
-    (ask-path-listing model head))
-  (path-token-rows filter (and head (cdr (assoc head (chat-model-path-listings model)
-                                                :test #'string=)))))
+  (let ((key (and head (cons root head))))
+    (when (and head (not (equal key (chat-model-path-listing-asked model))))
+      (setf (chat-model-path-listing-asked model) key)
+      (ask-path-listing model head root))
+    (let ((entry (and head (cached-path-listing model root head))))
+      (path-token-rows filter (and entry (path-listing-entry-entries entry))))))
 
 (defun composer-trigger-command (model msg &aux (key (nlt:key-event-code msg)))
   "The cell command whose TRIGGER the key MSG just typed as the draft's
@@ -577,7 +922,7 @@ the token lanes take everything else."
       (when replace (editor-delete-before editor (length suggestion.replace)))
       (editor-insert editor (case suggestion.source
                               (:slash suggestion.text)
-                              (:folder suggestion.remainder)
+                              (:folder (if replace suggestion.text suggestion.remainder))
                               (t (uiop:strcat (if replace suggestion.text suggestion.remainder)
                                               " ")))))
     (setf (chat-model-slash-selection model) 0)
@@ -637,21 +982,62 @@ only while the caret sits at the end of the text. NIL when nothing completes."
 ;;; one surface-filled padding row (composer_dropdown_rows = visible + 1).
 
 (defun composer-dropdown-geometry (model)
-  "=> (values PANEL-ROWS VISIBLE-COUNT TOTAL-COUNT) for the active
-dropdown, or NIL."
-  ;; PANEL-ROWS counts the visible entries plus the bottom padding row
-  ;; (visible + 1), clamped so the transcript band
-  ;; keeps a row. NIL while no lane matches or while a docked dialog owns the
-  ;; bottom of the shell — a dialog outranks the composer for keys, so a stale
-  ;; dropdown under it would be chrome without a gesture.
-  (unless (chat-model-dialog model)
-    (let ((count (length (composer-suggestions-for model))))
-      (when (plusp count)
-        (let* ((height (chat-model-term-height model))
-               (room (max 0 (- height (shell-overhead height (composer-visible-rows model)) 1)))
-               (panel (min (1+ (min count 8)) room))) ; 8 rows windowed on the selection
-          (when (>= panel 2)
-            (values panel (1- panel) count)))))))
+  "=> (values PANEL-ROWS VISIBLE-COUNT TOTAL-COUNT CHROME ENTRIES) for the
+active dropdown, or NIL."
+  ;; PANEL-ROWS counts the visible entries, any non-selectable status chrome
+  ;; row, and the bottom padding row, clamped so the transcript band keeps a
+  ;; row. Computed in a single lane lookup so ordinary non-@ frames allocate
+  ;; nothing and never scan composer text twice.
+  (when (and (null (chat-model-dialog model))
+             (null (chat-model-composer-ask model)))
+    (let* ((editor (chat-model-editor model))
+           (text (editor-value editor))
+           (entries nil)
+           (chrome nil))
+      (cond
+        ((slash-input-p text)
+         (setf entries (slash-active-suggestions model)))
+        ((composer-cursor-at-end-p editor)
+         (multiple-value-bind (lane token) (composer-active-lane text)
+           (cond
+             ((null lane)
+              (when (chat-model-file-catalog-asked model)
+                (setf (chat-model-file-catalog-asked model) nil))
+              (when (chat-model-path-listing-asked model)
+                (setf (chat-model-path-listing-asked model) nil))
+              (when (chat-model-lane-asked model)
+                (setf (chat-model-lane-asked model) nil))
+              (invalidate-active-deep-search model))
+             ((not (eq lane :file))
+              (when (chat-model-file-catalog-asked model)
+                (setf (chat-model-file-catalog-asked model) nil))
+              (when (chat-model-path-listing-asked model)
+                (setf (chat-model-path-listing-asked model) nil))
+              (invalidate-active-deep-search model)
+              (setf entries (lane-token-suggestions model lane token text)))
+             (t
+              (when (chat-model-lane-asked model)
+                (setf (chat-model-lane-asked model) nil))
+              (let ((root (ensure-completion-workspace model)))
+                (setf entries (file-lane-suggestions-for model token text root)
+                      chrome (file-lane-status-chrome-for model token root))))))))
+      (let ((count (length entries)))
+        (when (or (plusp count) chrome)
+          (let* ((height (chat-model-term-height model))
+                 (room (max 0 (- height (shell-overhead height (composer-visible-rows model)) 1))))
+            (cond
+              ((null chrome)
+               (let ((panel (min (1+ (min count 8)) room)))
+                 (when (>= panel 2)
+                   (values panel (1- panel) count nil entries))))
+              ((zerop count)
+               (when (>= room 1)
+                 (values (min 2 room) 0 0 chrome nil)))
+              ((= room 2)
+               (values 2 1 count chrome entries))
+              ((>= room 3)
+               (let ((panel (min (+ (min count 8) 2) room)))
+                 (values panel (- panel 2) count chrome entries))))))))))
 
 (defun dropdown-label-width (suggestion)
   "Display columns SUGGESTION spends before the detail column: the
@@ -708,23 +1094,47 @@ scrollbar lane the dropdown reserves (*SCROLLBAR-RESERVED-COLUMNS*)."
                             collect (list (+ start margin) (+ end margin) target)))
       row)))
 
+(defun dropdown-status-chrome-row (chrome indent width bg surface margin)
+  "Render CHROME (:TEXT :ACTION-KEY :ACTION-LABEL :CANCEL-GEN) as a
+non-selectable dropdown status row on SURFACE, parking any action in the right
+lane so narrow terminals keep the affordance visible and clickable."
+  (let* ((text (getf chrome :text))
+         (cancel-gen (getf chrome :cancel-gen))
+         (action-key (getf chrome :action-key))
+         (action-label (getf chrome :action-label))
+         (left (list (seg (make-string indent :initial-element #\Space) :user-block)
+                     (seg text :muted)))
+         (right (cond
+                  (cancel-gen
+                   (let ((link (cons :cancel-deep-search cancel-gen)))
+                     (list (seg "esc" :syntax-command :link link)
+                           (seg " cancel" :muted :link link))))
+                  ((and action-key action-label)
+                   (let ((link (cons :key action-key)))
+                     (list (seg action-key :syntax-command :link link)
+                           (seg (format nil " ~a" action-label) :muted :link link)))))))
+    (dropdown-panel-row left width bg surface margin :right right)))
+
 (defun composer-dropdown-panel-rows (model width bg)
-  "The active dropdown's panel rows: the windowed entries plus the bottom
-padding row, all on the composer surface. NIL while no lane matches or the
-window has no room."
-  (multiple-value-bind (panel visible count)
+  "The active dropdown's panel rows: the windowed entries, optional file-lane
+status chrome row, and bottom padding row, all on the composer surface. NIL
+while no lane matches and no status chrome stands, or the window has no room."
+  (multiple-value-bind (panel visible count chrome entries)
       (composer-dropdown-geometry model)
     (when panel
-      (bind ((entries (composer-suggestions-for model))
-             (height (chat-model-term-height model))
+      (bind ((height (chat-model-term-height model))
              ;; The composer's own columns: a completion target starts on
              ;; the column its typed text does, so `/mo' and the `/models'
              ;; it completes to read as one word.
              (margin (composer-left-margin height))
              (indent (composer-text-indent height))
-             (selection (min (chat-model-slash-selection model) (1- count)))
-             (top (max 0 (min (- count visible) (1+ (- selection visible)))))
-             (window (subseq entries top (+ top visible)))
+             (selection (if (plusp count)
+                            (min (chat-model-slash-selection model) (1- count))
+                            0))
+             (top (if (plusp visible)
+                      (max 0 (min (- count visible) (1+ (- selection visible))))
+                      0))
+             (window (if (plusp visible) (subseq entries top (+ top visible)) nil))
              (label-width (reduce #'max window
                                   :key #'dropdown-label-width
                                   :initial-value 0))
@@ -742,10 +1152,11 @@ window has no room."
              ;; - or NIL under :none.
              (surface (unless (eq (effective-color-profile) :none)
                         (visual-style-bg (style-for-tone :user-block))))
-             (bar-p (> count visible))
+             (bar-p (and (plusp visible) (> count visible)))
              ;; The dropdown's bar spans its own window, so the track is
              ;; also the visible count.
-             ((thumb-top thumb-height) (when bar-p (scrollbar-thumb visible visible count top))))
+             ((thumb-top thumb-height) (when bar-p (scrollbar-thumb visible visible count top)))
+             (pad-p (< (+ visible (if chrome 1 0)) panel)))
         (append
          (loop for entry in window
                for row from 0
@@ -776,9 +1187,12 @@ window has no room."
                         ;; the way a menu names a command's key.
                         :right (dropdown-hotkey-lane model entry hotkey-width)
                         :scrollbar (scrollbar-cell thumb-top thumb-height row)))
+         (when chrome
+           (list (dropdown-status-chrome-row chrome indent width bg surface margin)))
          ;; The panel's own bottom padding row: surface fill, no
          ;; scrollbar cell (the bar draws on the row window only).
-         (list (dropdown-panel-row '() width bg surface margin)))))))
+         (when pad-p
+           (list (dropdown-panel-row '() width bg surface margin))))))))
 
 (defun attach-composer-prompt (model text)
   "Put TEXT, a prompt the command line gave (#141), in the composer exactly:

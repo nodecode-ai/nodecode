@@ -79,7 +79,8 @@ from the ones COLLECT-DURING-WAIT hid inside provider wait."
               (reset-history-navigation model)))
            ((and ctrl (characterp key) (char= key #\c))
             (cond ((plusp (length (editor-value (chat-model-editor model))))
-                   (editor-reset (chat-model-editor model)))
+                   (editor-reset (chat-model-editor model))
+                   (invalidate-active-deep-search model))
                   ((interrupt-turn model))
                   (t (return-from update (values model (nlt:quit-cmd))))))
 
@@ -207,6 +208,16 @@ from the ones COLLECT-DURING-WAIT hid inside provider wait."
             (editor-insert
              (chat-model-editor model) (string #\Newline)))
 
+           ;; Bounded on-demand deeper file search (default Shift+Tab) when the
+           ;; composer's file lane is truncated or capped.
+           ((when-let (filter (and (model-key-matches-p model :search-files-deeper key mod)
+                                   (can-search-files-deeper-p model)))
+              (start-composer-deep-search model filter)))
+
+           ;; Esc cancels an in-flight deeper file search without disturbing
+           ;; the draft or arming Esc-Esc.
+           ((and (eq key :escape) (cancel-composer-deep-search model)))
+
            ;; Dropdown navigation while any suggestion lane matches: the
            ;; slash lane, or the @file token lane. Accept-suggestion
            ;; (default Tab) completes the highlighted row. Ctrl+N walks the
@@ -316,6 +327,7 @@ from the ones COLLECT-DURING-WAIT hid inside provider wait."
                             (stage-composer-image model media-type base64)
                             (attach-composer-paste model text)))))
                 (reset-history-navigation model)
+                (invalidate-active-deep-search model)
                 (setf (chat-model-slash-selection model) 0))))
 
       ;; The terminal answered the kitty graphics query: image cards gain
@@ -461,6 +473,7 @@ from the ones COLLECT-DURING-WAIT hid inside provider wait."
     (when (and pass-to-editor
                (editor-handle-key (chat-model-editor model) msg))
       (reset-history-navigation model)
+      (invalidate-active-deep-search model)
       (setf (chat-model-slash-selection model) 0)
       ;; A command's trigger character opens its dialog over the draft.
       (when-let (entry (composer-trigger-command model msg))

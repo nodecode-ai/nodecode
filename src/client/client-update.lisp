@@ -535,6 +535,9 @@ repeating `Gateway` when TEXT already starts with the gateway."
        ;; Esc puts away the ask the composer wears first: it is what the
        ;; operator is in the middle of (tui/commands/bare.lisp).
        ((put-ask-away model) (render-state model))
+       ;; Esc cancels an in-flight deeper file search ahead of interrupting a
+       ;; running turn, so cancelling a search mid-turn never kills the turn.
+       ((cancel-composer-deep-search model))
        ;; Esc on a running turn stops it (Ctrl+C on an empty composer
        ;; calls the same INTERRUPT-TURN).
        ((interrupt-turn model))
