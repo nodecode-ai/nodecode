@@ -888,11 +888,15 @@ unit carrying UNIT's own message objects followed by TAIL's."
                         (unit.messages
                          (+ (history-turn-chars unit) (json-array-chars tail.messages) -1)))))
 
-(defun history-turns-from-events (events &aux (groups '())
-                                              (current '())
-                                              (current-id nil)
-                                              (pending-defs '()))
-  "Group durable conversation facts into source-addressed complete turn units."
+(defun history-turn-folder (&aux (groups '())
+                                 (current '())
+                                 (current-id nil)
+                                 (pending-defs '()))
+  "(values FEED FINISH): FEED takes the next durable conversation fact, oldest
+first; FINISH answers the source-addressed complete turn units of them all."
+  ;; A unit is built when the next turn opens, so whoever reads a log piece by
+  ;; piece holds one turn's facts at a time and not the log's.
+  ;;
   ;; Turn-less definition facts attach to the turn whose span holds them — the
   ;; newest turn opened at or before the fact — so an eviction stub can name
   ;; what the dropped rounds defined; ones recorded before any turn ride the
@@ -903,27 +907,53 @@ unit carrying UNIT's own message objects followed by TAIL's."
                     current-id current (nreverse pending-defs))
                    groups)
              (setf current '() pending-defs '()))))
-    (dolist (event events)
-      (cond
-        ;; A scribe provenance fact — a definition recorded or forgotten —
-        ;; rides beside the turn it landed in.
-        ((typep event '(or nlk:definition-recorded-event
-                        nlk:definition-forgotten-event))
-         (push event pending-defs))
-        ;; A background exit fact folds to nothing and lands whenever its shell
-        ;; ends, often inside a later turn's tool round. Grouped, it would cut
-        ;; that turn into two units folded apart: the second refolds a call the
-        ;; first already issued as a fresh synthetic call, and the provider
-        ;; refuses the duplicate call id on every later round of the session.
-        ((background-shell-exit-fact-p event))
-        (t
-         (when-let (turn-id event.turn-id)
-           (when (and current (not (equal turn-id current-id)))
-             (close-group))
-           (setf current-id turn-id)
-           (push event current)))))
-    (close-group))
-  (nreverse groups))
+    (values
+     (lambda (event)
+       (cond
+         ;; A scribe provenance fact — a definition recorded or forgotten —
+         ;; rides beside the turn it landed in.
+         ((typep event '(or nlk:definition-recorded-event
+                         nlk:definition-forgotten-event))
+          (push event pending-defs))
+         ;; A background exit fact folds to nothing and lands whenever its shell
+         ;; ends, often inside a later turn's tool round. Grouped, it would cut
+         ;; that turn into two units folded apart: the second refolds a call the
+         ;; first already issued as a fresh synthetic call, and the provider
+         ;; refuses the duplicate call id on every later round of the session.
+         ((background-shell-exit-fact-p event))
+         (t
+          (when-let (turn-id event.turn-id)
+            (when (and current (not (equal turn-id current-id)))
+              (close-group))
+            (setf current-id turn-id)
+            (push event current)))))
+     (lambda ()
+       (close-group)
+       (nreverse groups)))))
+
+(defun history-turns-from-events (events)
+  "Group durable conversation facts into source-addressed complete turn units."
+  (multiple-value-bind (feed finish) (history-turn-folder)
+    (mapc feed events)
+    (funcall finish)))
+
+(defun history-turns-from-log (session-id &aux (visible-set (nlk:session-visible-turn-set session-id)))
+  "The units COLLECT-VISIBLE-SESSION-EVENTS from zero folds to, in the same reads."
+  ;; Its list of hydrated events outweighs the units they fold to, and forks
+  ;; started together would each hold one of their parent's log.
+  (multiple-value-bind (feed finish) (history-turn-folder)
+    (flet ((feed-visible (event)
+             (when (nlk:event-visible-p event visible-set) (funcall feed event))))
+      ;; an ancestor's own read stops at its anchor
+      (loop for (ancestor nil anchor-position) in (nlk:session-lineage session-id)
+            when (plusp anchor-position)
+              do (nlk::map-events #'feed-visible :session-id ancestor :before (1+ anchor-position)))
+      (loop with after = 0
+            for page = (nlk:page-events :session-id session-id :after after)
+            while page
+            do (setf after (nlk:event-log-position (car (last page))))
+               (mapc #'feed-visible page)))
+    (funcall finish)))
 
 ;;; --- hydration cache -------------------------------------------------------
 ;;; The session_runtime_snapshots distillation, sized to this runtime: what
@@ -1053,7 +1083,7 @@ as the fold made them."
            (cached (and entry (fourth entry)))
            (watermark (if entry (first entry) 0))
            (open (let ((last (car (last cached)))) (and last (not last.terminal-p) last)))
-           (events (collect-visible-session-events session-id watermark)))
+           (events (and entry (collect-visible-session-events session-id watermark))))
       ;; An eviction rewrites the open unit's own messages — the stub lands
       ;; behind the user anchor and the dropped rounds leave — so the unit
       ;; is refolded from the fact after the terminal prefix, not extended.
@@ -1065,7 +1095,9 @@ as the fold made them."
               watermark (if-let (last (car (last cached)))
                           last.end-sequence 0)
               events (collect-visible-session-events session-id watermark)))
-      (let* ((tail (history-turns-from-events events))
+      (let* ((tail (if entry
+                       (history-turns-from-events events)
+                       (history-turns-from-log session-id)))
              (turns (if (and open tail
                              (equal (history-turn-turn-id (first tail))
                                     (history-turn-turn-id open)))
