@@ -461,6 +461,21 @@ model's reply when given; whatever turn BODY leaves open is finished after it."
       (check row "a context.edited fact folds into one transcript row")
       (check (equal "Context" (nle::row-notice-label row)) "under its Context label"))))
 
+(defproof unlocked-read-proof ("unlocked" "LOCK ASK" "LOCK ANSWER")
+  "Taking an edit folds the session's history before it takes the store lock."
+  (sync "unlocked")
+  (replace-body "unlocked" "LOCK NOTE")
+  (let ((self sb-thread:*current-thread*) (reads '()))
+    (sb-int:encapsulate 'nle::history-turns-for-session 'unlocked-read-proof
+                        (lambda (function &rest arguments)
+                          (when (eq self sb-thread:*current-thread*)
+                            (push (sb-thread:holding-mutex-p (bt2:lock-native-lock nlk::*store-lock*)) reads))
+                          (apply function arguments)))
+    (nlk:with-cleanup ((sb-int:unencapsulate 'nle::history-turns-for-session 'unlocked-read-proof))
+      (nle::sync-context-workspace (nle:intern-session "unlocked")))
+    (check (search "LOCK NOTE" (text "unlocked")) "the edit is taken")
+    (check (and reads (notany #'identity reads)) "no history is folded under the store lock")))
+
 (defproof receipt-failure-proof ("receipt" "RECEIPT INPUT" "RECEIPT ANSWER")
   (sync "receipt")
   (replace-body "receipt" "COMMITTED DESPITE RECEIPT IO")
@@ -493,6 +508,6 @@ model's reply when given; whatever turn BODY leaves open is finished after it."
     (nlk:with-cleanup ((uiop:delete-directory-tree root :validate t :if-does-not-exist :ignore))
       (with-database (lambda ()
                        (edits-proof) (surgical-proof) (by-seq-proof) (relief-proof) (warning-proof) (overflow-proof)
-                       (size-and-row-proof) (receipt-failure-proof)))
+                       (size-and-row-proof) (unlocked-read-proof) (receipt-failure-proof)))
       (replay-proof (namestring (merge-pathnames "replay.db" root)))
       (list :passed *checks*))))
