@@ -61,6 +61,13 @@ name: Release
 # which that environment hands only to a v* tag or to main: a pull request's
 # code runs the build jobs at most, and those hold no secret. The Windows job
 # takes the same environment for its signing identity, and no secret with it.
+#
+# Every archive of a publish or a nightly is attested before it ships:
+# actions/attest records a SLSA build provenance attestation of its sha256
+# from this workflow, this commit and this run, signed with the job's GitHub
+# OIDC identity, and `gh attestation verify <archive> --repo
+# nodecode-ai/nodecode` checks it (docs/install.mdx). A rehearsal ships
+# nothing and attests nothing.
 on:
   push:
     tags: ['v*']
@@ -257,6 +264,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       # The scripts are this run's own, the workflow's commit; what they
       # publish is the commit the check named (a nightly's may be older).
@@ -268,6 +277,17 @@ jobs:
           pattern: release-*
           merge-multiple: true
           path: ${{ runner.temp }}/dist
+      # One attestation per archive, of the bytes this run is about to ship.
+      # A glob that matches nothing is allowed: the Windows tar.zst is not
+      # built for every release.
+      - name: Attest the release archives (actions/attest)
+        if: needs.check.outputs.mode != 'rehearse'
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            ${{ runner.temp }}/dist/nodecode-*.tar.gz
+            ${{ runner.temp }}/dist/nodecode-*.tar.zst
+            ${{ runner.temp }}/dist/nodecode-*.zip
       - name: ${{ needs.check.outputs.mode == 'publish' && format('Publish {0} as v{1}', needs.check.outputs.label, needs.check.outputs.version) || needs.check.outputs.mode == 'nightly' && format('Publish {0} to the nightly channel', needs.check.outputs.label) || 'Check the archives and every credential; move nothing' }}
         run: tools/release/release-publish.sh "${{ needs.check.outputs.mode }}" "$RUNNER_TEMP/dist" "${{ needs.check.outputs.commit }}"
         env:
