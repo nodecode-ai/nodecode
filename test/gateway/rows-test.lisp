@@ -132,6 +132,29 @@ each row's text whole; and the ids in their order."
 (defun output-band-row (output &rest keys)
   (apply #'nle::make-bg-band-row :output-tail (nlk:utf-8-octets output) keys))
 
+(deftest a-recap-reaches-a-rows-view-whole ()
+  ;; A flush can fall between any two of a recorded pair's four facts: until
+  ;; the last one lands the page is sent nothing, and no turn is running.
+  (let ((view (nle::make-rows-view :client nil :session-id "s"))
+        (seq 0))
+    (flet ((land (kind &rest payload)
+             (incf seq)
+             (nle::rows-view-receive
+              view (nlk::encode-projection-event
+                    "s" seq "session_stream_event"
+                    (nlk:json-object "frame" (fact-frame kind "t2" :seq seq
+                                                                   :payload (apply #'nlk:make-json-object payload)))))
+             (nle::rows-view-payload view)))
+      (nle::rows-view-payload view)
+      (is (null (land "turn.input_committed" "role" "user" "message" "[experience] recap"
+                                             "disposition" "recorded")))
+      (is (null (land "turn.started")) "no turn is said to run")
+      (is (null (land "turn.assistant_message_completed"
+                      "message" (nlk:json-object "role" "assistant" "content" "the recap"))))
+      (let ((rows (coerce (gethash "rows" (land "turn.completed" "recorder" "reflection")) 'list)))
+        (is (= 3 (length rows)) "the prompt, the answer and the divider at once")
+        (is (equal "reflection" (gethash "recorded" (first rows))) "already named as a reflection's")))))
+
 (deftest a-rows-view-sends-its-context-and-execs-when-they-change (with-temp-store (store))
   ;; A browser cannot read the band or the usage off the frames it is never
   ;; sent, so the payload carries them -- once each, when they change.

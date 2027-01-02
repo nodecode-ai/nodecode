@@ -261,11 +261,12 @@ NAME and ARGUMENTS so far."
   ;; RECORDED marks a user fact that opened a recorded exchange
   ;; (NLK:RECORD-EXCHANGE-TURN: a reflection's recap, a room's write-back): the
   ;; turn ran no provider round, and its finish divider says so instead of timing
-  ;; it. METADATA is the fact's display envelope -- the pictures the answer
+  ;; it. Until that divider lands the pair is no one's to show (TRANSCRIPT-ROWS).
+  ;; METADATA is the fact's display envelope -- the pictures the answer
   ;; names, or those sent with the prompt -- seated on its text row, the live
   ;; stream's and replay's alike.
   ;; STEER marks the input a promoted steer started: the turn the operator cut in with.
-  (cond (recorded (setf (gethash "turn_recorded" st) t))
+  (cond (recorded (setf (gethash "turn_recorded" st) (or turn-id t)))
         ((equal role "user") (remhash "turn_recorded" st)))
   (let ((content (or content "")))
     (when (and (equal role "assistant") (json-value reasoning :text))
