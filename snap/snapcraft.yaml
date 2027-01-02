@@ -1,0 +1,70 @@
+name: nodecode
+base: core24
+version: "0+local" # stamped by tools/release/snap-stage.sh
+title: Nodecode
+summary: Living Common Lisp coding agent and Cyber v1 API client
+description: |
+  Nodecode is an open-source AI coding agent written in Common Lisp, shipped
+  as a live SBCL image that adapts and extends itself as it works.
+
+  - Runs locally in your terminal, headless gateway, web UI, JSON-RPC, or ACP
+  - Persists new tools, cells, and fixes across sessions in its own store
+  - Connects to Nodecode Cyber v1 or any OpenAI/Anthropic-compatible endpoint
+
+  This strictly confined snap stores its state under $SNAP_USER_COMMON
+  (override with NODECODE_HOME) and accesses project files under $HOME via
+  the home interface.
+
+license: MIT
+website: https://nodecode.ai
+source-code: https://github.com/nodecode-ai/nodecode
+issues: https://github.com/nodecode-ai/nodecode/issues
+contact: mailto:mike@nodecode.ai
+icon: snap/gui/icon.png
+
+grade: stable
+# Keep strict until Canonical approves classic for nodecode. A separate
+# migration must preserve SNAP_USER_COMMON for existing installs and stop
+# shadowing the host toolchain in the wrapper.
+confinement: strict
+
+platforms:
+  amd64:
+
+lint:
+  ignore:
+    - library:
+        - usr/lib/*/libsqlite3.so.*
+        - usr/lib/*/libssl.so.*
+
+apps:
+  nodecode:
+    command: bin/nodecode-wrapper
+    plugs:
+      - home
+      - network
+      - network-bind
+
+parts:
+  nodecode:
+    plugin: dump
+    source: payload
+    build-packages:
+      - ca-certificates
+    override-build: |
+      mkdir -p "$CRAFT_PART_INSTALL/opt/nodecode" "$CRAFT_PART_INSTALL/etc/ssl/certs"
+      # Keep the SBCL runtime + appended Lisp core completely unstripped
+      install -m 755 "$CRAFT_PART_SRC/nodecode" "$CRAFT_PART_INSTALL/opt/nodecode/nodecode"
+      cp -a "$CRAFT_PART_SRC/src" "$CRAFT_PART_INSTALL/opt/nodecode/src"
+      install -Dm644 "$CRAFT_PART_SRC/README.txt" "$CRAFT_PART_INSTALL/usr/share/doc/nodecode/README.txt"
+      install -Dm644 /etc/ssl/certs/ca-certificates.crt "$CRAFT_PART_INSTALL/etc/ssl/certs/ca-certificates.crt"
+    stage-packages:
+      - libssl3t64
+      - libsqlite3-0
+      - git
+
+  wrapper:
+    plugin: dump
+    source: snap/local
+    organize:
+      nodecode-wrapper: bin/nodecode-wrapper

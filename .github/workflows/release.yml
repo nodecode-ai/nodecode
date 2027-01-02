@@ -284,3 +284,66 @@ jobs:
       - name: Clear the downloaded archives
         if: always()
         run: rm -rf "$RUNNER_TEMP/dist"
+
+  # Reuse the Linux archive only after all of Publish's gates have passed.
+  # The recipe comes from this workflow's commit, like the publish scripts.
+  snap:
+    name: Snap (amd64)
+    needs: [check, publish]
+    if: >-
+      needs.check.outputs.skip != 'true' && (
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.check.outputs.mode == 'publish') ||
+      (github.ref == 'refs/heads/main' && (needs.check.outputs.mode == 'nightly' || needs.check.outputs.mode == 'rehearse')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-x86_64-linux
+          path: ${{ runner.temp }}/dist
+      - name: Check the archive and stage the snap
+        id: stage
+        env:
+          MODE: ${{ needs.check.outputs.mode }}
+          VERSION: ${{ needs.check.outputs.version }}
+          LABEL: ${{ needs.check.outputs.label }}
+        run: |
+          tools/release/snap-stage.sh "$MODE" "$VERSION" "$LABEL" \
+            "$RUNNER_TEMP/dist" "$RUNNER_TEMP/project" >> "$GITHUB_OUTPUT"
+      - name: Pack and smoke the confined command on a disposable runner
+        working-directory: ${{ runner.temp }}/project
+        env:
+          BUILD: ${{ needs.check.outputs.version }}+${{ needs.check.outputs.label }}
+        run: |
+          if ! command -v snap >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y snapd
+          fi
+          sudo systemctl start snapd.socket
+          sudo snap wait system seed.loaded
+          sudo snap install snapcraft --classic --channel=8.x/stable
+          sudo /snap/bin/snapcraft pack --destructive-mode --output=nodecode.snap
+          test "$(snap debug confinement)" = strict
+          sudo snap install --dangerous ./nodecode.snap
+          grep -Fxq 'confinement: strict' /snap/nodecode/current/meta/snap.yaml
+          cmp payload/nodecode /snap/nodecode/current/opt/nodecode/nodecode
+          test "$(snap run nodecode --version)" = "nodecode $BUILD"
+          snap run nodecode --help > /dev/null
+      - name: Release tags to stable and nightlies to edge
+        if: steps.stage.outputs.channel != ''
+        env:
+          CHANNEL: ${{ steps.stage.outputs.channel }}
+          SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
+        run: |
+          : "${SNAPCRAFT_STORE_CREDENTIALS:?Set SNAPCRAFT_STORE_CREDENTIALS in the release environment}"
+          /snap/bin/snapcraft upload "$RUNNER_TEMP/project/nodecode.snap" --release="$CHANNEL"
+      - name: Check the public channel serves this snap
+        if: steps.stage.outputs.channel != ''
+        env:
+          CHANNEL: ${{ steps.stage.outputs.channel }}
+          VERSION: ${{ steps.stage.outputs.version }}
+        run: tools/release/snap-verify.sh "$CHANNEL" "$VERSION" "$RUNNER_TEMP/project/nodecode.snap"
