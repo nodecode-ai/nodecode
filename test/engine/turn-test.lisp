@@ -5341,6 +5341,17 @@ every one of them."
     (is (= 9 usage.cache-write-5m-tokens))
     (is (zerop usage.cache-write-1h-tokens))))
 
+(deftest chat-usage-keeps-the-charge-the-provider-stated ()
+  ;; OpenRouter states usage.cost, in US dollars, on the usage object itself;
+  ;; its upstreams price apart, so that field is the bill.
+  (let ((usage (nle::make-provider-usage)))
+    (nle::apply-chat-usage usage (json-obj "prompt_tokens" 31 "completion_tokens" 2
+                                          "cost" 0.000361))
+    (is (< (abs (- 0.000361d0 usage.cost-usd)) 1d-9)))
+  (let ((usage (nle::make-provider-usage)))
+    (nle::apply-chat-usage usage (json-obj "prompt_tokens" 31 "completion_tokens" 2))
+    (is (null usage.cost-usd))))
+
 (deftest anthropic-usage-split-survives-a-late-zero ()
   (let ((usage (nle::make-provider-usage)))
     (nle::apply-anthropic-usage usage (json-obj "input_tokens" 15 "cache_creation_input_tokens" 77
@@ -9363,6 +9374,25 @@ and a context_over_200k no reader may trust: it names no size.")
   (let ((fact (find-if (lambda (event) (typep event 'nlk:turn-usage-event))
                        (nle::collect-session-events "unpriced-usage"))))
     (is (null (nlk:turn-usage-event-cost-known fact)))))
+
+(deftest a-rounds-stated-charge-beats-the-catalog-price
+    (with-session-store ("stated-usage"))
+  (with-catalog-fixture (path *priced-catalog-json*)
+   (nlk:bind ((nle::*model* "m1"))
+    (with-streaming-provider-stub
+        (context on-part
+         (values (wire-message "assistant" :content "counted")
+                 (nle::make-provider-usage :input-tokens 1000 :output-tokens 500
+                                           :cached-input-tokens 100000 :total-tokens 101500
+                                           :cost-usd 0.25d0)
+                 "stop"))
+      (nle:run "count me" :session (nle:intern-session "stated-usage")
+               :command-id "stated-usage-cmd"))))
+  (let ((fact (find-if (lambda (event) (typep event 'nlk:turn-usage-event))
+                       (nle::collect-session-events "stated-usage"))))
+    (is (eq t (nlk:turn-usage-event-cost-known fact)))
+    ;; the provider's own usage.cost, not the catalog price of 0.027
+    (is (< (abs (- 0.25d0 (nlk:turn-usage-event-cost-usd fact))) 1d-9))))
 
 (deftest an-undeclared-model-offers-every-rung (let ((nle::*models-catalog-path* nil)))
   ;; Unknown is not "no", and it is not "less" either: guessing a narrower
