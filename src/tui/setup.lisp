@@ -89,20 +89,81 @@ does not hold: nothing seeds a shell's."
            (not (ignore-errors (default-model-configured-p))))
        t))
 
+(defvar *automatic-setup-pending* (make-hash-table :test #'eq :weakness :key)
+  "Each shell whose first-launch setup walk waits on its gateway's word, to
+the default model pinned when the wait began (SHARED-MODEL-PIN's values):
+the UI loop's alone.")
+
+(defun automatic-setup-action (model &aux (pin (shared-model-pin)))
+  "What first launch does about the setup walk on MODEL: :OPEN it, :SKIP it,
+or :WAIT for the gateway's word on the pinned provider's credential."
+  ;; A shell runs no cell, so a key only a cell's :CREDENTIAL hook resolves --
+  ;; opencode-go's OPENCODE_API_KEY -- is one its image never sees: every
+  ;; launch on such a pin opened the walk over a model whose turns ran
+  ;; (nodecode#675). The gateway, where the hooks run, says whether one
+  ;; resolves (the pin's without_credential), and only its word that none
+  ;; does opens the walk: no answer yet, one given before the cells started,
+  ;; an older gateway's, decides nothing.
+  (cond ((not (setup-required-p)) :skip)
+        ;; no model saved: the shared config says so, the gateway's as well
+        ((not (ignore-errors (default-model-configured-p))) :open)
+        ;; This image's own word stands where it runs the cells -- the
+        ;; serving one -- and where no gateway speaks for the provider asked
+        ;; after: none attached, no pin, NODECODE_PROVIDER's own.
+        ((or *serving* (not (typep model 'gateway-chat-model))
+             (null pin) (credential-env "NODECODE_PROVIDER"))
+         :open)
+        (t (let ((said (assoc pin (getf *gateway-models* :credentials) :test #'string-equal)))
+             (cond ((null said) :wait)
+                   ((cdr said) :open)
+                   (t :skip))))))
+
+(defun setup-walk-may-open-p (model pin)
+  "Whether first launch's setup walk, owed since PIN was the default model,
+may still open on MODEL: the same model pinned, and nothing the operator has
+begun meanwhile -- a dialog or a walk, a launch request, a question, a
+selection, a turn or a prompt on its way, a draft."
+  (and (equal pin (multiple-value-list (shared-model-pin)))
+       (null model.dialog) (null model.setup-walk) (null model.setup-requested)
+       (null model.composer-ask) (null model.selection) (null model.turn-in-flight)
+       (not (and (typep model 'gateway-chat-model) (gateway-model-pending-prompt model)))
+       (composer-empty-p model)))
+
+(defun finish-automatic-setup (model)
+  "Settle MODEL's first-launch setup walk as a /models answer lands
+(GATEWAY-MODELS-LANDED): opened on the gateway's word that the pinned
+provider finds no credential, unless the operator has moved on
+(SETUP-WALK-MAY-OPEN-P)."
+  (multiple-value-bind (pin owed) (gethash model *automatic-setup-pending*)
+    (when owed
+      (let ((action (automatic-setup-action model)))
+        (unless (eq action :wait)
+          ;; settled once, opened or not: a later answer never brings it back
+          (remhash model *automatic-setup-pending*)
+          (when (and (eq action :open) (setup-walk-may-open-p model pin))
+            (open-requested-setup model)
+            (render-state model)))))))
+
 (defmethod nlt:init :after ((model chat-model))
   "The first frame of a live shell opens the setup wizard when `setup' asked
-for it or when the provider/default model is missing, and paints it in."
+for it or when the provider/default model is missing, and paints it in --
+or, when only the gateway can say whether the provider's credential is
+there, once its /models answer lands (AUTOMATIC-SETUP-ACTION)."
   ;; A model without a program — a test's, a projection's — never opens it
-  ;; unasked.
-  (when (and model.program
-             (or model.setup-requested (setup-required-p)))
-    (open-requested-setup model)
-    (render-state model)))
+  ;; unasked. Nothing here waits on the network: the answer is the /models
+  ;; read every launch makes (START-MODELS-PICKER-WARM).
+  (when model.program
+    (case (if model.setup-requested :open (automatic-setup-action model))
+      (:open (open-requested-setup model)
+             (render-state model))
+      (:wait (setf (gethash model *automatic-setup-pending*)
+                   (multiple-value-list (shared-model-pin)))))))
 
 (defun open-requested-setup (model &aux (requested model.setup-requested))
   "Open what the launch asked for on the first frame: a channel's setup
 sheet for `nodecode gateway setup [CHANNEL]', which needs no model, else the
 setup walk."
+  (remhash model *automatic-setup-pending*)
   (cond ((and (consp requested) (eq (first requested) :channel-setup))
          (setf model.setup-requested nil)
          (open-channel-setup model (second requested)))
@@ -170,6 +231,7 @@ answer (NIK:RUN-SLASH)."
 (defun slash-setup-op (model)
   "/setup, nodecode setup and first launch share discovery/provider/model/effort.
 The explicit nodecode import request walks only the import stage."
+  (remhash model *automatic-setup-pending*)
   (let* ((requested model.setup-requested)
          (request (and (consp requested) (getf requested :import) requested))
          (run (make-setup-run :steps (unless request '(:provider :model :effort)))))
