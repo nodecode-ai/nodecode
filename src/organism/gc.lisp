@@ -601,16 +601,6 @@ one runs.")
 (defparameter *collect-generation* 2
   "Generations a forced collection reclaims, 0 through this one.")
 
-;;; Above what one turn reads -- its code, the image's constants and the
-;;; libraries' -- so a working organism never pays to fault its own turn back
-;;; in, and below what a boot leaves behind (55 to 60). What a turn reads is
-;;; the file system's to say: 16 to 20 MB from a tmpfs home, 35 to 40 from
-;;; one on disk, where the kernel maps every fault's cached neighbours with it
-;;; (fault-around; MADV_RANDOM does not stop it).
-(defparameter *wide-read-bytes* (* 48 1024 1024)
-  "Image pages a working organism may hold before a provider wait or an idle
-check gives them back.")
-
 ;;; Small enough that it lands inside provider wait even when the model is
 ;;; fast, and large enough that the request has actually been written to the
 ;;; socket. Provider round trips on this machine run several hundred
@@ -678,8 +668,6 @@ check gives them back.")
         (when (>= (- (sb-ext:get-bytes-consed) *forced-consed-at*)
                   *collect-min-consed*)
           (collect-generation (max *collect-generation* (or (overgrown-generation) 0)))
-          ;; A full walk reads every page of the image.
-          (release-wide-read)
           (setf *forced-consed-at* (sb-ext:get-bytes-consed))
           (setf *last-gc-pause*
                 (/ (- (get-internal-real-time) start)
@@ -798,7 +786,7 @@ heap as it stands is the first measure of live."
   "(:before :after) resident bytes of the most recent trim, or NIL.")
 
 (defvar *image-releases* 0
-  "How many times this image's pages have been given back.")
+  "How many times this process has asked to give the image's pages back.")
 
 ;;; Below this the release would walk every mapping to reclaim nothing: the
 ;;; walk costs about 16 ms, and the pages it hands back are refaulted one at a
@@ -837,15 +825,6 @@ working set."
                t))
     (incf *image-releases*)))
 
-(defun release-wide-read (&optional (bytes *wide-read-bytes*))
-  "Give the image's pages back when this process holds more of them than
-BYTES, by default what one turn reads (*WIDE-READ-BYTES*)."
-  ;; A launch that goes straight to work keeps what its boot read: the boot
-  ;; trim waits for a still screen a streaming turn never shows, and the
-  ;; cells start after it. A full walk reads the whole image too.
-  (when (when-let (held (image-resident-bytes)) (> held bytes))
-    (release-image-pages)))
-
 (defun trim-memory ()
   "Return what the organism is not using: one generational collection so
 the heap's freed pages go back to the kernel, then the image's mapped
@@ -871,12 +850,10 @@ pages (on Windows, the working set)."
 ;;; dead window beside provider wait, and this timer applies in it the rule
 ;;; the allocator would apply if allocation continued: a generation that
 ;;; grew past its budget is collected, and its pages go back to the kernel.
-;;; The image's pages go back the same way: a stretch of work reads code
-;;; and constants widely — the wizard touched 52 MB of them after the boot
-;;; trim — and once the work has stopped, what it touched is given back.
-;;; Gated on the pages themselves, not on the work: an idle organism that
-;;; has rendered a screen conses nothing while touching tens of megabytes
-;;; of code, so consing is the wrong question to ask of it.
+;;; A large resident image can be the working set, not just what a boot or
+;;; full walk read. Neither a provider collection nor a refault means work
+;;; has stopped. Give the pages back once on sustained quiet; the kernel
+;;; can still reclaim them under pressure.
 
 ;;; Short enough that a screen the operator has stopped touching is trimmed
 ;;; before they notice the number, long enough that a check costs nothing.
@@ -912,33 +889,24 @@ heap.")
   "Consecutive idle checks.")
 
 (defun collect-when-idle ()
-  "The idle timer's callback: when the last interval consed little and held
-no operator input, collect — the oldest overgrown generation and everything younger, or the whole heap
-once the quiet has lasted *IDLE-CHECKS-BEFORE-FULL* checks and the heap has
-grown a budget past the last full walk — and on every such stretch give the
-image's pages back if it is holding any."
-  ;; Errors are swallowed for the reason FORCE-COLLECTION gives.
-  (let* ((consed (sb-ext:get-bytes-consed))
-         (recent (- consed *idle-consed-at*)))
-    (setf *idle-consed-at* consed)
-    ;; Work or quiet: a release is no pause, and what a boot or a walk read
-    ;; is not what the next turn reads.
-    (bt2:with-lock-held (*forced-collection-lock*)
-      (with-handlers ((error () nil))
-        (release-wide-read)))
-    (cond
-      ;; Consing is work; so is the operator: a collection is a pause, and
-      ;; a pause behind a keystroke is the one they feel.
-      ((or (>= recent *idle-consing*)
-           ;; An interval that holds the operator's input (NOTE-OPERATOR-INPUT) is not
-           ;; quiet whatever it consed.
-           (and *idle-input-at*
-                (< (- (get-internal-real-time) *idle-input-at*)
-                   (* *idle-interval* internal-time-units-per-second))))
-       (setf *idle-checks* 0))
-      (t
-       (incf *idle-checks*)
-       (bt2:with-lock-held (*forced-collection-lock*)
+  "Collect overgrown generations during quiet intervals. Sustained quiet
+also allows full walks and one release of the image's pages per stretch."
+  ;; Timer workers can overlap. Count each interval under the same lock as
+  ;; the collection and the one-shot release it earns.
+  (bt2:with-lock-held (*forced-collection-lock*)
+    (let* ((consed (sb-ext:get-bytes-consed))
+           (recent (- consed *idle-consed-at*)))
+      (setf *idle-consed-at* consed)
+      (cond
+        ;; Consing is work; so is the operator (NOTE-OPERATOR-INPUT).
+        ((or (>= recent *idle-consing*)
+             (and *idle-input-at*
+                  (< (- (get-internal-real-time) *idle-input-at*)
+                     (* *idle-interval* internal-time-units-per-second))))
+         (setf *idle-checks* 0))
+        (t
+         (incf *idle-checks*)
+         ;; Errors are swallowed for the reason FORCE-COLLECTION gives.
          (with-handlers ((error () nil))
            (when-let (generation (if (and (>= *idle-checks* *idle-checks-before-full*)
                                           (> (- (sb-kernel:dynamic-usage) *forced-heap-at*)
@@ -956,16 +924,12 @@ image's pages back if it is holding any."
            (when (zerop (mod *idle-checks* *idle-checks-before-full*))
              (when (> (sb-ext:generation-bytes-allocated 0) (floor *consing-budget* 2))
                (collect-generation 1)
-               (incf *idle-collections*))
-             ;; The mapping walk rides the same quiet stretch the full
-             ;; collection waits for, so an organism that pauses between
-             ;; keystrokes never pays for either.
-             ;; Whether the image holds enough of its own pages to be worth
-             ;; a release is asked of the mappings themselves rather than of
-             ;; the process's size: a collection frees heap and touches code
-             ;; in the same breath, so a process can re-read half its image
-             ;; without growing at all.
-             (release-wide-read *idle-release-bytes*))))))))
+               (incf *idle-collections*)))
+           ;; Unlike the nursery, the mappings are checked only on entry
+           ;; to sustained quiet. Measure them after any walk touched them.
+           (when (and (= *idle-checks* *idle-checks-before-full*)
+                      (when-let (held (image-resident-bytes)) (> held *idle-release-bytes*)))
+             (release-image-pages))))))))
 
 (defun collect-while-idle (&optional (interval *idle-interval*))
   "Arm the idle collector: every INTERVAL seconds, on a timer thread of its
@@ -978,7 +942,8 @@ own, COLLECT-WHEN-IDLE."
   ;; idle shell would keep the image pages it had read once.
   (if (and *idle-timer* (timer-armed-p *idle-timer*))
       *idle-timer*
-      (setf *idle-consed-at* (sb-ext:get-bytes-consed)
+      (setf *idle-checks* 0
+            *idle-consed-at* (sb-ext:get-bytes-consed)
             *idle-timer* (thread-timer #'collect-when-idle "nodecode-idle-gc" interval
                                        :repeat-interval interval))))
 
