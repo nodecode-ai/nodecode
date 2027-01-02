@@ -294,11 +294,28 @@ live by SESSION-ID's turn when one is named."
         (is (= nlk:+max-sync-frame-bytes+ (nlk:frame-too-large-bound condition)))
         (is (search "16 MiB sync frame bound" (nlk:protocol-error-message condition))))))
 
+(defun protocol-schema ()
+  "protocol.schema.json, the checked-in wire beside the protocol's owner."
+  (nlk:decode-json (uiop:read-file-string
+                    (asdf:system-relative-pathname
+                     "nodecode" "src/gateway/protocol.schema.json"))))
+
 (defun protocol-schema-defs ()
-  "The $defs of protocol.schema.json, the checked-in wire beside the protocol's owner."
-  (gethash "$defs" (nlk:decode-json (uiop:read-file-string
-                                     (asdf:system-relative-pathname
-                                      "nodecode" "src/gateway/protocol.schema.json")))))
+  "The $defs of protocol.schema.json."
+  (gethash "$defs" (protocol-schema)))
+
+(deftest protocol-schema-starts-at-the-messages ()
+  ;; A validator handed the file alone starts at its root, and a root with no
+  ;; rule passes anything, the number 42 included. So the root is the messages,
+  ;; both ways, and each is a shape the file has.
+  (let* ((prefix (length "#/$defs/"))
+         (messages (map 'list (lambda (branch) (subseq (gethash "$ref" branch) prefix))
+                        (nlk:json-value (protocol-schema) :array "anyOf")))
+         (defs (protocol-schema-defs)))
+    (is (equal '("Command" "ClientCommandFrame" "GatewayConnectChallenge" "GatewayConnect"
+                 "GatewayConnectAck" "GatewayConnectRejected" "Frame")
+               messages))
+    (is (every (lambda (name) (gethash name defs)) messages))))
 
 (deftest protocol-schema-names-every-kind-the-code-does ()
   ;; A program reads the schema instead of this source, so its kind lists are
