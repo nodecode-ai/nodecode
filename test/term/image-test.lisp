@@ -113,9 +113,10 @@
   ;; the query must carry one: kitty answers a payload-less query
   ;; `EINVAL:Zero width/height not allowed', which is an APC that is not OK.
   (is (search "_Gi=1,s=1,v=1,a=q,t=d,f=24;AAAA"
-              (with-output-to-string (out) (nlt:request-kitty-graphics out nil))))
-  (is (string= "" (with-output-to-string (out) (nlt:request-kitty-graphics out :tmux))) "tmux would take the bare APC as the pane title")
-  (is (string= "" (with-output-to-string (out) (nlt:request-kitty-graphics out :screen))) "screen would take it as its hardstatus")
+              (with-output-to-string (out) (nlt:request-kitty-graphics out nil nil))))
+  (is (string= "" (with-output-to-string (out) (nlt:request-kitty-graphics out :tmux nil))) "tmux would take the bare APC as the pane title")
+  (is (string= "" (with-output-to-string (out) (nlt:request-kitty-graphics out :screen nil))) "screen would take it as its hardstatus")
+  (is (string= "" (with-output-to-string (out) (nlt:request-kitty-graphics out nil "Apple_Terminal"))) "Apple_Terminal does not consume APC and leaks a literal G")
   (let ((msg (funcall (nlt:terminal-io-cmd #'nlt:request-kitty-graphics))))
     (is (nlt:terminal-io-msg-p msg) "the command asks the loop thread to write it")))
 

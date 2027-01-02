@@ -243,7 +243,8 @@ image's alone, since a sixel goes when its cells are written over
 
 ;;; --- capability query ----------------------------------------------------
 
-(defun request-kitty-graphics (stream &optional (multiplexer (current-multiplexer)))
+(defun request-kitty-graphics (stream &optional (multiplexer (current-multiplexer))
+                                      (term-program (uiop:getenv "TERM_PROGRAM")))
   ;; Behind tmux or screen nothing is sent. Both take a bare APC as their
   ;; own: tmux makes it the pane's title, screen its hardstatus, so the probe
   ;; never reached the outer terminal and the pane was renamed
@@ -251,6 +252,9 @@ image's alone, since a sixel goes when its cells are written over
   ;; not help: the images themselves go out bare, so an OK that came back
   ;; through passthrough would only turn on drawing the multiplexer eats.
   ;; Silence is the answer behind one: no inline images, as before.
+  ;;
+  ;; macOS Terminal.app (Apple_Terminal) has no kitty graphics and does not
+  ;; consume APC sequences either, leaking a stray `G' onto the active cell.
   ;;
   ;; A supporting terminal answers an APC the decoder turns into a
   ;; KITTY-GRAPHICS-MSG, and silence means no support.
@@ -265,9 +269,9 @@ image's alone, since a sixel goes when its cells are written over
   ;; keeps what it loaded.
   "Ask whether the terminal speaks kitty graphics: the query action over a
 single RGB pixel (i=1,s=1,v=1,a=q,t=d,f=24 with the pixel as the payload),
-written to STREAM unless MULTIPLEXER (the one this process runs under) would
-take it as a title."
-  (unless multiplexer
+written to STREAM unless MULTIPLEXER or TERM-PROGRAM would leak the bare APC."
+  (unless (or multiplexer
+              (and (stringp term-program) (string-equal term-program "Apple_Terminal")))
     (format stream "~C_Gi=1,s=1,v=1,a=q,t=d,f=24;AAAA~C\\" #\Escape #\Escape)
     (force-output stream)))
 

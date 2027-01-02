@@ -383,20 +383,43 @@ palette :foreground first so there is a color to dim."
 transparent theme's colours are solved against, since its canvas is the
 terminal's.")
 
+(defparameter +apple-terminal-truecolor-version+ 465
+  "First macOS Terminal.app CFBundleVersion (macOS 26 / Terminal 2.15) that
+honors 24-bit RGB SGR. Earlier builds (Catalina 433 through Sequoia 455.1)
+mis-parse 38;2;r;g;b / 48;2;r;g;b bytes as raw SGR attributes.")
+
+(defun apple-terminal-version (value)
+  "Leading integer build number from TERM_PROGRAM_VERSION (e.g. \"455.1\" -> 455),
+or NIL when unset or non-numeric."
+  (when (and (stringp value) (plusp (length value)))
+    (parse-integer value :junk-allowed t)))
+
+(defun apple-terminal-p (term-program)
+  "Whether TERM-PROGRAM names macOS's built-in Terminal.app."
+  (and (stringp term-program) (string-equal term-program "Apple_Terminal")))
+
 (defun detect-color-profile (&key (is-tty t) (getenv #'uiop:getenv))
   "Resolve :auto against the environment, including known-truecolor terminal
-names."
-  ;; GETENV is the environment read, a function of the variable name — tests
+names and the macOS Terminal.app version floor."
+  ;; GETENV is the environment read, a function of the variable name - tests
   ;; hand a table.
   (flet ((env (name) (json-value (funcall getenv name) :text))
          (has (haystack &rest needles)
            (and haystack
                 (some (lambda (n) (search n (string-downcase haystack)))
                       needles))))
-    (let ((term (env "TERM")))
+    (let* ((term (env "TERM"))
+           (term-program (env "TERM_PROGRAM"))
+           (apple-terminal (apple-terminal-p term-program))
+           (apple-version (and apple-terminal
+                               (apple-terminal-version (env "TERM_PROGRAM_VERSION")))))
       (cond ((or (not is-tty) (equal term "dumb")) :none)
             ((env "NO_COLOR") :ansi)
-            ((or (env "WT_SESSION") (env "TERM_PROGRAM")
+            ((or (env "WT_SESSION")
+                 (and term-program
+                      (or (not apple-terminal)
+                          (and apple-version
+                               (>= apple-version +apple-terminal-truecolor-version+))))
                  (has (env "COLORTERM") "truecolor" "24bit" "direct")
                  ;; The names of terminals that have always honored 24-bit
                  ;; SGR: without them, xterm-kitty over ssh fell through
@@ -416,11 +439,13 @@ names."
 
 (defun color-profile-upgradable-p (&key (getenv #'uiop:getenv))
   "Whether the live truecolor probe may upgrade the resolved profile: only
-a quantized profile the environment guessed (:ansi256, :ansi) ever is —
-:truecolor has nothing to gain, :none is a test or pipe posture, and a
-NO_COLOR verdict is the user's word, not the environment's shortfall."
+a quantized profile the environment guessed (:ansi256, :ansi) ever is -
+:truecolor has nothing to gain, :none is a test or pipe posture, a NO_COLOR
+verdict is the user's word, and pre-truecolor Apple_Terminal does not consume
+DCS and leaks a stray '+' onto the active cell."
   (and (member (effective-color-profile) '(:ansi256 :ansi))
-       (zerop (length (funcall getenv "NO_COLOR")))))
+       (zerop (length (funcall getenv "NO_COLOR")))
+       (not (apple-terminal-p (funcall getenv "TERM_PROGRAM")))))
 
 (defun forget-color-profile ()
   "Drop the resolved profile memo, so no dumped image carries the build
